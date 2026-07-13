@@ -1,13 +1,19 @@
-"""Bonjour advertisement so the iPhone can discover the coordinator."""
+"""Bonjour advertisement so the iPhone can discover the coordinator.
+
+Registration goes through macOS's own mDNSResponder via a supervised
+`dns-sd -R` subprocess rather than a Python mDNS responder: python-zeroconf
+stopped answering SRV/A queries once its announcement TTLs expired, wedging
+phone reconnects, while mDNSResponder serves records for as long as the
+registration process lives.
+"""
 
 import socket
+import subprocess
 from dataclasses import dataclass, field
 from typing import Final
 
-from zeroconf import ServiceInfo, Zeroconf
-
-SERVICE_TYPE: Final[str] = "_iphone-rerun._tcp.local."
-SERVICE_NAME: Final[str] = f"coordinator.{SERVICE_TYPE}"
+SERVICE_TYPE: Final[str] = "_iphone-rerun._tcp"
+SERVICE_NAME: Final[str] = "coordinator"
 
 
 def local_ip_address() -> str:
@@ -27,23 +33,16 @@ def local_ip_address() -> str:
     return address
 
 
-def build_service_info(port: int, address: str) -> ServiceInfo:
-    """Describe the ingest service for mDNS registration.
+def registration_command(port: int) -> list[str]:
+    """Build the mDNSResponder registration command.
 
     Args:
         port: TCP port the ingest server listens on.
-        address: IPv4 address to advertise.
 
     Returns:
-        Zeroconf service descriptor for the coordinator.
+        dns-sd invocation advertising the coordinator service.
     """
-    return ServiceInfo(
-        type_=SERVICE_TYPE,
-        name=SERVICE_NAME,
-        addresses=[socket.inet_aton(address)],
-        port=port,
-        properties={"protocol": "1"},
-    )
+    return ["dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", str(port)]
 
 
 @dataclass(slots=True)
@@ -52,23 +51,32 @@ class ServiceAdvertiser:
 
     port: int
     """TCP port the ingest server listens on."""
-    zeroconf: Zeroconf | None = field(default=None)
-    """Active zeroconf instance while registered."""
+    _process: subprocess.Popen[bytes] | None = field(default=None)
+    """Running dns-sd registration, alive while advertised."""
 
     def register(self) -> str:
         """Start advertising the service.
 
         Returns:
-            The advertised IPv4 address.
+            The host's LAN IPv4 address, for operator logs.
         """
-        address: str = local_ip_address()
-        self.zeroconf = Zeroconf()
-        self.zeroconf.register_service(build_service_info(self.port, address))
-        return address
+        # A killed coordinator orphans its dns-sd child; without this sweep
+        # every restart would add another stale registration.
+        subprocess.run(
+            ["pkill", "-f", f"dns-sd -R {SERVICE_NAME} {SERVICE_TYPE}"],
+            check=False,
+            capture_output=True,
+        )
+        self._process = subprocess.Popen(
+            registration_command(self.port),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return local_ip_address()
 
     def unregister(self) -> None:
-        """Stop advertising and release mDNS resources."""
-        if self.zeroconf is not None:
-            self.zeroconf.unregister_all_services()
-            self.zeroconf.close()
-            self.zeroconf = None
+        """Stop advertising and release the registration."""
+        if self._process is not None:
+            self._process.terminate()
+            self._process.wait(timeout=5.0)
+            self._process = None

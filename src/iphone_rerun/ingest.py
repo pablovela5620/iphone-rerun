@@ -155,6 +155,10 @@ class IngestServer:
                 data = await reader.read(64 * 1024)
         except ProtocolError as error:
             self._state.last_error = str(error)
+        except (ConnectionError, OSError):
+            # Abrupt client death (app terminated, network drop) is a normal
+            # disconnect, not an error worth surfacing.
+            pass
         finally:
             self._writers.discard(writer)
             if writer is self._active_writer:

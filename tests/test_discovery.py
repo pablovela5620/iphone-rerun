@@ -1,16 +1,11 @@
-"""Tests for Bonjour service description."""
+"""Tests for Bonjour service registration."""
 
-import socket
-
-from iphone_rerun.discovery import SERVICE_NAME, SERVICE_TYPE, build_service_info, local_ip_address
+from iphone_rerun.discovery import SERVICE_NAME, SERVICE_TYPE, local_ip_address, registration_command
 
 
-def test_service_info_describes_ingest_endpoint() -> None:
-    info = build_service_info(port=9911, address="192.168.1.77")
-    assert info.type == SERVICE_TYPE
-    assert info.name == SERVICE_NAME
-    assert info.port == 9911
-    assert socket.inet_ntoa(info.addresses[0]) == "192.168.1.77"
+def test_registration_command_advertises_ingest_endpoint() -> None:
+    command: list[str] = registration_command(port=9911)
+    assert command == ["dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", "9911"]
 
 
 def test_local_ip_address_is_dotted_quad() -> None:

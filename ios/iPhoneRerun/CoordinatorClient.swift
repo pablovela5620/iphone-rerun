@@ -145,12 +145,28 @@ final class CoordinatorClient: @unchecked Sendable {
                 case .failed(let error):
                     appLog.error("client: connection failed: \(error)")
                     self.handleConnectionLost()
+                case .waiting(let error):
+                    // A refused connect (coordinator briefly down) parks the
+                    // connection here waiting for a path change that never
+                    // comes when the server returns on the same path. Treat
+                    // it as a failure and retry on our own backoff.
+                    appLog.info("client: waiting (\(error)), retrying via backoff")
+                    self.handleConnectionLost()
                 case .cancelled:
                     break
                 default:
                     break
                 }
             }
+        }
+        // Watchdog: a connect that neither succeeds nor fails within 10s is
+        // abandoned and retried through the backoff path.
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self else { return }
+            guard generation == self.generation, let current = self.connection,
+                  current === connection, current.state != .ready else { return }
+            appLog.info("client: connect watchdog fired, retrying")
+            self.handleConnectionLost()
         }
         // Detect server-side close: a read completing with EOF or error.
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, isComplete, error in

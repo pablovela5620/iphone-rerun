@@ -15,7 +15,9 @@ from pathlib import Path
 STATUS_FILE: Path = Path("/tmp/iphone-rerun-status.json")
 MINI1_UDID: str = "E9766329-FF80-5DA2-84E6-DF305155E0C5"
 APP_BUNDLE: str = "com.emve.iPhoneRerun"
-RECOVERY_TIMEOUT_SECONDS: float = 60.0
+RECOVERY_TIMEOUT_SECONDS: float = 120.0
+"""Worst observed recovery is ~90s: pixi app spawn (~10s) + client backoff
+(cap 8s) + up to two 10s connect-watchdog rounds while mDNS re-resolves."""
 
 
 @dataclass(slots=True)

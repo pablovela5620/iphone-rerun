@@ -1,15 +1,21 @@
 """Gradio application embedding a live Rerun video viewer."""
 
 import asyncio
+import json
 import os
 import threading
 import time
 from collections.abc import Generator
 from concurrent.futures import Future
+from pathlib import Path
 
 import gradio as gr
 import gradio_rerun
 
+STATUS_FILE: Path = Path("/tmp/iphone-rerun-status.json")
+"""Machine-readable ingest state, rewritten every second for automation."""
+
+from iphone_rerun.discovery import ServiceAdvertiser
 from iphone_rerun.ingest import IngestServer, IngestState
 from iphone_rerun.rerun_stream import VideoLogger
 
@@ -36,7 +42,33 @@ class CoordinatorRuntime:
             self.server.start(), self.loop
         )
         start_future.result(timeout=10.0)
+        self.advertiser: ServiceAdvertiser = ServiceAdvertiser(port=9911)
+        advertised_address: str = self.advertiser.register()
+        print(f"advertising _iphone-rerun._tcp on {advertised_address}:9911", flush=True)
         self.logger.log_status("Waiting for an H.264 ingest client")
+        self.status_thread: threading.Thread = threading.Thread(
+            target=self._write_status_forever,
+            name="iphone-rerun-status",
+            daemon=True,
+        )
+        self.status_thread.start()
+
+    def _write_status_forever(self) -> None:
+        """Dump ingest state to STATUS_FILE every second for automation."""
+        while True:
+            state: IngestState = self.server.state
+            age_seconds: float | None = state.last_frame_age_seconds(time.monotonic())
+            payload: dict[str, object] = {
+                "connected": state.connected,
+                "device_id": state.device_id,
+                "sample_count": state.sample_count,
+                "keyframe_count": state.keyframe_count,
+                "last_frame_age_seconds": age_seconds,
+                "last_error": state.last_error,
+                "written_at": time.time(),
+            }
+            STATUS_FILE.write_text(json.dumps(payload))
+            time.sleep(1.0)
 
     def _run_event_loop(self) -> None:
         """Run the ingest asyncio loop for the lifetime of the process."""

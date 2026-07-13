@@ -54,11 +54,12 @@ final class CoordinatorClient: @unchecked Sendable {
         queue.async { self.startBrowser() }
     }
 
-    func sendVideoSample(ptsNs: Int64, keyframe: Bool, payload: Data) {
+    func sendVideoSample(ptsNs: Int64, keyframe: Bool, payload: Data, arkit: ArkitPoseHeader? = nil) {
         queue.async {
             guard let connection = self.connection, connection.state == .ready else { return }
             let frame = MessageFraming.encodeVideoSample(
-                deviceID: self.deviceID, ptsNs: ptsNs, keyframe: keyframe, payload: payload
+                deviceID: self.deviceID, ptsNs: ptsNs, keyframe: keyframe, payload: payload,
+                arkit: arkit
             )
             let generation = self.generation
             connection.send(content: frame, completion: .contentProcessed { [weak self] error in

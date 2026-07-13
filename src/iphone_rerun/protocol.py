@@ -29,6 +29,20 @@ class Hello:
 
 
 @dataclass(slots=True, frozen=True)
+class ArkitPose:
+    """ARKit camera pose and pinhole calibration."""
+
+    translation: tuple[float, float, float]
+    """Camera translation in the ARKit world, in meters."""
+    quaternion_xyzw: tuple[float, float, float, float]
+    """Camera rotation quaternion in xyzw order."""
+    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float]
+    """Pinhole focal lengths and principal point, in pixels."""
+    resolution_wh: tuple[int, int]
+    """Capture resolution as width and height."""
+
+
+@dataclass(slots=True, frozen=True)
 class VideoSample:
     """One encoded video sample and its timing metadata."""
 
@@ -40,6 +54,8 @@ class VideoSample:
     """Whether the sample is independently decodable."""
     payload: bytes
     """Encoded video sample bytes."""
+    pose: ArkitPose | None = None
+    """ARKit camera pose and calibration, when streaming in ARKit mode."""
 
 
 Message: TypeAlias = Hello | VideoSample
@@ -106,6 +122,8 @@ def encode_video_sample(
     pts_ns: int,
     keyframe: bool,
     payload: bytes,
+    *,
+    pose: ArkitPose | None = None,
 ) -> bytes:
     """Serialize a video sample message.
 
@@ -114,6 +132,7 @@ def encode_video_sample(
         pts_ns: Presentation timestamp in nanoseconds.
         keyframe: Whether the sample is independently decodable.
         payload: Encoded video sample bytes.
+        pose: Optional ARKit camera pose and calibration.
 
     Returns:
         Serialized video sample frame.
@@ -127,6 +146,13 @@ def encode_video_sample(
         "keyframe": keyframe,
         "payload_size": payload_length,
     }
+    if pose is not None:
+        header["arkit"] = {
+            "t": list(pose.translation),
+            "q": list(pose.quaternion_xyzw),
+            "k": list(pose.intrinsics_fx_fy_cx_cy),
+            "res": list(pose.resolution_wh),
+        }
     return _encode_frame(header, payload)
 
 
@@ -252,9 +278,62 @@ class FrameParser:
             raise ProtocolError("pts_ns must be an integer")
         if not isinstance(keyframe, bool):
             raise ProtocolError("keyframe must be a boolean")
+        pose: ArkitPose | None = None
+        if "arkit" in header:
+            arkit: Any = header["arkit"]
+            if not isinstance(arkit, dict):
+                raise ProtocolError("arkit must be an object")
+            if set(arkit) != {"t", "q", "k", "res"}:
+                raise ProtocolError("arkit must contain exactly t, q, k, and res")
+            translation: Any = arkit["t"]
+            quaternion: Any = arkit["q"]
+            intrinsics: Any = arkit["k"]
+            resolution: Any = arkit["res"]
+            float_fields: tuple[tuple[str, Any, int], ...] = (
+                ("t", translation, 3),
+                ("q", quaternion, 4),
+                ("k", intrinsics, 4),
+            )
+            field_name: str
+            values: Any
+            expected_length: int
+            for field_name, values, expected_length in float_fields:
+                if not isinstance(values, list) or len(values) != expected_length:
+                    raise ProtocolError(
+                        f"arkit.{field_name} must be an array of length {expected_length}"
+                    )
+                if any(type(value) not in (int, float) for value in values):
+                    raise ProtocolError(f"arkit.{field_name} values must be numbers")
+            if (
+                not isinstance(resolution, list)
+                or len(resolution) != 2
+                or any(type(value) is not int for value in resolution)
+            ):
+                raise ProtocolError("arkit.res must be an array of two integers")
+            pose = ArkitPose(
+                translation=(
+                    float(translation[0]),
+                    float(translation[1]),
+                    float(translation[2]),
+                ),
+                quaternion_xyzw=(
+                    float(quaternion[0]),
+                    float(quaternion[1]),
+                    float(quaternion[2]),
+                    float(quaternion[3]),
+                ),
+                intrinsics_fx_fy_cx_cy=(
+                    float(intrinsics[0]),
+                    float(intrinsics[1]),
+                    float(intrinsics[2]),
+                    float(intrinsics[3]),
+                ),
+                resolution_wh=(resolution[0], resolution[1]),
+            )
         return VideoSample(
             device_id=device_id,
             pts_ns=pts_ns,
             keyframe=keyframe,
             payload=payload,
+            pose=pose,
         )

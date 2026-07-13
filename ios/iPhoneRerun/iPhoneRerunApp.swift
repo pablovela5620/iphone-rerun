@@ -9,7 +9,7 @@ struct IPhoneRerunApp: App {
     }
 }
 
-/// Diagnostic-only screen: shows connection state and counters, no controls.
+/// Diagnostic screen with one operational control: the capture-mode picker.
 struct StreamView: View {
     @State private var model = StreamModel()
 
@@ -17,6 +17,12 @@ struct StreamView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("iphone-rerun")
                 .font(.title2.bold())
+            Picker("Mode", selection: $model.mode) {
+                ForEach(CaptureMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
             row("State", model.clientState.label)
             row("Camera", model.cameraGranted.map { $0 ? "granted" : "denied" } ?? "…")
             row("Frames captured", "\(model.framesCaptured)")

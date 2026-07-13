@@ -1,10 +1,12 @@
 """Tests for the iPhone ingest wire protocol."""
 
+import json
 import struct
 
 import pytest
 
 from iphone_rerun.protocol import (
+    ArkitPose,
     FrameParser,
     Hello,
     MAX_PAYLOAD_LENGTH,
@@ -13,6 +15,16 @@ from iphone_rerun.protocol import (
     encode_hello,
     encode_video_sample,
 )
+
+
+def _replace_arkit_header(encoded: bytes, arkit: object) -> bytes:
+    """Replace the ARKit value in an encoded frame header."""
+    header_length: int = struct.unpack(">I", encoded[:4])[0]
+    header_end: int = 4 + header_length
+    header: dict[str, object] = json.loads(encoded[4:header_end])
+    header["arkit"] = arkit
+    header_bytes: bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack(">I", len(header_bytes)) + header_bytes + encoded[header_end:]
 
 
 def test_hello_roundtrip_preserves_informational_fields() -> None:
@@ -53,6 +65,83 @@ def test_video_sample_roundtrip() -> None:
             payload=b"encoded-video",
         )
     ]
+
+
+def test_video_sample_without_arkit_has_no_pose() -> None:
+    """A plain video header remains backward compatible."""
+    encoded: bytes = encode_video_sample("phone-1", 42, False, b"frame")
+
+    messages: list[Hello | VideoSample] = FrameParser().feed(encoded)
+
+    sample: Hello | VideoSample = messages[0]
+    assert isinstance(sample, VideoSample)
+    assert sample.pose is None
+
+
+def test_video_sample_roundtrip_preserves_arkit_pose() -> None:
+    """An encoded ARKit sample retains its pose and calibration exactly."""
+    pose: ArkitPose = ArkitPose(
+        translation=(1.0, 2.0, 3.0),
+        quaternion_xyzw=(0.1, 0.2, 0.3, 0.9),
+        intrinsics_fx_fy_cx_cy=(1200.0, 1201.0, 960.0, 540.0),
+        resolution_wh=(1920, 1080),
+    )
+    encoded: bytes = encode_video_sample(
+        device_id="phone-1",
+        pts_ns=123_456_789,
+        keyframe=True,
+        payload=b"encoded-video",
+        pose=pose,
+    )
+
+    messages: list[Hello | VideoSample] = FrameParser().feed(encoded)
+
+    assert messages == [
+        VideoSample(
+            device_id="phone-1",
+            pts_ns=123_456_789,
+            keyframe=True,
+            payload=b"encoded-video",
+            pose=pose,
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "arkit",
+    [
+        {"t": [1.0, 2.0, 3.0], "q": [0.0, 0.0, 0.0, 1.0], "k": [1.0] * 4},
+        {
+            "t": [1.0, 2.0],
+            "q": [0.0, 0.0, 0.0, 1.0],
+            "k": [1.0] * 4,
+            "res": [1920, 1080],
+        },
+        {
+            "t": [1.0, 2.0, 3.0],
+            "q": [False, 0.0, 0.0, 1.0],
+            "k": [1.0] * 4,
+            "res": [1920, 1080],
+        },
+        "not-an-object",
+    ],
+    ids=["missing-key", "wrong-length", "bool-in-quaternion", "non-object"],
+)
+def test_malformed_arkit_is_rejected(arkit: object) -> None:
+    """Malformed ARKit pose and calibration values are rejected."""
+    pose: ArkitPose = ArkitPose(
+        translation=(1.0, 2.0, 3.0),
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+        intrinsics_fx_fy_cx_cy=(1.0, 1.0, 1.0, 1.0),
+        resolution_wh=(1920, 1080),
+    )
+    encoded: bytes = encode_video_sample(
+        "phone-1", 42, False, b"frame", pose=pose
+    )
+    malformed: bytes = _replace_arkit_header(encoded, arkit)
+
+    with pytest.raises(ProtocolError, match="arkit"):
+        FrameParser().feed(malformed)
 
 
 def test_parser_accepts_one_byte_at_a_time() -> None:

@@ -1,5 +1,39 @@
 import Foundation
 
+/// ARKit camera pose and calibration attached to one video sample.
+/// Mirrors the optional `arkit` header object in `iphone_rerun.protocol`.
+public struct ArkitPoseHeader: Equatable, Sendable {
+    /// Camera translation in the ARKit world frame, meters.
+    public var translation: SIMD3<Float>
+    /// World-from-camera rotation quaternion components in xyzw order.
+    public var quaternionXYZW: SIMD4<Float>
+    /// Pinhole intrinsics fx, fy, cx, cy in pixels.
+    public var intrinsics: SIMD4<Float>
+    /// Capture resolution width and height in pixels.
+    public var resolutionWH: SIMD2<Int>
+
+    public init(
+        translation: SIMD3<Float>,
+        quaternionXYZW: SIMD4<Float>,
+        intrinsics: SIMD4<Float>,
+        resolutionWH: SIMD2<Int>
+    ) {
+        self.translation = translation
+        self.quaternionXYZW = quaternionXYZW
+        self.intrinsics = intrinsics
+        self.resolutionWH = resolutionWH
+    }
+
+    var jsonObject: [String: Any] {
+        [
+            "t": [translation.x, translation.y, translation.z],
+            "q": [quaternionXYZW.x, quaternionXYZW.y, quaternionXYZW.z, quaternionXYZW.w],
+            "k": [intrinsics.x, intrinsics.y, intrinsics.z, intrinsics.w],
+            "res": [resolutionWH.x, resolutionWH.y],
+        ]
+    }
+}
+
 /// Wire protocol v1: u32 BE header length | JSON header | u32 BE payload length | payload.
 /// Mirrors `iphone_rerun.protocol` on the Python side; the phone only encodes.
 public enum MessageFraming {
@@ -18,9 +52,10 @@ public enum MessageFraming {
     }
 
     public static func encodeVideoSample(
-        deviceID: String, ptsNs: Int64, keyframe: Bool, payload: Data
+        deviceID: String, ptsNs: Int64, keyframe: Bool, payload: Data,
+        arkit: ArkitPoseHeader? = nil
     ) -> Data {
-        let header: [String: Any] = [
+        var header: [String: Any] = [
             "version": protocolVersion,
             "type": "video_sample",
             "device_id": deviceID,
@@ -28,6 +63,7 @@ public enum MessageFraming {
             "keyframe": keyframe,
             "payload_size": payload.count,
         ]
+        if let arkit { header["arkit"] = arkit.jsonObject }
         return frame(header: header, payload: payload)
     }
 

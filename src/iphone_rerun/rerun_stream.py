@@ -28,6 +28,10 @@ class VideoLogger:
     """First presentation timestamp observed for the current device."""
     _latest_time_seconds: float = 0.0
     """Latest normalized video timeline position in seconds."""
+    _last_calibration: tuple[
+        tuple[float, float, float, float], tuple[int, int]
+    ] | None = None
+    """Most recently logged ARKit intrinsics and capture resolution."""
 
     @classmethod
     def create(cls, application_id: str) -> Self:
@@ -57,10 +61,61 @@ class VideoLogger:
             if sample.device_id != self._device_id:
                 self._device_id = sample.device_id
                 self._base_pts_ns = sample.pts_ns
+                self._last_calibration = None
             relative_pts_ns: int = sample.pts_ns - self._base_pts_ns
             relative_seconds: float = relative_pts_ns / 1_000_000_000.0
             self._latest_time_seconds = relative_seconds
             self.recording.set_time("video", duration=relative_seconds)
+            if sample.pose is not None:
+                if self._last_calibration is None:
+                    self.recording.log(
+                        "world",
+                        rr.ViewCoordinates.RIGHT_HAND_Y_UP,
+                        static=True,
+                    )
+                self.recording.log(
+                    "world/camera",
+                    rr.Transform3D(
+                        translation=sample.pose.translation,
+                        quaternion=rr.Quaternion(
+                            xyzw=list(sample.pose.quaternion_xyzw)
+                        ),
+                    ),
+                )
+                calibration: tuple[
+                    tuple[float, float, float, float], tuple[int, int]
+                ] = (
+                    sample.pose.intrinsics_fx_fy_cx_cy,
+                    sample.pose.resolution_wh,
+                )
+                if calibration != self._last_calibration:
+                    fx: float = sample.pose.intrinsics_fx_fy_cx_cy[0]
+                    fy: float = sample.pose.intrinsics_fx_fy_cx_cy[1]
+                    cx: float = sample.pose.intrinsics_fx_fy_cx_cy[2]
+                    cy: float = sample.pose.intrinsics_fx_fy_cx_cy[3]
+                    self.recording.log(
+                        "world/camera/pinhole",
+                        rr.Pinhole(
+                            image_from_camera=[
+                                [fx, 0.0, cx],
+                                [0.0, fy, cy],
+                                [0.0, 0.0, 1.0],
+                            ],
+                            resolution=list(sample.pose.resolution_wh),
+                            camera_xyz=rr.ViewCoordinates.RUB,
+                            image_plane_distance=0.3,
+                        ),
+                    )
+                    self._last_calibration = calibration
+                self.recording.log(
+                    "world/camera/pinhole/video",
+                    rr.VideoStream(
+                        codec=rr.VideoCodec.H264,
+                        sample=sample.payload,
+                        is_keyframe=sample.keyframe,
+                    ),
+                )
+                return
             self.recording.log(
                 f"video/{sample.device_id}",
                 rr.VideoStream(

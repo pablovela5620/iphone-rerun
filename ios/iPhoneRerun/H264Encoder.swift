@@ -34,7 +34,10 @@ final class H264Encoder {
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: 4_000_000 as CFNumber)
+        // ~0.15 bits/pixel/frame at 30 fps: ≈4 Mbps at 720p, ≈12 Mbps for the
+        // larger ARKit formats — a fixed bitrate starved the bigger frames.
+        let averageBitRate = Int(Double(width) * Double(height) * 30.0 * 0.15)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: averageBitRate as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 30 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
@@ -60,7 +63,12 @@ final class H264Encoder {
             infoFlagsOut: nil
         ) { [callbackQueue] status, _, encodedBuffer in
             // VideoToolbox invokes this on its own thread; hop to the caller's queue.
-            guard status == noErr, let encodedBuffer else { return }
+            guard status == noErr, let encodedBuffer else {
+                if status != noErr {
+                    appLog.error("encoder: VTCompressionSession frame failed, status=\(status)")
+                }
+                return
+            }
             callbackQueue.async {
                 guard let sample = Self.annexBSample(from: encodedBuffer) else { return }
                 onSample(sample.ptsNs, sample.keyframe, sample.data)

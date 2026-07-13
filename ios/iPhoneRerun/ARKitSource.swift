@@ -97,6 +97,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     func session(_ session: ARSession, didFailWithError error: Error) {
         appLog.error("arkit: session failed: \(error)")
         onError?(String(describing: error))
+        stopLocked()
     }
 
     private static func poseHeader(from camera: ARCamera) -> ArkitPoseHeader {

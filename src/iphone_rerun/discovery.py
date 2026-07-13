@@ -9,6 +9,7 @@ registration process lives.
 
 import socket
 import subprocess
+import time
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -72,6 +73,13 @@ class ServiceAdvertiser:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        # dns-sd exits immediately on bad arguments or a dead mDNSResponder;
+        # without this check the advertisement would vanish silently.
+        time.sleep(0.2)
+        exit_code: int | None = self._process.poll()
+        if exit_code is not None:
+            self._process = None
+            raise RuntimeError(f"dns-sd registration exited immediately with code {exit_code}")
         return local_ip_address()
 
     def unregister(self) -> None:

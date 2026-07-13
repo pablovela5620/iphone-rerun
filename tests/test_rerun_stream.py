@@ -5,14 +5,14 @@ from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
 
 
+def _tiny_samples() -> list[SyntheticSample]:
+    """Generate a minimal synthetic H.264 sequence for logger tests."""
+    return generate_h264_samples(width=160, height=96, fps=4, duration_seconds=0.5)
+
+
 def test_video_samples_produce_incremental_rrd_bytes() -> None:
     """The first normalized sample and later samples emit stream chunks."""
-    encoded: list[SyntheticSample] = generate_h264_samples(
-        width=160,
-        height=96,
-        fps=4,
-        duration_seconds=0.5,
-    )
+    encoded: list[SyntheticSample] = _tiny_samples()
     logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-test")
     first: SyntheticSample = encoded[0]
     logger.log_sample(
@@ -43,12 +43,7 @@ def test_video_samples_produce_incremental_rrd_bytes() -> None:
 
 def test_posed_video_sample_produces_rrd_bytes() -> None:
     """An ARKit video sample logs a world-space camera and video stream."""
-    encoded: list[SyntheticSample] = generate_h264_samples(
-        width=160,
-        height=96,
-        fps=4,
-        duration_seconds=0.5,
-    )
+    encoded: list[SyntheticSample] = _tiny_samples()
     logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-arkit-test")
     first: SyntheticSample = encoded[0]
     pose: ArkitPose = ArkitPose(
@@ -73,12 +68,7 @@ def test_posed_video_sample_produces_rrd_bytes() -> None:
 
 def test_posed_and_unposed_samples_can_be_interleaved() -> None:
     """A logger accepts ARKit and plain video samples on one timeline."""
-    encoded: list[SyntheticSample] = generate_h264_samples(
-        width=160,
-        height=96,
-        fps=4,
-        duration_seconds=0.5,
-    )
+    encoded: list[SyntheticSample] = _tiny_samples()
     logger: VideoLogger = VideoLogger.create(
         application_id="iphone-rerun-interleaved-test"
     )

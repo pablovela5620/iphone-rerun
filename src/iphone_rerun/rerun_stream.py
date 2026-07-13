@@ -29,9 +29,13 @@ class VideoLogger:
     _latest_time_seconds: float = 0.0
     """Latest normalized video timeline position in seconds."""
     _last_calibration: tuple[
-        tuple[float, float, float, float], tuple[int, int]
+        tuple[int, int, int, int], tuple[int, int]
     ] | None = None
-    """Most recently logged ARKit intrinsics and capture resolution."""
+    """Whole-pixel-rounded intrinsics and resolution last logged as a Pinhole.
+
+    Rounded because ARKit autofocus jitters fx/fy by sub-pixel amounts every
+    frame; exact comparison would re-log the Pinhole on nearly every sample.
+    """
 
     @classmethod
     def create(cls, application_id: str) -> Self:
@@ -82,10 +86,15 @@ class VideoLogger:
                         ),
                     ),
                 )
-                calibration: tuple[
-                    tuple[float, float, float, float], tuple[int, int]
-                ] = (
-                    sample.pose.intrinsics_fx_fy_cx_cy,
+                fx_i: int
+                fy_i: int
+                cx_i: int
+                cy_i: int
+                fx_i, fy_i, cx_i, cy_i = (
+                    round(value) for value in sample.pose.intrinsics_fx_fy_cx_cy
+                )
+                calibration: tuple[tuple[int, int, int, int], tuple[int, int]] = (
+                    (fx_i, fy_i, cx_i, cy_i),
                     sample.pose.resolution_wh,
                 )
                 if calibration != self._last_calibration:

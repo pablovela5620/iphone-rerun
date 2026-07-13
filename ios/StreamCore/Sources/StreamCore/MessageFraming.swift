@@ -38,6 +38,9 @@ public struct ArkitPoseHeader: Equatable, Sendable {
 /// Mirrors `iphone_rerun.protocol` on the Python side; the phone only encodes.
 public enum MessageFraming {
     public static let protocolVersion = 1
+    /// Bonjour service type the coordinator advertises; mirrored by
+    /// `iphone_rerun.discovery.SERVICE_TYPE` and the Info.plist entry.
+    public static let bonjourServiceType = "_iphone-rerun._tcp"
 
     public static func encodeHello(deviceID: String, model: String? = nil, camera: String? = nil) -> Data {
         var header: [String: Any] = [

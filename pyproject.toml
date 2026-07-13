@@ -15,14 +15,19 @@ platforms = ["osx-arm64"]
 [tool.pixi.pypi-dependencies]
 iphone_rerun = { path = ".", editable = true }
 
+# Dev-phone identity, the single home for values shared by tasks and scripts.
+[tool.pixi.activation.env]
+MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5"
+APP_BUNDLE = "com.emve.iPhoneRerun"
+
 [tool.pixi.tasks]
 app = "python -m iphone_rerun.app"
 synthetic-client = "python -m iphone_rerun.synthetic_client"
 test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" } }
-ios-build = { cmd = "xcodegen generate && xcodebuild -project iPhoneRerun.xcodeproj -scheme iPhoneRerun -destination id=$MINI1_UDID -derivedDataPath build/dd -allowProvisioningUpdates build", cwd = "ios", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
-ios-install = { cmd = "xcrun devicectl device install app --device $MINI1_UDID build/dd/Build/Products/Debug-iphoneos/iPhoneRerun.app", cwd = "ios", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
-ios-launch = { cmd = "xcrun devicectl device process launch --console --device $MINI1_UDID com.emve.iPhoneRerun", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
-ios-terminate = { cmd = "xcrun devicectl device process terminate --device $MINI1_UDID --pid $(xcrun devicectl device info processes --device $MINI1_UDID 2>/dev/null | grep 'iPhoneRerun.app/iPhoneRerun' | awk '{print $1}')", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
+ios-build = { cmd = "xcodegen generate && xcodebuild -project iPhoneRerun.xcodeproj -scheme iPhoneRerun -destination id=$MINI1_UDID -derivedDataPath build/dd -allowProvisioningUpdates build", cwd = "ios" }
+ios-install = { cmd = "xcrun devicectl device install app --device $MINI1_UDID build/dd/Build/Products/Debug-iphoneos/iPhoneRerun.app", cwd = "ios" }
+ios-launch = "xcrun devicectl device process launch --console --device $MINI1_UDID $APP_BUNDLE"
+ios-terminate = "xcrun devicectl device process terminate --device $MINI1_UDID --pid $(xcrun devicectl device info processes --device $MINI1_UDID 2>/dev/null | grep 'iPhoneRerun.app/iPhoneRerun' | awk '{print $1}')"
 swift-test = { cmd = "swift test", cwd = "ios/StreamCore" }
 
 [tool.pixi.dependencies]

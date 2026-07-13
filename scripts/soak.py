@@ -6,16 +6,20 @@ coordinator started via `pixi run app` and the app installed on Mini1.
 """
 
 import json
+import os
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import tyro
+
 from iphone_rerun.app import STATUS_FILE
 
-MINI1_UDID: str = "E9766329-FF80-5DA2-84E6-DF305155E0C5"
-APP_BUNDLE: str = "com.emve.iPhoneRerun"
+MINI1_UDID: str = os.environ["MINI1_UDID"]
+"""Dev-phone UDID from the pixi activation env (run via `pixi run`)."""
+APP_BUNDLE: str = os.environ["APP_BUNDLE"]
+"""App bundle identifier from the pixi activation env."""
 RECOVERY_TIMEOUT_SECONDS: float = 120.0
 """Worst observed recovery is ~90s: pixi app spawn (~10s) + client backoff
 (cap 8s) + up to two 10s connect-watchdog rounds while mDNS re-resolves."""
@@ -127,9 +131,13 @@ def relaunch_phone_app() -> None:
     )
 
 
-def main() -> None:
-    """Run the alternating soak cycles."""
-    cycles: int = int(sys.argv[1]) if len(sys.argv) > 1 else 6
+def main(cycles: int = 6) -> None:
+    """Run the alternating soak cycles.
+
+    Args:
+        cycles: Number of disruption cycles, alternating coordinator
+            restarts and app relaunches.
+    """
     print(f"soak: {cycles} cycles, waiting for initial stream")
     status: Status = wait_for_streaming()
     print(f"soak: baseline streaming ok, device={status.device_id}")
@@ -152,4 +160,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    tyro.cli(main)

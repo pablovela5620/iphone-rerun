@@ -4,6 +4,9 @@ options:
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
+packages:
+  StreamCore:
+    path: StreamCore
 settings:
   base:
     DEVELOPMENT_TEAM: GSY8JB6N39
@@ -14,6 +17,8 @@ targets:
     type: application
     platform: iOS
     sources: [iPhoneRerun]
+    dependencies:
+      - package: StreamCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.iPhoneRerun

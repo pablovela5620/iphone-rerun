@@ -1,0 +1,640 @@
+{
+  "builtTestProducts" : [
+    {
+      "binaryPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.xctest/Contents/MacOS/StreamCorePackageTests",
+      "packagePath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore",
+      "productName" : "StreamCorePackageTests"
+    }
+  ],
+  "copyCommands" : {
+
+  },
+  "explicitTargetDependencyImportCheckingMode" : {
+    "none" : {
+
+    }
+  },
+  "generatedSourceTargetSet" : [
+
+  ],
+  "pluginDescriptions" : [
+
+  ],
+  "swiftCommands" : {
+    "C.StreamCore-arm64-apple-macosx-debug.module" : {
+      "executable" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "fileList" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/sources",
+      "importPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules",
+      "inputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/AnnexB.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/BackoffSchedule.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/MessageFraming.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/sources"
+        }
+      ],
+      "isLibrary" : true,
+      "moduleName" : "StreamCore",
+      "moduleOutputPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCore.swiftmodule",
+      "objects" : [
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB.swift.o",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule.swift.o",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming.swift.o"
+      ],
+      "otherArguments" : [
+        "-target",
+        "arm64-apple-macosx14.0",
+        "-incremental",
+        "-enable-batch-mode",
+        "-serialize-diagnostics",
+        "-index-store-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/index/store",
+        "-Onone",
+        "-enable-testing",
+        "-j10",
+        "-DSWIFT_PACKAGE",
+        "-DDEBUG",
+        "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+        "-module-cache-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/ModuleCache",
+        "-parseable-output",
+        "-parse-as-library",
+        "-emit-objc-header",
+        "-emit-objc-header-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/include/StreamCore-Swift.h",
+        "-swift-version",
+        "5",
+        "-plugin-path",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+        "-sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-I",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-L",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-g",
+        "-Xcc",
+        "-isysroot",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-Xcc",
+        "-fPIC",
+        "-Xcc",
+        "-g",
+        "-package-name",
+        "streamcore"
+      ],
+      "outputFileMapPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/output-file-map.json",
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCore.swiftmodule"
+        }
+      ],
+      "prepareForIndexing" : false,
+      "sources" : [
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/AnnexB.swift",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/BackoffSchedule.swift",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/MessageFraming.swift"
+      ],
+      "tempsPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build",
+      "wholeModuleOptimization" : false
+    },
+    "C.StreamCorePackageTests-arm64-apple-macosx-debug.module" : {
+      "executable" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "fileList" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/sources",
+      "importPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules",
+      "inputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.derived/runner.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCoreTests.swiftmodule"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/sources"
+        }
+      ],
+      "isLibrary" : true,
+      "moduleName" : "StreamCorePackageTests",
+      "moduleOutputPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCorePackageTests.swiftmodule",
+      "objects" : [
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/runner.swift.o"
+      ],
+      "otherArguments" : [
+        "-target",
+        "arm64-apple-macosx14.0",
+        "-incremental",
+        "-enable-batch-mode",
+        "-serialize-diagnostics",
+        "-index-store-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/index/store",
+        "-Onone",
+        "-enable-testing",
+        "-Xfrontend",
+        "-enable-cross-import-overlays",
+        "-j10",
+        "-DSWIFT_PACKAGE",
+        "-DDEBUG",
+        "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+        "-module-cache-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/ModuleCache",
+        "-parseable-output",
+        "-parse-as-library",
+        "-emit-objc-header",
+        "-emit-objc-header-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/include/StreamCorePackageTests-Swift.h",
+        "-plugin-path",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+        "-sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-I",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-L",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-g",
+        "-Xcc",
+        "-isysroot",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-Xcc",
+        "-fPIC",
+        "-Xcc",
+        "-g",
+        "-package-name",
+        "streamcore"
+      ],
+      "outputFileMapPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/output-file-map.json",
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/runner.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCorePackageTests.swiftmodule"
+        }
+      ],
+      "prepareForIndexing" : false,
+      "sources" : [
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.derived/runner.swift"
+      ],
+      "tempsPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build",
+      "wholeModuleOptimization" : false
+    },
+    "C.StreamCoreTests-arm64-apple-macosx-debug.module" : {
+      "executable" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "fileList" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/sources",
+      "importPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules",
+      "inputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Tests/StreamCoreTests/StreamCoreTests.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCore.swiftmodule"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/sources"
+        }
+      ],
+      "isLibrary" : true,
+      "moduleName" : "StreamCoreTests",
+      "moduleOutputPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCoreTests.swiftmodule",
+      "objects" : [
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/StreamCoreTests.swift.o"
+      ],
+      "otherArguments" : [
+        "-target",
+        "arm64-apple-macosx14.0",
+        "-incremental",
+        "-enable-batch-mode",
+        "-serialize-diagnostics",
+        "-index-store-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/index/store",
+        "-Onone",
+        "-enable-testing",
+        "-Xfrontend",
+        "-enable-cross-import-overlays",
+        "-j10",
+        "-DSWIFT_PACKAGE",
+        "-DDEBUG",
+        "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+        "-module-cache-path",
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/ModuleCache",
+        "-parseable-output",
+        "-parse-as-library",
+        "-swift-version",
+        "5",
+        "-plugin-path",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+        "-sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-I",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-L",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-g",
+        "-Xcc",
+        "-isysroot",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-Xcc",
+        "-fPIC",
+        "-Xcc",
+        "-g",
+        "-package-name",
+        "streamcore"
+      ],
+      "outputFileMapPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/output-file-map.json",
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/StreamCoreTests.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules/StreamCoreTests.swiftmodule"
+        }
+      ],
+      "prepareForIndexing" : false,
+      "sources" : [
+        "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Tests/StreamCoreTests/StreamCoreTests.swift"
+      ],
+      "tempsPath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build",
+      "wholeModuleOptimization" : false
+    }
+  },
+  "swiftFrontendCommands" : {
+
+  },
+  "swiftTargetScanArgs" : {
+    "StreamCore" : [
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "-module-name",
+      "StreamCore",
+      "-package-name",
+      "streamcore",
+      "-c",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/AnnexB.swift",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/BackoffSchedule.swift",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/MessageFraming.swift",
+      "-I",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules",
+      "-target",
+      "arm64-apple-macosx14.0",
+      "-incremental",
+      "-enable-batch-mode",
+      "-serialize-diagnostics",
+      "-index-store-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/index/store",
+      "-Onone",
+      "-enable-testing",
+      "-j10",
+      "-DSWIFT_PACKAGE",
+      "-DDEBUG",
+      "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+      "-module-cache-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/ModuleCache",
+      "-parseable-output",
+      "-parse-as-library",
+      "-emit-objc-header",
+      "-emit-objc-header-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/include/StreamCore-Swift.h",
+      "-swift-version",
+      "5",
+      "-plugin-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+      "-sdk",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-I",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-L",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-g",
+      "-Xcc",
+      "-isysroot",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-Xcc",
+      "-fPIC",
+      "-Xcc",
+      "-g",
+      "-package-name",
+      "streamcore",
+      "-driver-use-frontend-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    ],
+    "StreamCorePackageTests" : [
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "-module-name",
+      "StreamCorePackageTests",
+      "-package-name",
+      "streamcore",
+      "-c",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.derived/runner.swift",
+      "-I",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules",
+      "-target",
+      "arm64-apple-macosx14.0",
+      "-incremental",
+      "-enable-batch-mode",
+      "-serialize-diagnostics",
+      "-index-store-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/index/store",
+      "-Onone",
+      "-enable-testing",
+      "-Xfrontend",
+      "-enable-cross-import-overlays",
+      "-j10",
+      "-DSWIFT_PACKAGE",
+      "-DDEBUG",
+      "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+      "-module-cache-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/ModuleCache",
+      "-parseable-output",
+      "-parse-as-library",
+      "-emit-objc-header",
+      "-emit-objc-header-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/include/StreamCorePackageTests-Swift.h",
+      "-plugin-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+      "-sdk",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-I",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-L",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-g",
+      "-Xcc",
+      "-isysroot",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-Xcc",
+      "-fPIC",
+      "-Xcc",
+      "-g",
+      "-package-name",
+      "streamcore",
+      "-driver-use-frontend-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    ],
+    "StreamCoreTests" : [
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "-module-name",
+      "StreamCoreTests",
+      "-package-name",
+      "streamcore",
+      "-c",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Tests/StreamCoreTests/StreamCoreTests.swift",
+      "-I",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/Modules",
+      "-target",
+      "arm64-apple-macosx14.0",
+      "-incremental",
+      "-enable-batch-mode",
+      "-serialize-diagnostics",
+      "-index-store-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/index/store",
+      "-Onone",
+      "-enable-testing",
+      "-Xfrontend",
+      "-enable-cross-import-overlays",
+      "-j10",
+      "-DSWIFT_PACKAGE",
+      "-DDEBUG",
+      "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+      "-module-cache-path",
+      "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/ModuleCache",
+      "-parseable-output",
+      "-parse-as-library",
+      "-swift-version",
+      "5",
+      "-plugin-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+      "-sdk",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-I",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-L",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-g",
+      "-Xcc",
+      "-isysroot",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-Xcc",
+      "-fPIC",
+      "-Xcc",
+      "-g",
+      "-package-name",
+      "streamcore",
+      "-driver-use-frontend-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    ]
+  },
+  "targetDependencyMap" : {
+    "StreamCore" : [
+
+    ],
+    "StreamCorePackageTests" : [
+      "StreamCoreTests",
+      "StreamCore"
+    ],
+    "StreamCoreTests" : [
+      "StreamCore"
+    ]
+  },
+  "testDiscoveryCommands" : {
+
+  },
+  "testEntryPointCommands" : {
+    "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.derived/runner.swift" : {
+      "inputs" : [
+
+      ],
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.derived/runner.swift"
+        }
+      ]
+    }
+  },
+  "traitConfiguration" : {
+    "default" : {
+
+    }
+  },
+  "writeCommands" : {
+    "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/sources" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<sources-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/AnnexB.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/BackoffSchedule.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/MessageFraming.swift"
+        }
+      ],
+      "outputFilePath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/sources"
+    },
+    "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/sources" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<sources-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.derived/runner.swift"
+        }
+      ],
+      "outputFilePath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/sources"
+    },
+    "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.product/Objects.LinkFileList" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<link-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.build/runner.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/StreamCoreTests.swift.o"
+        }
+      ],
+      "outputFilePath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCorePackageTests.product/Objects.LinkFileList"
+    },
+    "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/sources" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<sources-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Tests/StreamCoreTests/StreamCoreTests.swift"
+        }
+      ],
+      "outputFilePath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCoreTests.build/sources"
+    },
+    "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt" : {
+      "alwaysOutOfDate" : true,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<swift-get-version>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+        }
+      ],
+      "outputFilePath" : "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+    }
+  }
+}

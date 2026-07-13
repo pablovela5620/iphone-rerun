@@ -16,6 +16,8 @@ platforms = ["osx-arm64"]
 iphone_rerun = { path = ".", editable = true }
 
 [tool.pixi.tasks]
+app = "python -m iphone_rerun.app"
+synthetic-client = "python -m iphone_rerun.synthetic_client"
 test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" } }
 
 [tool.pixi.dependencies]

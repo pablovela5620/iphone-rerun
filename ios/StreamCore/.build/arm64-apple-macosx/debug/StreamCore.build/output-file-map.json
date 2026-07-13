@@ -1,0 +1,26 @@
+{
+  "": {
+    "swift-dependencies": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/primary.swiftdeps"
+  },
+  "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/AnnexB.swift": {
+    "dependencies": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB.d",
+    "object": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB.swift.o",
+    "swiftmodule": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB~partial.swiftmodule",
+    "swift-dependencies": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB.swiftdeps",
+    "diagnostics": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/AnnexB.dia"
+  },
+  "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/BackoffSchedule.swift": {
+    "dependencies": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule.d",
+    "object": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule.swift.o",
+    "swiftmodule": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule~partial.swiftmodule",
+    "swift-dependencies": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule.swiftdeps",
+    "diagnostics": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/BackoffSchedule.dia"
+  },
+  "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/Sources/StreamCore/MessageFraming.swift": {
+    "dependencies": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming.d",
+    "object": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming.swift.o",
+    "swiftmodule": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming~partial.swiftmodule",
+    "swift-dependencies": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming.swiftdeps",
+    "diagnostics": "/Users/pablo/0Dev/personal/iphone-rerun/ios/StreamCore/.build/arm64-apple-macosx/debug/StreamCore.build/MessageFraming.dia"
+  }
+}

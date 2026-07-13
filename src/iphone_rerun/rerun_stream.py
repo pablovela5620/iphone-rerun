@@ -1,0 +1,93 @@
+"""Thread-safe bridge from ingest samples to a Rerun binary stream."""
+
+from _thread import LockType
+from dataclasses import dataclass
+from threading import Lock
+from typing import Self
+from uuid import uuid4
+
+import rerun as rr
+from rerun.recording_stream import BinaryStream
+
+from iphone_rerun.protocol import VideoSample
+
+
+@dataclass(slots=True)
+class VideoLogger:
+    """Log H.264 samples and expose their serialized RRD bytes."""
+
+    recording: rr.RecordingStream
+    """Recording receiving video and status archetypes."""
+    stream: BinaryStream
+    """In-memory binary sink used by the embedded viewer."""
+    _lock: LockType
+    """Lock serializing the ingest producer and viewer consumer."""
+    _device_id: str | None = None
+    """Device whose presentation timestamp currently defines the time base."""
+    _base_pts_ns: int | None = None
+    """First presentation timestamp observed for the current device."""
+    _latest_time_seconds: float = 0.0
+    """Latest normalized video timeline position in seconds."""
+
+    @classmethod
+    def create(cls, application_id: str) -> Self:
+        """Create a recording backed by a readable binary stream.
+
+        Args:
+            application_id: Rerun application identifier.
+
+        Returns:
+            Ready-to-use video logger.
+        """
+        recording_id: str = uuid4().hex
+        recording: rr.RecordingStream = rr.RecordingStream(
+            application_id=application_id,
+            recording_id=recording_id,
+        )
+        stream: BinaryStream = recording.binary_stream()
+        return cls(recording=recording, stream=stream, _lock=Lock())
+
+    def log_sample(self, sample: VideoSample) -> None:
+        """Log one H.264 access unit at its normalized presentation time.
+
+        Args:
+            sample: Ingest sample containing Annex-B H.264 bytes.
+        """
+        with self._lock:
+            if sample.device_id != self._device_id:
+                self._device_id = sample.device_id
+                self._base_pts_ns = sample.pts_ns
+            if self._base_pts_ns is None:
+                self._base_pts_ns = sample.pts_ns
+            relative_pts_ns: int = sample.pts_ns - self._base_pts_ns
+            relative_seconds: float = relative_pts_ns / 1_000_000_000.0
+            self._latest_time_seconds = relative_seconds
+            self.recording.set_time("video", duration=relative_seconds)
+            self.recording.log(
+                f"video/{sample.device_id}",
+                rr.VideoStream(
+                    codec=rr.VideoCodec.H264,
+                    sample=sample.payload,
+                    is_keyframe=sample.keyframe,
+                ),
+            )
+
+    def drain(self) -> bytes:
+        """Read currently buffered RRD bytes without blocking.
+
+        Returns:
+            Buffered RRD data, or empty bytes when no data is available.
+        """
+        with self._lock:
+            chunk: bytes | None = self.stream.read()
+        return b"" if chunk is None else chunk
+
+    def log_status(self, message: str) -> None:
+        """Log a status message at the latest video timeline position.
+
+        Args:
+            message: Human-readable status text.
+        """
+        with self._lock:
+            self.recording.set_time("video", duration=self._latest_time_seconds)
+            self.recording.log("status", rr.TextLog(message))

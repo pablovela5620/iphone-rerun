@@ -1,38 +1,35 @@
 import XCTest
 
-/// Launches the app and auto-taps the one-time camera and local-network
-/// permission alerts from springboard, so no human touches the phone.
+/// Launches the app, auto-taps any permission alerts (normally none — grants
+/// persist for this bundle ID), and waits for live streaming to begin.
+/// Note: UI testing over Wi-Fi pairing is flaky on this setup; the primary
+/// verification loop is coordinator-side. This test is for USB/CI use.
 final class PermissionBootstrapTests: XCTestCase {
     @MainActor
-    func testBootstrapReadyWithAutoGrantedPermissions() throws {
+    func testReachesStreamingState() throws {
         let app = XCUIApplication()
         app.launch()
 
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let allowLabels = ["Allow", "OK", "Allow While Using App", "Allow Full Access"]
-        let ready = app.staticTexts["bootstrap-ready"]
-        let failed = app.staticTexts["bootstrap-failed"]
+        let streaming = app.staticTexts["stream-active"]
 
-        let deadline = Date().addingTimeInterval(120)
+        let deadline = Date().addingTimeInterval(90)
         while Date() < deadline {
-            if ready.exists || failed.exists { break }
-            var tappedThisPass = false
+            if streaming.exists { break }
+            var tapped = false
             for label in allowLabels {
                 let button = springboard.buttons[label]
                 if button.exists {
                     button.tap()
-                    tappedThisPass = true
+                    tapped = true
                     break
                 }
             }
-            if !tappedThisPass {
+            if !tapped {
                 RunLoop.current.run(until: Date().addingTimeInterval(1))
             }
         }
-
-        if failed.exists {
-            XCTFail("bootstrap reported FAILED — see idevicesyslog for details")
-        }
-        XCTAssertTrue(ready.waitForExistence(timeout: 10), "bootstrap never reached READY")
+        XCTAssertTrue(streaming.waitForExistence(timeout: 10), "app never reached streaming state")
     }
 }

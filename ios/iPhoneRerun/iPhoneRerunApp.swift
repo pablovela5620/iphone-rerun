@@ -4,51 +4,51 @@ import SwiftUI
 struct IPhoneRerunApp: App {
     var body: some Scene {
         WindowGroup {
-            BootstrapView()
+            StreamView()
         }
     }
 }
 
-/// Diagnostic-only screen: shows check state, offers no controls.
-struct BootstrapView: View {
-    @State private var model = BootstrapModel()
+/// Diagnostic-only screen: shows connection state and counters, no controls.
+struct StreamView: View {
+    @State private var model = StreamModel()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("iphone-rerun bootstrap")
+        VStack(alignment: .leading, spacing: 14) {
+            Text("iphone-rerun")
                 .font(.title2.bold())
-            checkRow("Camera permission", model.cameraPermission)
-            checkRow("Ultra-wide camera", model.ultraWide)
-            checkRow("Frame capture", model.frames)
-            checkRow("Coordinator reachability", model.network)
+            row("State", model.clientState.label)
+            row("Camera", model.cameraGranted.map { $0 ? "granted" : "denied" } ?? "…")
+            row("Frames captured", "\(model.framesCaptured)")
+            row("Samples encoded", "\(model.samplesEncoded)")
+            row("Samples sent", "\(model.samplesSent)")
+            row("Reconnects", "\(model.reconnectCount)")
+            if let error = model.lastError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
             Spacer()
-            if model.allPassed {
-                Text("READY")
+            if case .streaming = model.clientState {
+                Text("STREAMING")
                     .font(.title.bold())
                     .foregroundStyle(.green)
-                    .accessibilityIdentifier("bootstrap-ready")
-            } else if model.anyFailed {
-                Text("FAILED")
-                    .font(.title.bold())
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("bootstrap-failed")
+                    .accessibilityIdentifier("stream-active")
             }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task {
             UIApplication.shared.isIdleTimerDisabled = true
-            await model.run()
+            await model.start()
         }
     }
 
-    private func checkRow(_ title: String, _ state: CheckState) -> some View {
-        HStack(alignment: .top) {
-            Text(state.symbol)
-            VStack(alignment: .leading) {
-                Text(title).font(.headline)
-                Text(state.detail).font(.caption).foregroundStyle(.secondary)
-            }
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).font(.subheadline).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).font(.subheadline.monospacedDigit())
         }
     }
 }

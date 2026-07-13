@@ -1,0 +1,142 @@
+"""Synthetic H.264 video generation for local ingest testing."""
+
+from dataclasses import dataclass
+from fractions import Fraction
+
+import av
+import numpy as np
+
+
+@dataclass(slots=True, frozen=True)
+class SyntheticSample:
+    """One encoded synthetic H.264 access unit."""
+
+    pts_ns: int
+    """Presentation timestamp in nanoseconds."""
+    keyframe: bool
+    """Whether the access unit is independently decodable."""
+    data: bytes
+    """Annex-B encoded H.264 access-unit bytes."""
+
+
+def _render_frame(width: int, height: int, frame_index: int) -> np.ndarray:
+    """Render one vivid moving RGB test frame.
+
+    Args:
+        width: Frame width in pixels.
+        height: Frame height in pixels.
+        frame_index: Zero-based animation frame number.
+
+    Returns:
+        RGB uint8 image with shape ``(height, width, 3)``.
+    """
+    x_w: np.ndarray = np.arange(width, dtype=np.uint16)[None, :]
+    y_h: np.ndarray = np.arange(height, dtype=np.uint16)[:, None]
+    rgb_hwc: np.ndarray = np.empty((height, width, 3), dtype=np.uint8)
+    rgb_hwc[..., 0] = (x_w + frame_index * 7) % 256
+    rgb_hwc[..., 1] = (y_h * 2 + frame_index * 11) % 256
+    rgb_hwc[..., 2] = ((x_w // 2) + (y_h // 2) + frame_index * 17) % 256
+
+    square_size: int = max(12, min(width, height) // 5)
+    travel_x: int = max(1, width - square_size)
+    travel_y: int = max(1, height - square_size)
+    square_x: int = (frame_index * 13) % (2 * travel_x)
+    square_y: int = (frame_index * 9) % (2 * travel_y)
+    square_x = min(square_x, 2 * travel_x - square_x)
+    square_y = min(square_y, 2 * travel_y - square_y)
+    rgb_hwc[square_y : square_y + square_size, square_x : square_x + square_size] = (
+        255,
+        255,
+        32,
+    )
+
+    stripe_height: int = min(16, height)
+    stripe_width: int = max(1, width // 16)
+    bit_index: int
+    for bit_index in range(16):
+        stripe_start: int = bit_index * stripe_width
+        stripe_end: int = min(width, stripe_start + stripe_width)
+        stripe_value: int = 255 if frame_index & (1 << bit_index) else 0
+        rgb_hwc[:stripe_height, stripe_start:stripe_end] = (
+            stripe_value,
+            32,
+            255 - stripe_value,
+        )
+    return rgb_hwc
+
+
+def generate_h264_samples(
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 30,
+    duration_seconds: float = 4.0,
+) -> list[SyntheticSample]:
+    """Generate a vivid synthetic Annex-B H.264 sequence.
+
+    Args:
+        width: Encoded frame width in pixels.
+        height: Encoded frame height in pixels.
+        fps: Frames per second and encoder time-base denominator.
+        duration_seconds: Approximate generated duration in seconds.
+
+    Returns:
+        Encoded access units in presentation order.
+
+    Raises:
+        ValueError: If dimensions, frame rate, or duration are not positive.
+    """
+    if width <= 0 or height <= 0 or fps <= 0 or duration_seconds <= 0.0:
+        raise ValueError("width, height, fps, and duration_seconds must be positive")
+
+    time_base: Fraction = Fraction(1, fps)
+    codec: av.CodecContext = av.CodecContext.create("libx264", "w")
+    codec.width = width
+    codec.height = height
+    codec.pix_fmt = "yuv420p"
+    codec.time_base = time_base
+    codec.framerate = Fraction(fps, 1)
+    codec.options = {
+        "g": "30",
+        "tune": "zerolatency",
+        "repeat_headers": "1",
+        "x264-params": "repeat-headers=1",
+    }
+    codec.open()
+
+    samples: list[SyntheticSample] = []
+
+    def append_packets(packets: list[av.Packet]) -> None:
+        """Append encoded packets as public synthetic samples.
+
+        Args:
+            packets: Packets returned by the encoder.
+        """
+        packet: av.Packet
+        for packet in packets:
+            if packet.pts is None or packet.time_base is None:
+                raise RuntimeError("H.264 encoder returned a packet without timing")
+            pts_seconds: Fraction = packet.pts * packet.time_base
+            pts_ns: int = round(float(pts_seconds) * 1_000_000_000)
+            data: bytes = bytes(packet)
+            samples.append(
+                SyntheticSample(
+                    pts_ns=pts_ns,
+                    keyframe=packet.is_keyframe,
+                    data=data,
+                )
+            )
+
+    frame_count: int = round(fps * duration_seconds)
+    frame_index: int
+    for frame_index in range(frame_count):
+        rgb_hwc: np.ndarray = _render_frame(width, height, frame_index)
+        rgb_frame: av.VideoFrame = av.VideoFrame.from_ndarray(rgb_hwc, format="rgb24")
+        yuv_frame: av.VideoFrame = rgb_frame.reformat(format="yuv420p")
+        yuv_frame.pts = frame_index
+        yuv_frame.time_base = time_base
+        encoded_packets: list[av.Packet] = codec.encode(yuv_frame)
+        append_packets(encoded_packets)
+
+    flushed_packets: list[av.Packet] = codec.encode(None)
+    append_packets(flushed_packets)
+    return samples

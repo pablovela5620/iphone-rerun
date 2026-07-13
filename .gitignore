@@ -1,0 +1,15 @@
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+
+# xcodegen output — regenerate with `xcodegen generate` in ios/
+ios/iPhoneRerun.xcodeproj/
+ios/build/
+ios/DerivedData/
+
+# playwright-cli session artifacts
+.playwright-cli/
+
+# python
+__pycache__/
+*.pyc

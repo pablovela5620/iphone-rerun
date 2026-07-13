@@ -1,0 +1,55 @@
+name: iPhoneRerun
+options:
+  bundleIdPrefix: com.emve
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: GSY8JB6N39
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.9"
+targets:
+  iPhoneRerun:
+    type: application
+    platform: iOS
+    sources: [iPhoneRerun]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.emve.iPhoneRerun
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+    info:
+      path: iPhoneRerun/Info.plist
+      properties:
+        NSCameraUsageDescription: Streams the rear ultra-wide camera to the Rerun coordinator on your Mac.
+        NSLocalNetworkUsageDescription: Finds and connects to the Rerun coordinator on your local network.
+        NSBonjourServices:
+          - _iphone-rerun._tcp
+        UIApplicationSupportsIndirectInputEvents: true
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+  iPhoneRerunUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [iPhoneRerunUITests]
+    dependencies:
+      - target: iPhoneRerun
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.emve.iPhoneRerunUITests
+        TEST_TARGET_NAME: iPhoneRerun
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  iPhoneRerun:
+    build:
+      targets:
+        iPhoneRerun: all
+        iPhoneRerunUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - iPhoneRerunUITests

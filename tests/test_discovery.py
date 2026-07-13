@@ -3,9 +3,30 @@
 from iphone_rerun.discovery import SERVICE_NAME, SERVICE_TYPE, local_ip_address, registration_command
 
 
-def test_registration_command_advertises_ingest_endpoint() -> None:
+def test_registration_command_on_macos(monkeypatch) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
     command: list[str] = registration_command(port=9911)
     assert command == ["dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", "9911"]
+
+
+def test_registration_command_on_linux(monkeypatch) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    command: list[str] = registration_command(port=9911)
+    assert command == ["avahi-publish", "-s", SERVICE_NAME, SERVICE_TYPE, "9911"]
+
+
+def test_registration_command_rejects_unsupported_platform(monkeypatch) -> None:
+    import sys
+
+    import pytest
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(RuntimeError, match="no supported mDNS"):
+        registration_command(port=9911)
 
 
 def test_local_ip_address_is_dotted_quad() -> None:

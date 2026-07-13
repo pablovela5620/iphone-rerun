@@ -57,7 +57,7 @@ final class StreamModel {
             client?.sendVideoSample(ptsNs: ptsNs, keyframe: keyframe, payload: data)
             Task { @MainActor in self?.samplesEncoded += 1 }
         }
-        encoder.onCounters = { [weak self] captured, _ in
+        encoder.onCounters = { [weak self] captured in
             Task { @MainActor in self?.framesCaptured = captured }
         }
         encoder.onError = { [weak self] message in

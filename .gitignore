@@ -13,3 +13,6 @@ ios/DerivedData/
 # python
 __pycache__/
 *.pyc
+
+# swiftpm build output
+ios/StreamCore/.build/

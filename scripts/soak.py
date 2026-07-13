@@ -12,7 +12,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-STATUS_FILE: Path = Path("/tmp/iphone-rerun-status.json")
+from iphone_rerun.app import STATUS_FILE
+
 MINI1_UDID: str = "E9766329-FF80-5DA2-84E6-DF305155E0C5"
 APP_BUNDLE: str = "com.emve.iPhoneRerun"
 RECOVERY_TIMEOUT_SECONDS: float = 120.0

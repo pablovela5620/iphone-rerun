@@ -57,8 +57,6 @@ class VideoLogger:
             if sample.device_id != self._device_id:
                 self._device_id = sample.device_id
                 self._base_pts_ns = sample.pts_ns
-            if self._base_pts_ns is None:
-                self._base_pts_ns = sample.pts_ns
             relative_pts_ns: int = sample.pts_ns - self._base_pts_ns
             relative_seconds: float = relative_pts_ns / 1_000_000_000.0
             self._latest_time_seconds = relative_seconds

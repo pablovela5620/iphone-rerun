@@ -22,7 +22,7 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var encodedCount = 0
 
     var onEncodedSample: (@Sendable (_ ptsNs: Int64, _ keyframe: Bool, _ data: Data) -> Void)?
-    var onCounters: (@Sendable (_ captured: Int, _ encoded: Int) -> Void)?
+    var onCounters: (@Sendable (_ captured: Int) -> Void)?
     var onError: (@Sendable (String) -> Void)?
 
     func start() {
@@ -138,7 +138,7 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             self.queue.async { self.handleEncoded(encodedBuffer) }
         }
         if capturedCount % 150 == 0 {
-            onCounters?(capturedCount, encodedCount)
+            onCounters?(capturedCount)
         }
     }
 

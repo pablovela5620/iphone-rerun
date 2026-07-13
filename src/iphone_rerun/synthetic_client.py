@@ -1,16 +1,20 @@
 """Command-line TCP sender for the synthetic H.264 source."""
 
 import socket
-import sys
 import time
+from typing import Final
 
-from iphone_rerun.protocol import encode_hello, encode_video_sample
+import tyro
+
+from iphone_rerun.protocol import DEFAULT_INGEST_PORT, encode_hello, encode_video_sample
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
+
+DEVICE_ID: Final[str] = "synthetic-cam"
 
 
 def main(
     host: str = "127.0.0.1",
-    port: int = 9911,
+    port: int = DEFAULT_INGEST_PORT,
     loop_count: int = 1,
     fps: int = 30,
 ) -> None:
@@ -34,7 +38,7 @@ def main(
     client_socket: socket.socket = socket.create_connection((host, port))
     with client_socket:
         hello_bytes: bytes = encode_hello(
-            device_id="synthetic-cam",
+            device_id=DEVICE_ID,
             model="synthetic",
             camera="pattern",
         )
@@ -51,7 +55,7 @@ def main(
                 if remaining_seconds > 0.0:
                     time.sleep(remaining_seconds)
                 wire_bytes: bytes = encode_video_sample(
-                    device_id="synthetic-cam",
+                    device_id=DEVICE_ID,
                     pts_ns=sample.pts_ns + pts_offset_ns,
                     keyframe=sample.keyframe,
                     payload=sample.data,
@@ -63,39 +67,5 @@ def main(
     print("Synthetic stream complete")
 
 
-def _fallback_cli(arguments: list[str]) -> None:
-    """Run the CLI without tyro using simple named arguments.
-
-    Args:
-        arguments: Command-line arguments excluding the executable name.
-    """
-    values: dict[str, str] = {}
-    index: int = 0
-    while index < len(arguments):
-        name: str = arguments[index]
-        if not name.startswith("--") or index + 1 >= len(arguments):
-            raise SystemExit(
-                "usage: synthetic_client [--host HOST] [--port PORT] "
-                "[--loop-count COUNT] [--fps FPS]"
-            )
-        values[name[2:].replace("-", "_")] = arguments[index + 1]
-        index += 2
-    unknown: set[str] = set(values) - {"host", "port", "loop_count", "fps"}
-    if unknown:
-        unknown_names: str = ", ".join(sorted(unknown))
-        raise SystemExit(f"unknown arguments: {unknown_names}")
-    main(
-        host=values.get("host", "127.0.0.1"),
-        port=int(values.get("port", "9911")),
-        loop_count=int(values.get("loop_count", "1")),
-        fps=int(values.get("fps", "30")),
-    )
-
-
 if __name__ == "__main__":
-    try:
-        import tyro
-    except ImportError:
-        _fallback_cli(sys.argv[1:])
-    else:
-        tyro.cli(main)
+    tyro.cli(main)

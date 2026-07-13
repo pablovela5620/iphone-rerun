@@ -8,6 +8,8 @@ from typing import Any, Final, TypeAlias
 MAX_HEADER_LENGTH: Final[int] = 64 * 1024
 MAX_PAYLOAD_LENGTH: Final[int] = 8 * 1024 * 1024
 PROTOCOL_VERSION: Final[int] = 1
+DEFAULT_INGEST_PORT: Final[int] = 9911
+"""Coordinator TCP port (9877 would collide with Rerun's own default)."""
 
 
 class ProtocolError(Exception):
@@ -149,30 +151,39 @@ class FrameParser:
         """
         self._buffer.extend(data)
         messages: list[Message] = []
-        while len(self._buffer) >= 4:
-            header_length: int = struct.unpack(">I", self._buffer[:4])[0]
-            if header_length > MAX_HEADER_LENGTH:
-                raise ProtocolError(
-                    f"header length {header_length} exceeds {MAX_HEADER_LENGTH}"
+        view: memoryview = memoryview(self._buffer)
+        offset: int = 0
+        try:
+            while len(self._buffer) - offset >= 4:
+                header_length: int = struct.unpack_from(">I", view, offset)[0]
+                if header_length > MAX_HEADER_LENGTH:
+                    raise ProtocolError(
+                        f"header length {header_length} exceeds {MAX_HEADER_LENGTH}"
+                    )
+                frame_prefix_length: int = 4 + header_length + 4
+                if len(self._buffer) - offset < frame_prefix_length:
+                    break
+                header_bytes: bytes = bytes(view[offset + 4 : offset + 4 + header_length])
+                payload_length: int = struct.unpack_from(
+                    ">I", view, offset + 4 + header_length
+                )[0]
+                if payload_length > MAX_PAYLOAD_LENGTH:
+                    raise ProtocolError(
+                        f"payload length {payload_length} exceeds {MAX_PAYLOAD_LENGTH}"
+                    )
+                frame_length: int = frame_prefix_length + payload_length
+                if len(self._buffer) - offset < frame_length:
+                    break
+                payload: bytes = bytes(
+                    view[offset + frame_prefix_length : offset + frame_length]
                 )
-            frame_prefix_length: int = 4 + header_length + 4
-            if len(self._buffer) < frame_prefix_length:
-                break
-            header_bytes: bytes = bytes(self._buffer[4 : 4 + header_length])
-            payload_length: int = struct.unpack(
-                ">I", self._buffer[4 + header_length : frame_prefix_length]
-            )[0]
-            if payload_length > MAX_PAYLOAD_LENGTH:
-                raise ProtocolError(
-                    f"payload length {payload_length} exceeds {MAX_PAYLOAD_LENGTH}"
-                )
-            frame_length: int = frame_prefix_length + payload_length
-            if len(self._buffer) < frame_length:
-                break
-            payload: bytes = bytes(self._buffer[frame_prefix_length:frame_length])
-            del self._buffer[:frame_length]
-            header: dict[str, Any] = self._decode_header(header_bytes)
-            messages.append(self._build_message(header, payload_length, payload))
+                offset += frame_length
+                header: dict[str, Any] = self._decode_header(header_bytes)
+                messages.append(self._build_message(header, payload_length, payload))
+        finally:
+            view.release()
+            if offset:
+                del self._buffer[:offset]
         return messages
 
     @staticmethod

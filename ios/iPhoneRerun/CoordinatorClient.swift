@@ -138,7 +138,14 @@ final class CoordinatorClient: @unchecked Sendable {
                     let hello = MessageFraming.encodeHello(
                         deviceID: self.deviceID, model: self.model, camera: self.camera
                     )
-                    connection.send(content: hello, completion: .contentProcessed { _ in })
+                    connection.send(content: hello, completion: .contentProcessed { [weak self] error in
+                        guard let self, let error else { return }
+                        self.queue.async {
+                            guard generation == self.generation else { return }
+                            appLog.error("client: hello send failed: \(error)")
+                            self.handleConnectionLost()
+                        }
+                    })
                     appLog.info("client: connected, hello sent")
                     self.onStateChange?(.streaming("\(endpoint)"))
                     self.onStreamingStarted?()

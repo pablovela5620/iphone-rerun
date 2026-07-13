@@ -36,6 +36,7 @@ final class StreamModel {
     private let ultraWideSource = CaptureEncoder()
     private let arkitSource = ARKitSource()
     private var streamingActive = false
+    private var sourceRetryPending = false
 
     func start() async {
         guard client == nil else { return }
@@ -94,7 +95,11 @@ final class StreamModel {
             Task { @MainActor in self?.framesCaptured = captured }
         }
         let onError: @Sendable (String) -> Void = { [weak self] message in
-            Task { @MainActor in self?.lastError = message }
+            Task { @MainActor in
+                guard let self else { return }
+                self.lastError = message
+                self.scheduleSourceRetry()
+            }
         }
         ultraWideSource.onCounters = onCounters
         ultraWideSource.onError = onError
@@ -119,6 +124,21 @@ final class StreamModel {
         framesCaptured = 0
         guard streamingActive else { return }
         activeSource().start()
+    }
+
+    /// A capture-source failure (e.g. an ARKit runtime error) would otherwise
+    /// halt samples for good while the connection stays up; retry the active
+    /// source on a fixed pace for as long as streaming is wanted.
+    private func scheduleSourceRetry() {
+        guard streamingActive, !sourceRetryPending else { return }
+        sourceRetryPending = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            self.sourceRetryPending = false
+            guard self.streamingActive else { return }
+            appLog.info("model: retrying capture source after error")
+            self.restartActiveSource()
+        }
     }
 
     private static func launchModeOverride() -> CaptureMode? {

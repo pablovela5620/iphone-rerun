@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import queue
 import threading
 import time
 from collections.abc import Generator
@@ -15,18 +14,13 @@ import gradio as gr
 import gradio_rerun
 
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
+from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.ingest import IngestServer, IngestState
 from iphone_rerun.protocol import DEFAULT_INGEST_PORT
 from iphone_rerun.rerun_stream import VideoLogger
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
 """Machine-readable ingest state, rewritten every second for automation."""
-
-VIEWER_QUEUE_MAX_CHUNKS: Final[int] = 256
-"""Bound on buffered chunks per browser session (~25 s of drains)."""
-
-VIEWER_STALL_LIMIT: Final[int] = 100
-"""Consecutive full-queue chunks (~10 s) before a session is deemed dead."""
 
 
 class CoordinatorRuntime:
@@ -55,10 +49,7 @@ class CoordinatorRuntime:
         advertised_address: str = self.advertiser.register()
         print(f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}", flush=True)
         self.logger.log_status("Waiting for an H.264 ingest client")
-        self._viewer_lock: threading.Lock = threading.Lock()
-        self._viewer_queues: dict[int, queue.Queue[bytes]] = {}
-        self._viewer_stalls: dict[int, int] = {}
-        self._next_viewer_id: int = 0
+        self.fanout: ChunkFanout = ChunkFanout()
         threading.Thread(target=self._drain_forever, name="iphone-rerun-drain", daemon=True).start()
         threading.Thread(target=self._write_status_forever, name="iphone-rerun-status", daemon=True).start()
 
@@ -68,75 +59,31 @@ class CoordinatorRuntime:
         self.loop.run_forever()
 
     def _drain_forever(self) -> None:
-        """Continuously drain the Rerun binary stream to every subscriber.
+        """Continuously drain the Rerun binary stream into the fan-out.
 
         The BinaryStream buffers unboundedly unless read, so this runs even
-        with no browser attached (chunks are then discarded). Each browser
-        session gets its own bounded queue; a subscriber whose queue stays
-        full for many consecutive chunks is treated as dead and evicted,
-        which ends its generator.
+        with no browser attached (chunks are then discarded by the fan-out).
         """
         while True:
             chunk: bytes = self.logger.drain()
             if not chunk:
                 time.sleep(0.05)
                 continue
-            with self._viewer_lock:
-                subscribers: list[tuple[int, queue.Queue[bytes]]] = list(
-                    self._viewer_queues.items()
-                )
-            dead_ids: list[int] = []
-            for viewer_id, viewer_queue in subscribers:
-                try:
-                    viewer_queue.put_nowait(chunk)
-                    self._viewer_stalls[viewer_id] = 0
-                except queue.Full:
-                    stalls: int = self._viewer_stalls.get(viewer_id, 0) + 1
-                    self._viewer_stalls[viewer_id] = stalls
-                    if stalls > VIEWER_STALL_LIMIT:
-                        dead_ids.append(viewer_id)
-            if dead_ids:
-                with self._viewer_lock:
-                    for viewer_id in dead_ids:
-                        self._viewer_queues.pop(viewer_id, None)
-                        self._viewer_stalls.pop(viewer_id, None)
-
-    def subscribe_viewer(self) -> tuple[int, "queue.Queue[bytes]"]:
-        """Register one browser session as a chunk consumer.
-
-        Returns:
-            Subscriber id and its bounded chunk queue.
-        """
-        viewer_queue: queue.Queue[bytes] = queue.Queue(maxsize=VIEWER_QUEUE_MAX_CHUNKS)
-        with self._viewer_lock:
-            viewer_id: int = self._next_viewer_id
-            self._next_viewer_id += 1
-            self._viewer_queues[viewer_id] = viewer_queue
-            self._viewer_stalls[viewer_id] = 0
-        return viewer_id, viewer_queue
+            self.fanout.publish(chunk)
 
     def stream_chunks(self) -> Generator[bytes, None, None]:
         """Yield serialized RRD chunks for one streaming Gradio session.
 
         Must run with concurrency_limit=None: gradio's default of one
         concurrent run per event listener would let a single never-ending
-        session block every later page load in the queue forever.
+        session block every later page load in the queue forever. Static
+        state (world coordinates, latest Pinhole) is re-logged on subscribe
+        so a session joining mid-stream can still render the posed camera.
 
         Yields:
             Non-empty serialized RRD chunks.
         """
-        viewer_id: int
-        viewer_queue: queue.Queue[bytes]
-        viewer_id, viewer_queue = self.subscribe_viewer()
-        while True:
-            with self._viewer_lock:
-                evicted: bool = viewer_id not in self._viewer_queues
-            if evicted:
-                return
-            try:
-                yield viewer_queue.get(timeout=1.0)
-            except queue.Empty:
-                continue
+        yield from stream_from(self.fanout, on_subscribed=self.logger.replay_static_state)
 
     def status_markdown(self) -> str:
         """Render the latest ingest state as Markdown.

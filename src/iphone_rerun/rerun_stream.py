@@ -36,6 +36,8 @@ class VideoLogger:
     Rounded because ARKit autofocus jitters fx/fy by sub-pixel amounts every
     frame; exact comparison would re-log the Pinhole on nearly every sample.
     """
+    _last_pinhole: tuple[float, float, float, float, int, int] | None = None
+    """Exact fx, fy, cx, cy, width, height last logged, for late-join replay."""
 
     @classmethod
     def create(cls, application_id: str) -> Self:
@@ -102,20 +104,11 @@ class VideoLogger:
                     fy: float = sample.pose.intrinsics_fx_fy_cx_cy[1]
                     cx: float = sample.pose.intrinsics_fx_fy_cx_cy[2]
                     cy: float = sample.pose.intrinsics_fx_fy_cx_cy[3]
-                    self.recording.log(
-                        "world/camera/pinhole",
-                        rr.Pinhole(
-                            image_from_camera=[
-                                [fx, 0.0, cx],
-                                [0.0, fy, cy],
-                                [0.0, 0.0, 1.0],
-                            ],
-                            resolution=list(sample.pose.resolution_wh),
-                            camera_xyz=rr.ViewCoordinates.RUB,
-                            image_plane_distance=0.3,
-                        ),
-                    )
+                    width: int = sample.pose.resolution_wh[0]
+                    height: int = sample.pose.resolution_wh[1]
+                    self._log_pinhole(fx, fy, cx, cy, width, height)
                     self._last_calibration = calibration
+                    self._last_pinhole = (fx, fy, cx, cy, width, height)
                 self.recording.log(
                     "world/camera/pinhole/video",
                     rr.VideoStream(
@@ -133,6 +126,49 @@ class VideoLogger:
                     is_keyframe=sample.keyframe,
                 ),
             )
+
+    def _log_pinhole(
+        self, fx: float, fy: float, cx: float, cy: float, width: int, height: int
+    ) -> None:
+        """Log the camera calibration archetype; caller holds the lock.
+
+        Args:
+            fx: Horizontal focal length in pixels.
+            fy: Vertical focal length in pixels.
+            cx: Principal point x in pixels.
+            cy: Principal point y in pixels.
+            width: Capture width in pixels.
+            height: Capture height in pixels.
+        """
+        self.recording.log(
+            "world/camera/pinhole",
+            rr.Pinhole(
+                image_from_camera=[
+                    [fx, 0.0, cx],
+                    [0.0, fy, cy],
+                    [0.0, 0.0, 1.0],
+                ],
+                resolution=[width, height],
+                camera_xyz=rr.ViewCoordinates.RUB,
+                image_plane_distance=0.3,
+            ),
+        )
+
+    def replay_static_state(self) -> None:
+        """Re-log world coordinates and the latest Pinhole for late joiners.
+
+        A viewer subscribing mid-stream only receives chunks logged from
+        that moment on; without this replay it would get transforms and
+        video but never the calibration needed to render the posed camera.
+        No-op before any posed sample has been logged.
+        """
+        with self._lock:
+            if self._last_pinhole is None:
+                return
+            self.recording.set_time("video", duration=self._latest_time_seconds)
+            self.recording.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+            fx, fy, cx, cy, width, height = self._last_pinhole
+            self._log_pinhole(fx, fy, cx, cy, width, height)
 
     def drain(self) -> bytes:
         """Read currently buffered RRD bytes without blocking.

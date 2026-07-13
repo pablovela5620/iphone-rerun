@@ -100,6 +100,16 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         stopLocked()
     }
 
+    func sessionWasInterrupted(_ session: ARSession) {
+        // e.g. app backgrounded or camera claimed elsewhere; ARKit resumes
+        // the session itself when the interruption ends.
+        appLog.info("arkit: session interrupted")
+    }
+
+    func sessionInterruptionEnded(_ session: ARSession) {
+        appLog.info("arkit: session interruption ended")
+    }
+
     private static func poseHeader(from camera: ARCamera) -> ArkitPoseHeader {
         let transform = camera.transform
         let rotation = simd_quatf(transform)

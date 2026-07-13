@@ -103,3 +103,40 @@ def test_posed_and_unposed_samples_can_be_interleaved() -> None:
 
     assert posed_chunk
     assert unposed_chunk
+
+
+def test_replay_static_state_serves_late_joiners() -> None:
+    """After steady state, replay re-emits world coordinates and Pinhole."""
+    encoded: list[SyntheticSample] = _tiny_samples()
+    logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-replay-test")
+    pose: ArkitPose = ArkitPose(
+        translation=(0.0, 1.0, 0.0),
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+        intrinsics_fx_fy_cx_cy=(120.0, 121.0, 80.0, 48.0),
+        resolution_wh=(160, 96),
+    )
+    first: SyntheticSample = encoded[0]
+    logger.log_sample(
+        VideoSample(
+            device_id="synthetic-arkit-cam",
+            pts_ns=first.pts_ns,
+            keyframe=first.keyframe,
+            payload=first.data,
+            pose=pose,
+        )
+    )
+    # A late joiner consumes from here on; drain everything logged so far.
+    assert logger.drain()
+    assert not logger.drain()
+
+    logger.replay_static_state()
+    replayed: bytes = logger.drain()
+    assert replayed
+
+
+def test_replay_static_state_is_noop_without_posed_samples() -> None:
+    """Plain-video streams have no calibration to replay."""
+    logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-noop-test")
+    logger.drain()
+    logger.replay_static_state()
+    assert not logger.drain()

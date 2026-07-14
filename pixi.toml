@@ -56,6 +56,12 @@ cmd = "python scripts/terminate_app.py"
 cmd = "swift test"
 cwd = "ios/StreamCore"
 
+# Linux discovery rides the system avahi-daemon; the CLI clients the
+# coordinator shells out to (avahi-publish, avahi-browse) come from
+# conda-forge so no system package install is needed.
+[target.linux.dependencies]
+avahi = ">=0.8,<0.9"
+
 [dependencies]
 python = ">=3.11,<3.13"
 pytest = ">=9.1.1,<10"

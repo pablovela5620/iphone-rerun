@@ -1346,7 +1346,11 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private nonisolated func currentTransferMetrics() -> LiveTransferMetrics {
-        let depth = captureState.withLock { $0.videoQueue?.count ?? 0 }
+        let (active, depth) = captureState.withLock { ($0.active, $0.videoQueue?.count ?? 0) }
+        // With capture stopped there is no live path to protect, and the
+        // frozen last-submit timestamp would otherwise pause the stop-time
+        // transfer forever.
+        guard active else { return LiveTransferMetrics() }
         let last = metrics.withLock { $0.lastLiveSubmitNs }
         let age = last == 0 ? 0 : UInt64(max(0, NodeClock.nowNanoseconds() - last))
         return LiveTransferMetrics(oldestLiveAgeNs: age, videoQueueDepth: depth)

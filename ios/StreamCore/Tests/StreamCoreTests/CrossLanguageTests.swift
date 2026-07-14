@@ -42,6 +42,15 @@ private func canonicalNodeHello() -> IphoneRerun_V1_NodeMessage {
     hello.nodeID = "node-α"
     hello.model = "iPhone13,1"
     hello.camera = "rear-ultra-wide"
+    var imu = IphoneRerun_V1_StreamCapability()
+    imu.streamID = "imu/motion"
+    imu.supported = true
+    imu.detail = "accelerometer + gyroscope"
+    var depth = IphoneRerun_V1_StreamCapability()
+    depth.streamID = "depth/arkit"
+    depth.supported = false
+    depth.detail = "no LiDAR/sceneDepth on this device"
+    hello.capabilities.streams = [imu, depth]
     var message = IphoneRerun_V1_NodeMessage()
     message.hello = hello
     return message
@@ -88,18 +97,18 @@ private func canonicalImuSample() -> IphoneRerun_V1_ImuSample {
     identity.streamID = "imu/motion"
     identity.sessionID = "sess-0123456789abcdef"
     identity.streamEpoch = 3
-    identity.sequence = 7
-    identity.captureID = 7
+    identity.sequence = UInt64.max
+    identity.captureID = 43
     identity.sourceTimestampNs = -123_456_789
     identity.clockDomainID = "mach_absolute"
     var sample = IphoneRerun_V1_ImuSample()
     sample.identity = identity
-    sample.accelX = 0.01
-    sample.accelY = -0.98
-    sample.accelZ = 0.002
-    sample.gyroX = 0.1
-    sample.gyroY = -0.2
-    sample.gyroZ = 0.300_000_000_000_000_04
+    sample.accelX = 1.25
+    sample.accelY = -2.5
+    sample.accelZ = 9.75
+    sample.gyroX = 0.125
+    sample.gyroY = -0.25
+    sample.gyroZ = 0.5
     return sample
 }
 
@@ -109,21 +118,19 @@ private func canonicalDepthSample() -> IphoneRerun_V1_DepthSample {
     identity.streamID = "depth/arkit"
     identity.sessionID = "sess-0123456789abcdef"
     identity.streamEpoch = 3
-    identity.sequence = 9
+    identity.sequence = UInt64.max
     identity.captureID = 42
     identity.sourceTimestampNs = -123_456_789
     identity.clockDomainID = "mach_absolute"
     var sample = IphoneRerun_V1_DepthSample()
     sample.identity = identity
-    sample.width = 4
+    sample.width = 2
     sample.height = 2
-    sample.rowStrideBytes = 8
+    sample.rowStrideBytes = 6
     sample.encoding = .uint16MillimetersLe
     sample.unitScale = 0.001
     sample.invalidValue = 0
-    sample.data = Data([0, 1, 999, 65_535, 1_000, 2_500, 0, 12_345].flatMap {
-        [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)]
-    })
+    sample.data = Data([0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xD0, 0x07, 0x00, 0x00])
     return sample
 }
 

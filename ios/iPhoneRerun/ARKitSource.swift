@@ -80,7 +80,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         generation &+= 1
         let configuration = ARWorldTrackingConfiguration()
         configuration.worldAlignment = .gravity
-        if let format = Self.preferredVideoFormat() {
+        if let format = Self.selectedVideoFormat() {
             configuration.videoFormat = format
         }
         let session = ARSession()
@@ -92,7 +92,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         session.run(configuration)
         let resolution = configuration.videoFormat.imageResolution
         appLog.info(
-            "arkit: started \(Int(resolution.width))x\(Int(resolution.height))@\(configuration.videoFormat.framesPerSecond)"
+            "arkit: started \(Int(resolution.width))x\(Int(resolution.height))@\(configuration.videoFormat.framesPerSecond) device=\(configuration.videoFormat.captureDeviceType.rawValue)"
         )
     }
 
@@ -106,13 +106,28 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         appLog.info("arkit: stopped (captured=\(capturedCount) encoded=\(encodedCount))")
     }
 
-    private static func preferredVideoFormat() -> ARConfiguration.VideoFormat? {
-        ARWorldTrackingConfiguration.supportedVideoFormats
+    /// The 30 fps format this source will run: ultra-wide when ARKit offers
+    /// one (no current iPhone does — every world-tracking format on e.g. the
+    /// iPhone 12 mini is the wide camera), then smallest resolution.
+    static func selectedVideoFormat() -> ARConfiguration.VideoFormat? {
+        let thirtyFPS = ARWorldTrackingConfiguration.supportedVideoFormats
             .filter { $0.framesPerSecond == 30 }
-            .min {
-                $0.imageResolution.width * $0.imageResolution.height
-                    < $1.imageResolution.width * $1.imageResolution.height
-            }
+        let ultraWide = thirtyFPS.filter {
+            $0.captureDeviceType == .builtInUltraWideCamera
+        }
+        return (ultraWide.isEmpty ? thirtyFPS : ultraWide).min {
+            $0.imageResolution.width * $0.imageResolution.height
+                < $1.imageResolution.width * $1.imageResolution.height
+        }
+    }
+
+    /// Logical stream id naming the camera ARKit will actually capture from.
+    static var videoStreamID: String {
+        switch selectedVideoFormat()?.captureDeviceType {
+        case .builtInUltraWideCamera: "video/ultrawide"
+        case .builtInTelephotoCamera: "video/telephoto"
+        default: "video/wide"
+        }
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {

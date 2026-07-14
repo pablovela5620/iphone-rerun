@@ -28,6 +28,11 @@ enum CaptureMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
     var cameraName: String { self == .ultraWide ? "rear-ultra-wide" : "arkit-rgb" }
+    /// ARKit picks its own camera (wide on every current iPhone), so the
+    /// advertised video stream must be named for what actually captures.
+    var videoStreamID: String {
+        self == .ultraWide ? "video/ultrawide" : ARKitSource.videoStreamID
+    }
 }
 
 /// Wires Bonjour discovery to one generation-guarded capture source and the
@@ -128,6 +133,7 @@ final class StreamModel {
                 model: UIDevice.current.model,
                 camera: selectedMode.cameraName
             ),
+            videoStreamID: selectedMode.videoStreamID,
             callbacks: NodeRuntimeCallbacks(
                 onStartCapture: { try await source.start() },
                 onStopCapture: { await source.stop() },
@@ -144,7 +150,7 @@ final class StreamModel {
         currentTarget = target
         configureCaptureCallbacks(runtime: runtime, mode: selectedMode, generation: generation)
         appLog.info(
-            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue)"
+            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(selectedMode.videoStreamID)"
         )
         await runtime.start()
         guard generation == transitionGeneration else {

@@ -118,9 +118,11 @@ private enum NodeRuntimeError: Error, CustomStringConvertible {
 public actor NodeRuntime<Transport: ClientTransport> {
     public static var defaultVideoCapacity: Int { 60 }
     public static var defaultPoseCapacity: Int { 60 }
-    /// Logical stream identity for the V1 ultra-wide video stream.
-    public static var videoStreamID: String { "video/ultrawide" }
     public static var poseStreamID: String { "pose/arkit" }
+
+    /// Logical identity of this node's video stream, named for the camera
+    /// that actually captures it (e.g. "video/ultrawide", "video/wide").
+    public let videoStreamID: String
 
     private let identity: NodeIdentity
     private let callbacks: NodeRuntimeCallbacks
@@ -149,6 +151,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
 
     public init(
         identity: NodeIdentity,
+        videoStreamID: String = "video/ultrawide",
         videoCapacity: Int = NodeRuntime.defaultVideoCapacity,
         poseCapacity: Int = NodeRuntime.defaultPoseCapacity,
         statusInterval: Duration = .seconds(1),
@@ -159,13 +162,14 @@ public actor NodeRuntime<Transport: ClientTransport> {
         transportFactory: @escaping @Sendable () async throws -> Transport
     ) {
         self.identity = identity
+        self.videoStreamID = videoStreamID
         self.videoCapacity = videoCapacity
         self.poseCapacity = poseCapacity
         self.statusInterval = statusInterval
         self.slowRetryDelay = slowRetryDelay
         self.backoff = backoff
         self.epochStore = epochStore ?? UserDefaultsEpochStore(
-            key: "StreamCore.lastUsedEpoch.\(identity.nodeID).\(Self.videoStreamID)"
+            key: "StreamCore.lastUsedEpoch.\(identity.nodeID).\(videoStreamID)"
         )
         self.callbacks = callbacks
         self.transportFactory = transportFactory
@@ -219,7 +223,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
 
             var identity = IphoneRerun_V1_SampleIdentity()
             identity.nodeID = state.nodeID
-            identity.streamID = Self.videoStreamID
+            identity.streamID = videoStreamID
             identity.sessionID = state.sessionID
             identity.streamEpoch = state.epoch
             identity.sequence = sequence
@@ -259,7 +263,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
 
             let videoIdentity = Self.sampleIdentity(
                 state: state,
-                streamID: Self.videoStreamID,
+                streamID: videoStreamID,
                 sequence: videoSequence,
                 captureID: captureID,
                 sourceTimestampNs: sourceTimestampNs
@@ -662,6 +666,7 @@ extension NodeRuntime where Transport == HTTP2ClientTransport.Posix {
     public init(
         target: NodeTarget,
         identity: NodeIdentity,
+        videoStreamID: String = "video/ultrawide",
         videoCapacity: Int = NodeRuntime.defaultVideoCapacity,
         poseCapacity: Int = NodeRuntime.defaultPoseCapacity,
         epochStore: (any EpochStore)? = nil,
@@ -669,6 +674,7 @@ extension NodeRuntime where Transport == HTTP2ClientTransport.Posix {
     ) {
         self.init(
             identity: identity,
+            videoStreamID: videoStreamID,
             videoCapacity: videoCapacity,
             poseCapacity: poseCapacity,
             epochStore: epochStore,

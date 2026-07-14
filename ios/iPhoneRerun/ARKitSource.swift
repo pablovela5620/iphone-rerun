@@ -137,6 +137,8 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         appLog.info("arkit: stopped (captured=\(capturedCount) encoded=\(encodedCount))")
     }
 
+    func requestKeyframe() { queue.async { self.encoder?.requestKeyframe() } }
+
     private static func preferredVideoFormat() -> ARConfiguration.VideoFormat? {
         ARWorldTrackingConfiguration.supportedVideoFormats
             .filter { $0.framesPerSecond == 30 }

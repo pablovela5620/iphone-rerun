@@ -181,6 +181,11 @@ final class StreamModel {
                         $0.streamID == NodeRuntimeStream.depth
                     }?.enabled == true
                     await self?.arkitSource.setDepthEnabled(enabled)
+                },
+                onRequestKeyframe: { [weak self] in
+                    guard let self else { return }
+                    if selectedMode == .arkit { self.arkitSource.requestKeyframe() }
+                    else { self.ultraWideSource.requestKeyframe() }
                 }
             )
         )
@@ -277,18 +282,9 @@ final class StreamModel {
     }
 
     private func coordinatorLost() async {
-        transitionGeneration += 1
-        let generation = transitionGeneration
-        currentTarget = nil
-        let lostRuntime = runtime
-        if let lostRuntime {
-            await lostRuntime.stop()
-            guard generation == transitionGeneration else { return }
-            if runtime === lostRuntime { runtime = nil }
-        }
-        guard generation == transitionGeneration else { return }
-        ultraWideSource.onEncodedSample = nil
-        arkitSource.onEncodedSample = nil
+        // The runtime owns reconnect. In V4 an active local recording must
+        // retain its capture callbacks while Bonjour/the coordinator is down.
+        guard runtime == nil else { return }
         clientState = .discovering
     }
 

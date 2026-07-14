@@ -146,6 +146,40 @@ private struct SenderTeardown {
     let waitForResult: () async -> Void
 }
 
+private final class SenderTeardownWaiter: Sendable {
+    private let continuation: Mutex<CheckedContinuation<Void, Never>?>
+
+    init(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = Mutex(continuation)
+    }
+
+    func resume() {
+        let pending = continuation.withLock { continuation in
+            defer { continuation = nil }
+            return continuation
+        }
+        pending?.resume()
+    }
+}
+
+private func waitForSenderResult(
+    _ task: Task<Void, Never>?,
+    timeout: Duration = .seconds(2)
+) async {
+    guard let task else { return }
+    await withCheckedContinuation { continuation in
+        let waiter = SenderTeardownWaiter(continuation)
+        Task {
+            _ = await task.result
+            waiter.resume()
+        }
+        Task {
+            try? await Task.sleep(for: timeout)
+            waiter.resume()
+        }
+    }
+}
+
 private enum NodeRuntimeError: Error, CustomStringConvertible {
     case connectionEnded
     case expectedWelcome
@@ -585,7 +619,13 @@ public actor NodeRuntime<Transport: ClientTransport> {
             let capability = capabilities.capability(for: request.streamID)
             updated.streams[index].supported = capability?.supported ?? false
             updated.streams[index].detail = capability?.detail ?? "unknown stream"
-            updated.streams[index].enabled = request.enabled && (capability?.supported ?? false)
+            let isRequiredCaptureStream = request.streamID == Self.videoStreamID
+                || request.streamID == Self.poseStreamID
+            updated.streams[index].enabled = (isRequiredCaptureStream || request.enabled)
+                && (capability?.supported ?? false)
+            if isRequiredCaptureStream, capability?.supported == true {
+                updated.streams[index].detail = "required capture stream; not runtime configurable"
+            }
         }
         if updated.streams.first(where: { $0.streamID == Self.depthStreamID })?.enabled != true,
            let confidence = updated.streams.firstIndex(where: { $0.streamID == Self.confidenceStreamID }) {
@@ -595,7 +635,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
             }
         }
         let changed = updated != appliedConfiguration
-        appliedConfiguration = updated
         captureState.withLock { state in
             state.imuEnabled = updated.streams.first {
                 $0.streamID == Self.imuStreamID
@@ -607,8 +646,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 $0.streamID == Self.confidenceStreamID
             }?.enabled == true
         }
-        if changed { await callbacks.onConfigurationChange(updated) }
         if changed { await reconfigureOptionalSenders(from: previous, to: updated) }
+        appliedConfiguration = updated
+        if changed { await callbacks.onConfigurationChange(updated) }
 
         var ack = IphoneRerun_V1_ConfigureAck()
         ack.commandID = configure.commandID
@@ -641,37 +681,40 @@ public actor NodeRuntime<Transport: ClientTransport> {
         }
 
         if enabled(Self.confidenceStreamID, in: previous), !enabled(Self.confidenceStreamID, in: updated) {
+            let task = confidenceTask
+            confidenceTask = nil
             let old = captureState.withLock { state in
                 let old = state.confidenceQueue
                 state.confidenceQueue = BoundedSampleQueue(capacity: poseCapacity)
                 return old
             }
-            await teardownOptionalSender(queue: old, task: confidenceTask) { drops in
+            await teardownOptionalSender(queue: old, task: task) { drops in
                 self.metrics.withLock { $0.confidenceDiscardedDrops += drops }
             }
-            confidenceTask = nil
         }
         if enabled(Self.depthStreamID, in: previous), !enabled(Self.depthStreamID, in: updated) {
+            let task = depthTask
+            depthTask = nil
             let old = captureState.withLock { state in
                 let old = state.depthQueue
                 state.depthQueue = BoundedSampleQueue(capacity: poseCapacity)
                 return old
             }
-            await teardownOptionalSender(queue: old, task: depthTask) { drops in
+            await teardownOptionalSender(queue: old, task: task) { drops in
                 self.metrics.withLock { $0.depthDiscardedDrops += drops }
             }
-            depthTask = nil
         }
         if enabled(Self.imuStreamID, in: previous), !enabled(Self.imuStreamID, in: updated) {
+            let task = imuTask
+            imuTask = nil
             let old = captureState.withLock { state in
                 let old = state.imuQueue
                 state.imuQueue = BoundedSampleQueue(capacity: imuCapacity)
                 return old
             }
-            await teardownOptionalSender(queue: old, task: imuTask) { drops in
+            await teardownOptionalSender(queue: old, task: task) { drops in
                 self.metrics.withLock { $0.imuDiscardedDrops += drops }
             }
-            imuTask = nil
         }
     }
 
@@ -680,9 +723,12 @@ public actor NodeRuntime<Transport: ClientTransport> {
         task: Task<Void, Never>?,
         recordDiscarded: (UInt64) -> Void
     ) async {
-        recordDiscarded(UInt64(queue?.discardAll() ?? 0))
+        let queuedDrops = queue?.dropCount ?? 0
+        let discarded = UInt64(queue?.discardAll() ?? 0)
+        recordDiscarded(queuedDrops + discarded)
         let teardown = makeSenderTeardown(queue: queue, task: task)
         teardown.finish()
+        teardown.cancel()
         await teardown.waitForResult()
     }
 
@@ -693,7 +739,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         SenderTeardown(
             finish: { queue?.finish() },
             cancel: { task?.cancel() },
-            waitForResult: { _ = await task?.result }
+            waitForResult: { await waitForSenderResult(task) }
         )
     }
 
@@ -954,11 +1000,12 @@ public actor NodeRuntime<Transport: ClientTransport> {
             state.depthQueue = nil
             state.confidenceQueue = nil
             return (
-                videoQueue, videoQueue?.discardAll() ?? 0,
-                poseQueue, poseQueue?.discardAll() ?? 0,
-                imuQueue, imuQueue?.discardAll() ?? 0,
-                depthQueue, depthQueue?.discardAll() ?? 0,
-                confidenceQueue, confidenceQueue?.discardAll() ?? 0
+                videoQueue, Int(videoQueue?.dropCount ?? 0) + (videoQueue?.discardAll() ?? 0),
+                poseQueue, Int(poseQueue?.dropCount ?? 0) + (poseQueue?.discardAll() ?? 0),
+                imuQueue, Int(imuQueue?.dropCount ?? 0) + (imuQueue?.discardAll() ?? 0),
+                depthQueue, Int(depthQueue?.dropCount ?? 0) + (depthQueue?.discardAll() ?? 0),
+                confidenceQueue, Int(confidenceQueue?.dropCount ?? 0)
+                    + (confidenceQueue?.discardAll() ?? 0)
             )
         }
         if countDiscardedAsDrops {
@@ -1063,6 +1110,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private func makeStreamTelemetry() -> [IphoneRerun_V1_StreamTelemetry] {
+        guard streaming else { return [] }
         let metrics = metrics.withLock {
             (
                 video: $0.lastSequence,
@@ -1098,11 +1146,16 @@ public actor NodeRuntime<Transport: ClientTransport> {
         return appliedConfiguration.streams.compactMap { applied -> IphoneRerun_V1_StreamTelemetry? in
             guard applied.enabled else { return nil }
             switch applied.streamID {
-            case Self.videoStreamID: return make(applied.streamID, metrics.video, currentDrops())
-            case Self.poseStreamID: return make(applied.streamID, metrics.pose, currentPoseDrops())
-            case Self.imuStreamID: return make(applied.streamID, metrics.imu, currentImuDrops())
-            case Self.depthStreamID: return make(applied.streamID, metrics.depth, currentDepthDrops())
-            case Self.confidenceStreamID: return make(applied.streamID, metrics.confidence, currentConfidenceDrops())
+            case Self.videoStreamID where videoTask != nil:
+                return make(applied.streamID, metrics.video, currentDrops())
+            case Self.poseStreamID where poseTask != nil:
+                return make(applied.streamID, metrics.pose, currentPoseDrops())
+            case Self.imuStreamID where imuTask != nil:
+                return make(applied.streamID, metrics.imu, currentImuDrops())
+            case Self.depthStreamID where depthTask != nil:
+                return make(applied.streamID, metrics.depth, currentDepthDrops())
+            case Self.confidenceStreamID where confidenceTask != nil:
+                return make(applied.streamID, metrics.confidence, currentConfidenceDrops())
             default: return nil
             }
         }

@@ -6,7 +6,7 @@ from typing import Any, TypedDict
 import pytest
 import rerun as rr
 
-from iphone_rerun.rerun_stream import VideoLogger
+from iphone_rerun.rerun_stream import DisposableEventQueue, LoggingEnvelope, VideoLogger
 from iphone_rerun.samples import (
     AssociatedFrame,
     ConfidenceSampleEvent,
@@ -360,6 +360,24 @@ def test_trajectory_is_capped_and_relogged_every_sixth_pose() -> None:
     assert trajectory_logs[-1].strips.as_arrow_array().to_pylist() == [
         [[10.0, 11.0, 12.0], [11.0, 12.0, 13.0], [12.0, 13.0, 14.0]]
     ]
+
+
+def test_pose_state_survives_disposable_queue_saturation() -> None:
+    """The newest pose/calibration state has a non-droppable admission path."""
+    queue: DisposableEventQueue = DisposableEventQueue(capacity=1)
+    imu: ImuSampleEvent = ImuSampleEvent(
+        node_id="phone", stream_id=IMU_MOTION, session_id="session",
+        stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
+        clock_domain_id="clock", receive_monotonic=1.0,
+        acceleration_xyz=(0.0, 0.0, 1.0), angular_velocity_xyz=(0.0, 0.0, 0.0),
+    )
+    pose: PoseSampleEvent = pose_event()
+    assert queue.put(LoggingEnvelope(imu, "arkit-rgb", 1))
+
+    assert queue.put(LoggingEnvelope(pose, "arkit-rgb", 1))
+
+    admitted = [queue.get(timeout=0.0), queue.get(timeout=0.0)]
+    assert any(item is not None and item.event is pose for item in admitted)
 
 
 def test_video_samples_produce_incremental_rrd_bytes() -> None:

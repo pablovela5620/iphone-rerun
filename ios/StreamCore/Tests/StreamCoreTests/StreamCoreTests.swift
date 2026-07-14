@@ -53,7 +53,7 @@ import Testing
 @Test func depthMetersConvertToPackedUInt16MillimetersWithNearestEvenRounding() {
     let values: [Float] = [
         0, -1, .nan, .infinity, -.infinity,
-        0.000_5, 0.001_5, 0.002_5, 1, 65.535, 65.536,
+        0.000_5, 0.001_5, 0.002_5, 1.234_5, 65.534_5, 65.535, 65.535_5, 65.536,
     ]
     let converted = values.withUnsafeBufferPointer { buffer in
         DepthConversion.uint16MillimetersLE(
@@ -67,7 +67,7 @@ import Testing
     #expect(converted.rowStrideBytes == values.count * 2)
     #expect(converted.data == Data([
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 2, 0, 2, 0, 232, 3, 255, 255, 0, 0,
+        0, 0, 2, 0, 2, 0, 210, 4, 254, 255, 255, 255, 0, 0, 0, 0,
     ]))
 }
 

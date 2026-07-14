@@ -58,6 +58,7 @@ class FrameAssociator:
         self.evicted_pose_count: int = 0
         self.duplicate_video_count: int = 0
         self.duplicate_pose_count: int = 0
+        self.orphan_confidence_count: int = 0
         self.last_match: AssociatedFrame | None = None
 
     @property
@@ -101,34 +102,61 @@ class FrameAssociator:
             if video is not None:
                 self._record_match(video, pose, key)
                 return
+            existing: AssociatedFrame | None = self._associated.get(key)
+            if existing is not None:
+                self._record_associated(
+                    key,
+                    AssociatedFrame(
+                        existing.video,
+                        pose,
+                        existing.depth,
+                        existing.confidence,
+                    ),
+                )
+                return
             self._poses[key] = pose
             depth: DepthSampleEvent | None = self._depths.pop(key, None)
             if depth is not None:
-                confidence: ConfidenceSampleEvent | None = self._confidences.pop(key, None)
+                confidence: ConfidenceSampleEvent | None = self._matching_confidence(
+                    key, depth
+                )
                 self._record_associated(key, AssociatedFrame(None, pose, depth, confidence))
             if len(self._poses) > self._max_pending:
                 self._poses.popitem(last=False)
                 self.evicted_pose_count += 1
 
-    def add_depth(self, depth: DepthSampleEvent) -> None:
+    def add_depth(self, depth: DepthSampleEvent) -> AssociatedFrame | None:
         """Associate depth with an exact-key pose without waiting for RGB."""
         key: AssociationKey = self._key(depth)
         with self._lock:
+            existing: AssociatedFrame | None = self._associated.get(key)
             pose: PoseSampleEvent | None = self._poses.get(key)
-            if pose is not None:
-                confidence: ConfidenceSampleEvent | None = self._confidences.pop(key, None)
-                self._record_associated(key, AssociatedFrame(None, pose, depth, confidence))
-                return
+            confidence: ConfidenceSampleEvent | None = self._matching_confidence(
+                key, depth
+            )
+            if existing is not None or pose is not None or confidence is not None:
+                associated: AssociatedFrame = AssociatedFrame(
+                    existing.video if existing is not None else None,
+                    existing.pose if existing is not None else pose,
+                    depth,
+                    confidence,
+                )
+                self._record_associated(key, associated)
+                return associated
             self._depths[key] = depth
             if len(self._depths) > self._max_pending:
                 self._depths.popitem(last=False)
+            return None
 
-    def add_confidence(self, confidence: ConfidenceSampleEvent) -> None:
+    def add_confidence(self, confidence: ConfidenceSampleEvent) -> AssociatedFrame | None:
         """Attach confidence only to depth with the same node, epoch, and capture."""
         key: AssociationKey = self._key(confidence)
         with self._lock:
             associated: AssociatedFrame | None = self._associated.get(key)
             if associated is not None and associated.depth is not None:
+                if not self._same_dimensions(associated.depth, confidence):
+                    self.orphan_confidence_count += 1
+                    return None
                 updated: AssociatedFrame = AssociatedFrame(
                     associated.video,
                     associated.pose,
@@ -136,10 +164,22 @@ class FrameAssociator:
                     confidence,
                 )
                 self._record_associated(key, updated)
-                return
+                return updated
+            depth: DepthSampleEvent | None = self._depths.pop(key, None)
+            if depth is not None:
+                if not self._same_dimensions(depth, confidence):
+                    self.orphan_confidence_count += 1
+                    return None
+                updated: AssociatedFrame = AssociatedFrame(
+                    None, None, depth, confidence
+                )
+                self._record_associated(key, updated)
+                return updated
             self._confidences[key] = confidence
             if len(self._confidences) > self._max_pending:
                 self._confidences.popitem(last=False)
+                self.orphan_confidence_count += 1
+            return None
 
     def snapshot(self) -> AssociationStats:
         """Return one internally consistent accounting snapshot."""
@@ -166,7 +206,7 @@ class FrameAssociator:
         if depth is None and existing is not None:
             depth = existing.depth
         confidence: ConfidenceSampleEvent | None = (
-            self._confidences.pop(match_key, None) if depth is not None else None
+            self._matching_confidence(match_key, depth) if depth is not None else None
         )
         if confidence is None and existing is not None:
             confidence = existing.confidence
@@ -181,6 +221,28 @@ class FrameAssociator:
         self.last_match = frame
         if len(self._associated) > self._max_pending * 2:
             self._associated.popitem(last=False)
+
+    def _matching_confidence(
+        self,
+        key: AssociationKey,
+        depth: DepthSampleEvent,
+    ) -> ConfidenceSampleEvent | None:
+        """Pop matching confidence, counting a dimension mismatch as orphaned."""
+        confidence: ConfidenceSampleEvent | None = self._confidences.pop(key, None)
+        if confidence is None:
+            return None
+        if self._same_dimensions(depth, confidence):
+            return confidence
+        self.orphan_confidence_count += 1
+        return None
+
+    @staticmethod
+    def _same_dimensions(
+        depth: DepthSampleEvent,
+        confidence: ConfidenceSampleEvent,
+    ) -> bool:
+        """Return whether depth and confidence describe the same pixel grid."""
+        return depth.width == confidence.width and depth.height == confidence.height
 
     def _remember(
         self,

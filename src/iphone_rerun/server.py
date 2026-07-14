@@ -21,6 +21,13 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.status import ThermalStatus
+from iphone_rerun.streams import (
+    CONFIDENCE_ARKIT,
+    DEPTH_ARKIT,
+    IMU_MOTION,
+    POSE_ARKIT,
+    VIDEO_ULTRAWIDE,
+)
 from iphone_rerun.v1 import (
     capability_pb2,
     common_pb2,
@@ -257,6 +264,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._health_lock: LockType = Lock()
         self._command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] | None = None
         self._connection_token: str | None = None
+        self._control_generation: int = 0
         self._control_peer: str | None = None
         self._pending_commands: dict[str, set[str]] = {}
         self._pending_configurations: dict[str, set[str]] = {}
@@ -328,6 +336,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Publish the disposable live-logging queue drop count to health."""
         with self._health_lock:
             self._health.logging_dropped_events = dropped_events
+
+    def record_logging_error(self, message: str) -> None:
+        """Surface one recoverable per-event visualization failure."""
+        with self._health_lock:
+            self._health.last_error = message
+            self._health.logging_dropped_events += 1
 
     async def start(self) -> None:
         """Start accepting gRPC connections.
@@ -471,6 +485,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             return
 
         connection_token: str = uuid4().hex
+        self._control_generation += 1
         command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] = asyncio.Queue()
         pending_commands: set[str] = set()
         pending_configurations: set[str] = set()
@@ -484,6 +499,16 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.node_id = hello.node_id
             self._health.model = hello.model
             self._health.camera = hello.camera
+            self._health.stream_epoch = 0
+            self._health.last_sequence = 0
+            self._health.sample_count = 0
+            self._health.keyframe_count = 0
+            self._health.last_sample_monotonic = None
+            self._health.approx_rate_hz = 0.0
+            self._health.local_drops = 0
+            self._health.last_capture_to_send_ns = 0
+            self._health.streams = {}
+            self._health.applied_configuration = {}
             self._health.capabilities = {
                 stream.stream_id: CapabilityHealth(
                     supported=stream.supported,
@@ -570,7 +595,28 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     ) -> None:
         """Store one complete token-gated applied configuration."""
         with self._health_lock:
-            self._health.applied_configuration = _applied_from_proto(applied.streams)
+            self._health.applied_configuration = self._validated_applied_configuration(
+                applied.streams
+            )
+
+    def _validated_applied_configuration(
+        self,
+        streams: Iterable[capability_pb2.AppliedStreamConfig],
+    ) -> dict[str, AppliedStreamHealth]:
+        """Validate node-reported applied state against advertised capability."""
+        validated: dict[str, AppliedStreamHealth] = {}
+        for stream in streams:
+            capability: CapabilityHealth | None = self._health.capabilities.get(
+                stream.stream_id
+            )
+            if capability is None:
+                continue
+            validated[stream.stream_id] = AppliedStreamHealth(
+                enabled=stream.enabled and capability.supported,
+                supported=capability.supported,
+                detail=capability.detail or stream.detail,
+            )
+        return validated
 
     def _apply_status(self, status: control_pb2.NodeStatus) -> None:
         """Apply one node-owned health update.
@@ -595,17 +641,24 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 "unspecified",
             )
             self._health.battery_level = status.battery_level
-            self._health.applied_configuration = _applied_from_proto(
+            self._health.applied_configuration = self._validated_applied_configuration(
                 status.applied_configuration.streams
             )
+            for stream_health in self._health.streams.values():
+                stream_health.local_drops = 0
+                stream_health.queue_depth = 0
+                stream_health.reported_rate_hz = 0.0
             telemetry: capability_pb2.StreamTelemetry
             for telemetry in status.streams:
+                capability: CapabilityHealth | None = self._health.capabilities.get(
+                    telemetry.stream_id
+                )
+                if capability is None or not capability.supported:
+                    continue
                 stream_health: StreamHealth = self._health.streams.setdefault(
                     telemetry.stream_id,
                     StreamHealth(),
                 )
-                stream_health.stream_epoch = telemetry.stream_epoch
-                stream_health.last_sequence = telemetry.last_sequence
                 stream_health.local_drops = telemetry.local_drops
                 stream_health.queue_depth = telemetry.queue_depth
                 stream_health.reported_rate_hz = telemetry.rate_hz
@@ -624,10 +677,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         received_count: int = 0
         async for sample in request_iterator:
             identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float] | None = await self._accept_identity(
+            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
                 identity,
                 context,
                 "video",
+                VIDEO_ULTRAWIDE,
             )
             if acceptance is None:
                 continue
@@ -647,6 +701,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 payload=sample.payload,
                 send_timestamp_ns=sample.send_timestamp_ns,
                 receive_monotonic=receive_monotonic,
+                admission_camera=acceptance[2],
+                control_generation=acceptance[3],
             )
             self._on_sample(event)
             received_count += 1
@@ -670,10 +726,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         received_count: int = 0
         async for sample in request_iterator:
             identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float] | None = await self._accept_identity(
+            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
                 identity,
                 context,
                 "pose",
+                POSE_ARKIT,
             )
             if acceptance is None:
                 continue
@@ -707,6 +764,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 ),
                 resolution_wh=(sample.intrinsics.width, sample.intrinsics.height),
                 receive_monotonic=receive_monotonic,
+                admission_camera=acceptance[2],
+                control_generation=acceptance[3],
             )
             self._on_pose(event)
             received_count += 1
@@ -727,8 +786,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         received_count: int = 0
         async for sample in request_iterator:
             identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float] | None = await self._accept_identity(
-                identity, context, "imu"
+            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
+                identity, context, "imu", IMU_MOTION
             )
             if acceptance is None:
                 continue
@@ -742,6 +801,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 source_timestamp_ns=identity.source_timestamp_ns,
                 clock_domain_id=identity.clock_domain_id,
                 receive_monotonic=acceptance[1],
+                admission_camera=acceptance[2],
+                control_generation=acceptance[3],
                 acceleration_xyz=(sample.accel_x, sample.accel_y, sample.accel_z),
                 angular_velocity_xyz=(sample.gyro_x, sample.gyro_y, sample.gyro_z),
             )
@@ -761,8 +822,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         async for sample in request_iterator:
             await self._validate_depth_sample(sample, context)
             identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float] | None = await self._accept_identity(
-                identity, context, "depth"
+            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
+                identity, context, "depth", DEPTH_ARKIT
             )
             if acceptance is None:
                 continue
@@ -782,6 +843,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 unit_scale=sample.unit_scale,
                 invalid_value=sample.invalid_value,
                 data=sample.data,
+                admission_camera=acceptance[2],
+                control_generation=acceptance[3],
             )
             if self.supports_stream(identity.stream_id):
                 self._on_depth(event)
@@ -807,8 +870,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             ):
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid confidence image layout")
             identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float] | None = await self._accept_identity(
-                identity, context, "confidence"
+            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
+                identity, context, "confidence", CONFIDENCE_ARKIT
             )
             if acceptance is None:
                 continue
@@ -826,6 +889,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 height=sample.height,
                 row_stride_bytes=sample.row_stride_bytes,
                 data=sample.data,
+                admission_camera=acceptance[2],
+                control_generation=acceptance[3],
             )
             if self.supports_stream(identity.stream_id):
                 self._on_confidence(event)
@@ -864,13 +929,34 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         identity: common_pb2.SampleIdentity,
         context: Any,
         stream_name: str,
-    ) -> tuple[int, float] | None:
+        expected_stream_id: str,
+    ) -> tuple[int, float, str, int] | None:
         """Apply shared peer, session, epoch, and sequence admission rules."""
         if context.peer() != self._control_peer:
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
                 f"{stream_name} RPC no longer shares the active Control connection",
             )
+        with self._health_lock:
+            active_node_id: str = self._health.node_id
+            admission_camera: str = self._health.camera
+            control_generation: int = self._control_generation
+            capability: CapabilityHealth | None = self._health.capabilities.get(
+                expected_stream_id
+            )
+            if (
+                identity.node_id != active_node_id
+                or identity.stream_id != expected_stream_id
+                or capability is None
+                or not capability.supported
+            ):
+                self._health.observed_drops += 1
+                expected_health: StreamHealth | None = self._health.streams.get(
+                    expected_stream_id
+                )
+                if expected_health is not None:
+                    expected_health.observed_drops += 1
+                return None
         if identity.session_id != self.session_id:
             with self._health_lock:
                 self._health.observed_drops += 1
@@ -914,7 +1000,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._stream_health(identity).observed_drops += 1
             return None
         self._last_capture_ids[sequence_key] = identity.capture_id
-        return gap, time.monotonic()
+        return gap, time.monotonic(), admission_camera, control_generation
 
     def _record_accepted_sample(
         self,

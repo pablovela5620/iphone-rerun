@@ -11,16 +11,22 @@ from iphone_rerun.depth import encode_depth_meters
 def test_depth_meters_encode_uint16_millimeters_without_wrapping() -> None:
     """Finite positive depths round to mm; every invalid class becomes zero."""
     depth_hw: np.ndarray = np.array(
-        [[0.0005, 1.2344, 1.2345, 65.535], [0.0, -1.0, np.nan, np.inf], [-np.inf, 65.536, 100.0, 2.0]],
+        [
+            [0.0005, 0.0015, 0.0025, 1.2345],
+            [65.5345, 65.535, 65.5355, 65.536],
+            [0.0, -1.0, np.nan, np.inf],
+        ],
         dtype=np.float32,
     )
 
     encoded: bytes = encode_depth_meters(depth_hw)
 
     assert struct.unpack("<12H", encoded) == (
-        1,
+        0,
+        2,
+        2,
         1234,
-        1235,
+        65534,
         65535,
         0,
         0,
@@ -28,8 +34,6 @@ def test_depth_meters_encode_uint16_millimeters_without_wrapping() -> None:
         0,
         0,
         0,
-        0,
-        2000,
     )
 
 

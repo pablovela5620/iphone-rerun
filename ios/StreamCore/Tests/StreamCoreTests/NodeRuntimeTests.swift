@@ -35,6 +35,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
     let failVideoRPC: Bool
     let failPoseRPC: Bool
     let blockVideoRPC: Bool
+    let blockDepthRPC: Bool
     private let commands: AsyncStream<IphoneRerun_V1_CoordinatorMessage>
     private let commandContinuation: AsyncStream<IphoneRerun_V1_CoordinatorMessage>.Continuation
     private var nodeMessages: [IphoneRerun_V1_NodeMessage] = []
@@ -54,13 +55,15 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
         protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion3,
         failVideoRPC: Bool = false,
         failPoseRPC: Bool = false,
-        blockVideoRPC: Bool = false
+        blockVideoRPC: Bool = false,
+        blockDepthRPC: Bool = false
     ) {
         self.sessionID = sessionID
         self.protocolVersion = protocolVersion
         self.failVideoRPC = failVideoRPC
         self.failPoseRPC = failPoseRPC
         self.blockVideoRPC = blockVideoRPC
+        self.blockDepthRPC = blockDepthRPC
         let pair = AsyncStream<IphoneRerun_V1_CoordinatorMessage>.makeStream()
         self.commands = pair.stream
         self.commandContinuation = pair.continuation
@@ -188,6 +191,9 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
         request: RPCAsyncSequence<IphoneRerun_V1_DepthSample, any Error>,
         context: ServerContext
     ) async throws -> IphoneRerun_V1_DepthStreamSummary {
+        if blockDepthRPC {
+            try await Task.sleep(for: .seconds(10))
+        }
         var summary = IphoneRerun_V1_DepthStreamSummary()
         for try await sample in request {
             depthSamples.append(sample)
@@ -374,6 +380,53 @@ private actor InProcessClientFactory {
     _ = await serverTask.result
 }
 
+@Test func videoAndPoseConfigurationCannotLieAboutActiveSenders() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator()
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "arkit-rgb"),
+        epochStore: InMemoryEpochStore(),
+        transportFactory: { transport.client }
+    )
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "start")
+    try await eventually("streaming") { await runtime.snapshot().state == .streaming }
+
+    service.configure(
+        [("video/ultrawide", false), ("pose/arkit", false)],
+        id: "cannot-disable-required"
+    )
+    try await eventually("truthful configuration ack") {
+        await service.messages().contains { message in
+            guard message.configureAck.commandID == "cannot-disable-required" else { return false }
+            let applied = message.configureAck.applied.streams
+            return applied.first { $0.streamID == "video/ultrawide" }?.enabled == true
+                && applied.first { $0.streamID == "pose/arkit" }?.enabled == true
+        }
+    }
+    runtime.submitArkitFrame(
+        sourceTimestampNs: 1,
+        keyframe: true,
+        codecConfigId: 1,
+        payload: Data([1]),
+        pose: testPose(),
+        intrinsics: testIntrinsics()
+    )
+    try await eventually("required senders remain active") {
+        let videoCount = await service.videos().count
+        let poseCount = await service.poses().count
+        return videoCount == 1 && poseCount == 1
+    }
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
 @Test func enabledSyntheticDepthAndConfidenceShareArkitCaptureIdentity() async throws {
     let transport = InProcessTransport()
     let service = MockCoordinator(sessionID: "session-depth")
@@ -443,6 +496,66 @@ private actor InProcessClientFactory {
     _ = await serverTask.result
 }
 
+@Test func disablingBlockedOptionalSenderCancelsPromptlyAndPreservesDrops() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator(blockDepthRPC: true)
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let startAction = StartAction()
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "arkit-rgb"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: "video/ultrawide", supported: true),
+            NodeStreamCapability(streamID: "pose/arkit", supported: true),
+            NodeStreamCapability(streamID: "depth/arkit", supported: true),
+        ]),
+        poseCapacity: 1,
+        statusInterval: .milliseconds(25),
+        epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(onStartCapture: { startAction.call() }),
+        transportFactory: { transport.client }
+    )
+    startAction.set {
+        for value in 1...5 {
+            runtime.submitArkitFrame(
+                sourceTimestampNs: Int64(value),
+                keyframe: value == 1,
+                codecConfigId: 1,
+                payload: Data([UInt8(value)]),
+                pose: testPose(),
+                intrinsics: testIntrinsics(),
+                depth: ArkitDepthFrame(
+                    width: 1,
+                    height: 1,
+                    depthMillimetersLE: Data([1, 0])
+                )
+            )
+        }
+    }
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "start")
+    try await eventually("streaming") { await runtime.snapshot().state == .streaming }
+    try await Task.sleep(for: .milliseconds(50))
+
+    service.configure([("depth/arkit", false)], id: "depth-off")
+    try await eventually("disable ack is not blocked", timeout: .milliseconds(500)) {
+        await service.messages().contains { $0.configureAck.commandID == "depth-off" }
+    }
+    try await eventually("detached depth drops remain cumulative") {
+        await service.messages().contains { message in
+            message.status.appliedConfiguration.streams.first {
+                $0.streamID == "depth/arkit"
+            }?.enabled == false && message.status.localDrops >= 4
+        }
+    }
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
 @Test func handshakeStartIsIdempotentAndStopIsIdempotent() async throws {
     let transport = InProcessTransport()
     let service = MockCoordinator()
@@ -488,6 +601,13 @@ private actor InProcessClientFactory {
         return ids.contains("stop-1") && ids.contains("stop-2")
     }
     #expect(counts.stops == 1)
+    try await eventually("ready status has no inactive sender telemetry") {
+        await service.messages().contains {
+            $0.status.state == .ready
+                && $0.status.streamEpoch == 1
+                && $0.status.streams.isEmpty
+        }
+    }
 
     service.endControl()
     await runtime.stop()

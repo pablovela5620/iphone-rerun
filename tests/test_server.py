@@ -10,7 +10,7 @@ import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.server import CoordinatorServer
+from iphone_rerun.server import AppliedStreamHealth, CoordinatorServer, StreamHealth
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
     DepthSampleEvent,
@@ -66,7 +66,7 @@ async def live_control(
                     streams=[
                         capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
                         for stream_id in (
-                            "video/rear", POSE_ARKIT, IMU_MOTION,
+                            VIDEO_ULTRAWIDE, POSE_ARKIT, IMU_MOTION,
                             DEPTH_ARKIT, CONFIDENCE_ARKIT,
                         )
                     ]
@@ -96,7 +96,7 @@ def video_sample(
     return video_pb2.VideoSample(
         identity=common_pb2.SampleIdentity(
             node_id="phone-1",
-            stream_id="video/rear",
+            stream_id=VIDEO_ULTRAWIDE,
             session_id=session_id,
             stream_epoch=epoch,
             sequence=sequence,
@@ -750,6 +750,44 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
 
 
 @pytest.mark.anyio
+async def test_rpc_type_and_active_node_are_bound_before_capability_admission(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Claimed advertised IDs cannot cross RPC types or active node identity."""
+    depth_events: list[DepthSampleEvent] = []
+    video_events: list[VideoSampleEvent] = []
+    coordinator._on_depth = depth_events.append
+    coordinator._on_sample = video_events.append
+
+    async def wrong_depth_stream() -> AsyncIterator[depth_pb2.DepthSample]:
+        yield depth_pb2.DepthSample(
+            identity=sample_identity(coordinator.session_id, VIDEO_ULTRAWIDE),
+            width=1,
+            height=1,
+            row_stride_bytes=2,
+            encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+            unit_scale=0.001,
+            data=b"\x01\x00",
+        )
+
+    async def wrong_video_node() -> AsyncIterator[video_pb2.VideoSample]:
+        sample: video_pb2.VideoSample = video_sample(coordinator.session_id)
+        sample.identity.node_id = "different-phone"
+        yield sample
+
+    async with live_control(coordinator_stub):
+        depth_summary = await coordinator_stub.StreamDepth(wrong_depth_stream())
+        video_summary = await coordinator_stub.StreamVideo(wrong_video_node())
+
+    assert depth_summary.received_count == 0
+    assert video_summary.received_count == 0
+    assert depth_events == []
+    assert video_events == []
+    assert coordinator.health.observed_drops == 2
+
+
+@pytest.mark.anyio
 async def test_configuration_ack_is_token_gated_and_truthful(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
@@ -817,3 +855,44 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     assert health.applied_configuration[DEPTH_ARKIT].enabled is False
     assert health.applied_configuration[VIDEO_ULTRAWIDE].enabled is True
     call.cancel()
+
+
+@pytest.mark.anyio
+async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -> None:
+    """A reconnect exposes no applied or reported state from the old node."""
+    coordinator: CoordinatorServer = CoordinatorServer(auto_start=False)
+    coordinator._health.applied_configuration = {
+        DEPTH_ARKIT: AppliedStreamHealth(
+            enabled=True,
+            supported=True,
+            detail="",
+        )
+    }
+    coordinator._health.streams[DEPTH_ARKIT] = StreamHealth(sample_count=3)
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                node_id="new-phone",
+                camera="ultrawide",
+                capabilities=capability_pb2.NodeCapabilities(
+                    streams=[
+                        capability_pb2.StreamCapability(
+                            stream_id=VIDEO_ULTRAWIDE,
+                            supported=True,
+                        )
+                    ]
+                ),
+            )
+        )
+
+    responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
+        messages(), PeerContext("peer-new")
+    )
+    assert (await anext(responses)).WhichOneof("msg") == "welcome"
+    health = coordinator.health
+    assert health.node_id == "new-phone"
+    assert health.applied_configuration == {}
+    assert health.streams == {}
+    await responses.aclose()

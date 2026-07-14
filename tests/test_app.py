@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -11,14 +12,21 @@ import pytest
 import iphone_rerun.app as app_module
 from iphone_rerun.app import ARKIT_CAMERA, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.rerun_stream import DisposableEventQueue
+from iphone_rerun.rerun_stream import DisposableEventQueue, LoggingEnvelope
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
     PoseSampleEvent,
+    VideoSampleEvent,
 )
-from iphone_rerun.streams import CONFIDENCE_ARKIT, DEPTH_ARKIT, IMU_MOTION, POSE_ARKIT
+from iphone_rerun.streams import (
+    CONFIDENCE_ARKIT,
+    DEPTH_ARKIT,
+    IMU_MOTION,
+    POSE_ARKIT,
+    VIDEO_ULTRAWIDE,
+)
 
 
 class RecordingLogger:
@@ -27,9 +35,14 @@ class RecordingLogger:
     def __init__(self) -> None:
         self.depth_calls: list[bool] = []
         self.confidence_calls: list[bool] = []
+        self.video_cameras: list[str] = []
 
     def log_pose(self, _event: PoseSampleEvent) -> None:
         """Accept one pose without recording extra detail."""
+
+    def log_video(self, _event: VideoSampleEvent, *, camera: str) -> None:
+        """Record the immutable admission camera used for video."""
+        self.video_cameras.append(camera)
 
     def log_depth(self, _event: DepthSampleEvent, *, associated_with_pose: bool) -> None:
         """Record the chosen depth path."""
@@ -49,9 +62,14 @@ class ArkitServer:
     """Expose the capture mode and accept association snapshots."""
 
     camera: str = ARKIT_CAMERA
+    errors: list[str] = []
 
     def record_association_stats(self, _stats: Any) -> None:
         """Accept one association snapshot."""
+
+    def record_logging_error(self, message: str) -> None:
+        """Record one recoverable worker error."""
+        self.errors.append(message)
 
 
 def multimodal_events() -> tuple[PoseSampleEvent, DepthSampleEvent, ConfidenceSampleEvent]:
@@ -65,6 +83,8 @@ def multimodal_events() -> tuple[PoseSampleEvent, DepthSampleEvent, ConfidenceSa
         "source_timestamp_ns": 1,
         "clock_domain_id": "mach_absolute",
         "receive_monotonic": 1.0,
+        "admission_camera": ARKIT_CAMERA,
+        "control_generation": 1,
     }
     return (
         PoseSampleEvent(
@@ -111,6 +131,7 @@ def test_arkit_depth_and_confidence_log_once_on_posed_paths(pose_first: bool) ->
     runtime._oldest_pending_receive_monotonic = None
     runtime._logging_queue = DisposableEventQueue(capacity=1024)
     runtime._stop_event = threading.Event()
+    runtime._logging_failed_events = 0
     logging_thread: threading.Thread = threading.Thread(target=runtime._logging_forever)
     logging_thread.start()
     pose: PoseSampleEvent
@@ -136,6 +157,104 @@ def test_arkit_depth_and_confidence_log_once_on_posed_paths(pose_first: bool) ->
     logging_thread.join(timeout=1.0)
     assert logger.depth_calls == [True]
     assert logger.confidence_calls == [True]
+
+
+def test_orphaned_confidence_is_counted_and_never_logged() -> None:
+    """Confidence needs exact, same-sized depth before reaching Rerun."""
+    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
+    logger: RecordingLogger = RecordingLogger()
+    runtime.logger = logger  # type: ignore[assignment]
+    runtime.server = ArkitServer()  # type: ignore[assignment]
+    runtime.associator = FrameAssociator(max_pending=1)
+    runtime._associated_depth_logged = OrderedDict()
+    runtime._associated_confidence_logged = OrderedDict()
+    runtime._association_epochs = {}
+    runtime._latency_lock = threading.Lock()
+    runtime._oldest_pending_receive_monotonic = None
+    _pose, _depth, confidence = multimodal_events()
+    later: ConfidenceSampleEvent = replace(confidence, sequence=2, capture_id=2)
+
+    runtime._log_event(LoggingEnvelope(confidence, ARKIT_CAMERA, 1))
+    runtime._log_event(LoggingEnvelope(later, ARKIT_CAMERA, 1))
+
+    assert logger.confidence_calls == []
+    assert runtime.associator.orphan_confidence_count == 1
+
+
+def test_queued_video_uses_camera_captured_at_admission() -> None:
+    """A later mode change cannot reclassify an already accepted sample."""
+    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
+    logger: RecordingLogger = RecordingLogger()
+    runtime.logger = logger  # type: ignore[assignment]
+    runtime.server = ArkitServer()  # type: ignore[assignment]
+    runtime.associator = FrameAssociator()
+    runtime._associated_depth_logged = OrderedDict()
+    runtime._associated_confidence_logged = OrderedDict()
+    runtime._association_epochs = {}
+    runtime._latency_lock = threading.Lock()
+    runtime._oldest_pending_receive_monotonic = None
+    sample: VideoSampleEvent = VideoSampleEvent(
+        node_id="phone", stream_id=VIDEO_ULTRAWIDE, session_id="session",
+        stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
+        clock_domain_id="clock", receive_monotonic=1.0,
+        admission_camera=ARKIT_CAMERA, control_generation=1,
+        keyframe=True, codec_config_id=1, payload=b"frame", send_timestamp_ns=2,
+    )
+    runtime.server.camera = "ultrawide"
+
+    runtime._log_event(LoggingEnvelope(sample, sample.admission_camera, 1))
+
+    assert logger.video_cameras == [ARKIT_CAMERA]
+
+
+def test_logging_worker_survives_one_event_exception() -> None:
+    """A malformed event is counted while the worker keeps draining."""
+    class FlakyLogger(RecordingLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.imu_calls: int = 0
+
+        def log_imu(self, _event: ImuSampleEvent) -> None:
+            self.imu_calls += 1
+            if self.imu_calls == 1:
+                raise ValueError("bad sample")
+
+    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
+    logger: FlakyLogger = FlakyLogger()
+    server: ArkitServer = ArkitServer()
+    server.errors = []
+    runtime.logger = logger  # type: ignore[assignment]
+    runtime.server = server  # type: ignore[assignment]
+    runtime.associator = FrameAssociator()
+    runtime._associated_depth_logged = OrderedDict()
+    runtime._associated_confidence_logged = OrderedDict()
+    runtime._association_epochs = {}
+    runtime._latency_lock = threading.Lock()
+    runtime._oldest_pending_receive_monotonic = None
+    runtime._logging_queue = DisposableEventQueue(capacity=2)
+    runtime._logging_failed_events = 0
+    runtime._stop_event = threading.Event()
+    first: ImuSampleEvent = ImuSampleEvent(
+        node_id="phone", stream_id=IMU_MOTION, session_id="session",
+        stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
+        clock_domain_id="clock", receive_monotonic=1.0,
+        admission_camera=ARKIT_CAMERA, control_generation=1,
+        acceleration_xyz=(0.0, 0.0, 1.0), angular_velocity_xyz=(0.0, 0.0, 0.0),
+    )
+    second: ImuSampleEvent = replace(first, sequence=2, capture_id=2)
+    worker: threading.Thread = threading.Thread(target=runtime._logging_forever)
+    worker.start()
+    runtime._on_imu(first)
+    runtime._on_imu(second)
+    deadline: float = time.monotonic() + 1.0
+    while logger.imu_calls < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    runtime._stop_event.set()
+    worker.join(timeout=1.0)
+
+    assert logger.imu_calls == 2
+    assert runtime._logging_failed_events == 1
+    assert server.errors == ["logging event dropped: bad sample"]
 
 
 def test_receive_latency_tracks_only_oldest_sample_since_drain() -> None:
@@ -180,6 +299,7 @@ def test_imu_admission_returns_promptly_while_depth_logging_is_slow() -> None:
     runtime._oldest_pending_receive_monotonic = None
     runtime._logging_queue = DisposableEventQueue(capacity=1024)
     runtime._stop_event = threading.Event()
+    runtime._logging_failed_events = 0
     pose: PoseSampleEvent
     depth: DepthSampleEvent
     confidence: ConfidenceSampleEvent

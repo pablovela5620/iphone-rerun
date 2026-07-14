@@ -32,7 +32,8 @@ public struct ArkitDepthFrame: Sendable, Equatable {
 
 public enum DepthConversion {
     /// Converts Float32 meters into tightly packed little-endian UInt16 millimeters.
-    /// Finite positive values use IEEE nearest-even rounding. Nonpositive and
+    /// Float32 arithmetic and IEEE nearest-even rounding are the cross-language
+    /// rule. Nonpositive and
     /// nonfinite values, plus rounded results outside 1...65535, become zero.
     public static func uint16MillimetersLE(
         values: UnsafeBufferPointer<Float>,

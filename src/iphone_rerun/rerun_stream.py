@@ -1,7 +1,7 @@
 """Thread-safe bridge from ingest samples to a Rerun binary stream."""
 
 from _thread import LockType
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from threading import Condition, Lock
 from time import monotonic
@@ -36,12 +36,25 @@ RerunLogEvent: TypeAlias = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class LoggingEnvelope:
+    """Immutable logging context captured when the coordinator admits an event."""
+
+    event: RerunLogEvent
+    """Accepted typed sample."""
+    camera: str
+    """Camera mode active at admission time."""
+    control_generation: int
+    """Control-connection generation active at admission time."""
+
+
 class DisposableEventQueue:
     """Bounded live-logging queue that preferentially evicts old images.
 
     Live visualization is disposable: when saturated, the oldest queued image
-    is dropped so pose and IMU admission remain nonblocking. If no image is
-    queued, the incoming event is dropped and included in the public counter.
+    is dropped. Latest pose/calibration state is coalesced in a separate,
+    non-droppable slot per node epoch. Other incoming events are counted and
+    dropped when no image can be evicted.
     """
 
     def __init__(self, capacity: int) -> None:
@@ -49,7 +62,8 @@ class DisposableEventQueue:
         if capacity <= 0:
             raise ValueError("capacity must be positive")
         self._capacity: int = capacity
-        self._events: deque[RerunLogEvent] = deque()
+        self._events: deque[LoggingEnvelope] = deque()
+        self._latest_pose_by_world: OrderedDict[WorldKey, LoggingEnvelope] = OrderedDict()
         self._condition: Condition = Condition()
         self._dropped_events: int = 0
 
@@ -59,15 +73,38 @@ class DisposableEventQueue:
         with self._condition:
             return self._dropped_events
 
-    def put(self, event: RerunLogEvent) -> bool:
+    def put(self, envelope: LoggingEnvelope) -> bool:
         """Enqueue without blocking, evicting the oldest image if necessary."""
         with self._condition:
+            if isinstance(envelope.event, PoseSampleEvent):
+                stale_worlds: list[WorldKey] = [
+                    key
+                    for key in self._latest_pose_by_world
+                    if key[0] == envelope.event.node_id
+                    and key[1] != envelope.event.stream_epoch
+                ]
+                for stale_world in stale_worlds:
+                    del self._latest_pose_by_world[stale_world]
+                    self._dropped_events += 1
+                world_key: WorldKey = (
+                    envelope.event.node_id,
+                    envelope.event.stream_epoch,
+                )
+                if world_key in self._latest_pose_by_world:
+                    self._dropped_events += 1
+                self._latest_pose_by_world[world_key] = envelope
+                self._latest_pose_by_world.move_to_end(world_key)
+                self._condition.notify()
+                return True
             if len(self._events) >= self._capacity:
                 image_index: int | None = next(
                     (
                         index
                         for index, queued in enumerate(self._events)
-                        if isinstance(queued, (VideoSampleEvent, DepthSampleEvent, ConfidenceSampleEvent))
+                        if isinstance(
+                            queued.event,
+                            (VideoSampleEvent, DepthSampleEvent, ConfidenceSampleEvent),
+                        )
                     ),
                     None,
                 )
@@ -76,19 +113,24 @@ class DisposableEventQueue:
                     return False
                 del self._events[image_index]
                 self._dropped_events += 1
-            self._events.append(event)
+            self._events.append(envelope)
             self._condition.notify()
             return True
 
-    def get(self, timeout: float) -> RerunLogEvent | None:
+    def get(self, timeout: float) -> LoggingEnvelope | None:
         """Return the next event, or None after the timeout expires."""
         deadline: float = monotonic() + timeout
         with self._condition:
-            while not self._events:
+            while not self._events and not self._latest_pose_by_world:
                 remaining: float = deadline - monotonic()
                 if remaining <= 0.0:
                     return None
                 self._condition.wait(timeout=remaining)
+            if self._latest_pose_by_world:
+                pose_item: tuple[WorldKey, LoggingEnvelope] = (
+                    self._latest_pose_by_world.popitem(last=False)
+                )
+                return pose_item[1]
             return self._events.popleft()
 
 

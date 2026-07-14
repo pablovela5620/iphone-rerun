@@ -18,8 +18,14 @@ from serde.json import to_json
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
 from iphone_rerun.fanout import ChunkFanout, stream_from
-from iphone_rerun.rerun_stream import DisposableEventQueue, RerunLogEvent, VideoLogger
+from iphone_rerun.rerun_stream import (
+    DisposableEventQueue,
+    LoggingEnvelope,
+    RerunLogEvent,
+    VideoLogger,
+)
 from iphone_rerun.samples import (
+    AssociatedFrame,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
@@ -168,6 +174,7 @@ class CoordinatorRuntime:
         self._logging_queue: DisposableEventQueue = DisposableEventQueue(
             capacity=LOGGING_QUEUE_CAPACITY
         )
+        self._logging_failed_events: int = 0
         self.associator: FrameAssociator = FrameAssociator()
         self._associated_depth_logged: OrderedDict[tuple[str, int, int], None] = OrderedDict()
         self._associated_confidence_logged: OrderedDict[tuple[str, int, int], None] = OrderedDict()
@@ -228,36 +235,54 @@ class CoordinatorRuntime:
 
     def _on_video(self, event: VideoSampleEvent) -> None:
         """Admit accepted video to the disposable live-logging queue."""
-        self._logging_queue.put(event)
+        self._admit_logging(event)
 
     def _on_pose(self, event: PoseSampleEvent) -> None:
         """Admit accepted pose to the disposable live-logging queue."""
-        self._logging_queue.put(event)
+        self._admit_logging(event)
 
     def _on_imu(self, event: ImuSampleEvent) -> None:
         """Admit accepted IMU to the disposable live-logging queue."""
-        self._logging_queue.put(event)
+        self._admit_logging(event)
 
     def _on_depth(self, event: DepthSampleEvent) -> None:
         """Admit accepted depth to the disposable live-logging queue."""
-        self._logging_queue.put(event)
+        self._admit_logging(event)
 
     def _on_confidence(self, event: ConfidenceSampleEvent) -> None:
         """Admit accepted confidence to the disposable live-logging queue."""
-        self._logging_queue.put(event)
+        self._admit_logging(event)
+
+    def _admit_logging(self, event: RerunLogEvent) -> None:
+        """Queue one event with its immutable server-captured admission context."""
+        self._logging_queue.put(
+            LoggingEnvelope(
+                event=event,
+                camera=event.admission_camera,
+                control_generation=event.control_generation,
+            )
+        )
 
     def _logging_forever(self) -> None:
         """Drain typed events and perform every sample-driven Rerun log off-loop."""
         while not self._stop_event.is_set():
-            event: RerunLogEvent | None = self._logging_queue.get(timeout=0.05)
-            if event is not None:
-                self._log_event(event)
+            envelope: LoggingEnvelope | None = self._logging_queue.get(timeout=0.05)
+            if envelope is None:
+                continue
+            try:
+                self._log_event(envelope)
+            except Exception as error:
+                self._logging_failed_events += 1
+                message: str = f"logging event dropped: {error}"
+                print(message, flush=True)
+                self.server.record_logging_error(message)
 
-    def _log_event(self, event: RerunLogEvent) -> None:
+    def _log_event(self, envelope: LoggingEnvelope) -> None:
         """Map one admitted domain event into Rerun and association state."""
+        event: RerunLogEvent = envelope.event
+        camera: str = envelope.camera
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
-            camera: str = self.server.camera
             self.logger.log_video(event, camera=camera)
             if camera == ARKIT_CAMERA:
                 self.associator.add_video(event)
@@ -267,8 +292,8 @@ class CoordinatorRuntime:
         elif isinstance(event, ImuSampleEvent):
             self.logger.log_imu(event)
         elif isinstance(event, DepthSampleEvent):
-            self.associator.add_depth(event)
-            expects_pose: bool = self.server.camera == ARKIT_CAMERA
+            associated: AssociatedFrame | None = self.associator.add_depth(event)
+            expects_pose: bool = camera == ARKIT_CAMERA
             depth_key: tuple[str, int, int] = (
                 event.node_id,
                 event.stream_epoch,
@@ -279,17 +304,30 @@ class CoordinatorRuntime:
                 depth_key,
             ):
                 self.logger.log_depth(event, associated_with_pose=expects_pose)
+            if associated is not None and associated.confidence is not None:
+                confidence_key: tuple[str, int, int] = (
+                    event.node_id,
+                    event.stream_epoch,
+                    event.capture_id,
+                )
+                if self._remember_associated_log(
+                    self._associated_confidence_logged,
+                    confidence_key,
+                ):
+                    self.logger.log_confidence(
+                        associated.confidence,
+                        associated_with_depth=expects_pose,
+                    )
         else:
-            self.associator.add_confidence(event)
-            expects_pose = self.server.camera == ARKIT_CAMERA
+            associated: AssociatedFrame | None = self.associator.add_confidence(event)
+            expects_pose = camera == ARKIT_CAMERA
             confidence_key: tuple[str, int, int] = (
                 event.node_id,
                 event.stream_epoch,
                 event.capture_id,
             )
-            if not expects_pose or self._remember_associated_log(
-                self._associated_confidence_logged,
-                confidence_key,
+            if associated is not None and self._remember_associated_log(
+                self._associated_confidence_logged, confidence_key
             ):
                 self.logger.log_confidence(event, associated_with_depth=expects_pose)
         self._track_receive(event.receive_monotonic)
@@ -411,7 +449,9 @@ class CoordinatorRuntime:
         """Rewrite the machine-readable status file once per second."""
         while not self._stop_event.is_set():
             self.server.record_association_stats(self.associator.snapshot())
-            self.server.record_logging_drops(self._logging_queue.dropped_events)
+            self.server.record_logging_drops(
+                self._logging_queue.dropped_events + self._logging_failed_events
+            )
             STATUS_FILE.write_text(to_json(self.current_status()))
             self._stop_event.wait(1.0)
 

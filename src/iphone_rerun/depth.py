@@ -9,9 +9,9 @@ def encode_depth_meters(
 ) -> bytes:
     """Convert a float32 meters image to packed little-endian uint16 millimeters.
 
-    Finite positive values below 65.536 meters round to their nearest
-    millimeter. Zero, negative, non-finite, and overflowing values encode as
-    the protocol invalid value zero.
+    Arithmetic is Float32 and ties round to the nearest even millimeter,
+    matching Swift. Zero, negative, non-finite, and overflowing rounded values
+    encode as the protocol invalid value zero.
 
     Args:
         depth_hw: Float depth image in meters with shape ``(height, width)``.
@@ -32,12 +32,14 @@ def encode_depth_meters(
     if stride < packed_stride:
         raise ValueError("row stride must hold every uint16 pixel")
 
-    meters_hw: np.ndarray = np.asarray(depth_hw, dtype=np.float64)
+    meters_hw: np.ndarray = np.asarray(depth_hw, dtype=np.float32)
     valid_hw: np.ndarray = (
         np.isfinite(meters_hw) & (meters_hw > 0.0) & (meters_hw < 65.536)
     )
     millimeters_hw: np.ndarray = np.zeros((height, width), dtype="<u2")
-    rounded_hw: np.ndarray = np.floor(meters_hw[valid_hw] * 1000.0 + 0.5)
+    rounded_hw: np.ndarray = np.rint(
+        meters_hw[valid_hw] * np.float32(1000.0)
+    )
     millimeters_hw[valid_hw] = rounded_hw.astype("<u2")
     if stride == packed_stride:
         return millimeters_hw.tobytes(order="C")

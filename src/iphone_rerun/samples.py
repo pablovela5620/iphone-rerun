@@ -1,6 +1,6 @@
 """Domain events accepted by coordinator consumers."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(slots=True, frozen=True)
@@ -25,6 +25,10 @@ class SampleEventBase:
     """Identifier of the node clock domain."""
     receive_monotonic: float
     """Coordinator monotonic time when the sample was received."""
+    admission_camera: str = field(default="", kw_only=True)
+    """Camera mode captured atomically when the coordinator admitted the sample."""
+    control_generation: int = field(default=0, kw_only=True)
+    """Control connection generation that admitted the sample."""
 
 
 @dataclass(slots=True, frozen=True)

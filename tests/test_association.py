@@ -171,3 +171,38 @@ def test_reordered_depth_confidence_and_pose_form_one_multimodal_capture() -> No
     assert associator.last_match.pose is not None
     assert associator.last_match.depth is not None
     assert associator.last_match.confidence is not None
+
+
+def test_late_depth_merges_into_existing_video_pose_match() -> None:
+    """Depth arriving after RGB and pose remains part of the exact capture."""
+    associator: FrameAssociator = FrameAssociator()
+    associator.add_video(video_event(capture_id=11))
+    associator.add_pose(pose_event(capture_id=11))
+    associator.add_confidence(confidence_event(capture_id=11))
+
+    associator.add_depth(depth_event(capture_id=11))
+
+    assert associator.last_match is not None
+    assert associator.last_match.video is not None
+    assert associator.last_match.pose is not None
+    assert associator.last_match.depth is not None
+    assert associator.last_match.confidence is not None
+
+
+def test_same_capture_confidence_with_wrong_dimensions_is_orphaned() -> None:
+    """Capture identity alone cannot associate a different confidence grid."""
+    associator: FrameAssociator = FrameAssociator()
+    confidence: ConfidenceSampleEvent = replace(
+        confidence_event(capture_id=12),
+        width=2,
+        row_stride_bytes=2,
+        data=b"\x01\x02",
+    )
+    associator.add_confidence(confidence)
+    associator.add_depth(depth_event(capture_id=12))
+    associator.add_pose(pose_event(capture_id=12))
+
+    assert associator.last_match is not None
+    assert associator.last_match.depth is not None
+    assert associator.last_match.confidence is None
+    assert associator.orphan_confidence_count == 1

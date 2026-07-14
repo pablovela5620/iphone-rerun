@@ -21,6 +21,7 @@ from iphone_rerun.observations import (
     write_live_observations,
 )
 from iphone_rerun.samples import (
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
@@ -33,11 +34,11 @@ from iphone_rerun.streams import (
     DEPTH_ARKIT,
     IMU_MOTION,
     POSE_ARKIT,
-    VIDEO_ULTRAWIDE,
 )
 from iphone_rerun.transfer_server import TransferServicer
 from iphone_rerun.v1 import (
     capability_pb2,
+    calibration_pb2,
     common_pb2,
     control_pb2,
     depth_pb2,
@@ -153,6 +154,22 @@ class RecordingHealth:
     """Machine-readable incomplete-state detail."""
 
 
+@dataclass(frozen=True, slots=True)
+class CalibrationHealth:
+    """Latest epoch calibration for one advertised video stream."""
+
+    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float]
+    """Focal lengths and principal point at streamed resolution."""
+    resolution_wh: tuple[int, int]
+    """Streamed width and height."""
+    parent_stream_id: str
+    """Reference stream id, or empty for the rig root."""
+    parent_from_camera: tuple[float, ...]
+    """Column-major 4x4 camera-to-parent transform, or empty."""
+    calibration_id: int
+    """Node-owned calibration revision."""
+
+
 def _recording_from_proto(recording: control_pb2.RecordingState) -> RecordingHealth:
     """Map a protobuf recording state into the domain health boundary."""
     return RecordingHealth(
@@ -226,6 +243,8 @@ class NodeHealth:
     """Per-logical-stream receive and sequence health."""
     capabilities: dict[str, CapabilityHealth] = field(default_factory=dict)
     """Capabilities advertised by the current node."""
+    calibrations: dict[str, CalibrationHealth] = field(default_factory=dict)
+    """Latest reported calibration keyed by video stream id."""
     applied_configuration: dict[str, AppliedStreamHealth] = field(default_factory=dict)
     """Latest full applied stream configuration."""
     thermal_state: ThermalStatus = "unspecified"
@@ -273,6 +292,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         on_imu: Callable[[ImuSampleEvent], None] | None = None,
         on_depth: Callable[[DepthSampleEvent], None] | None = None,
         on_confidence: Callable[[ConfidenceSampleEvent], None] | None = None,
+        on_calibration: Callable[[CalibrationEvent], None] | None = None,
         auto_start: bool = True,
         transfer_root: Path = Path("coordinator-recordings"),
     ) -> None:
@@ -286,6 +306,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             on_imu: Synchronous callback for each accepted IMU event.
             on_depth: Synchronous callback for each accepted depth event.
             on_confidence: Synchronous callback for each accepted confidence event.
+            on_calibration: Synchronous callback for each valid camera calibration.
             auto_start: Whether a valid hello is immediately followed by START.
             transfer_root: Durable staging and accepted-segment root.
         """
@@ -297,6 +318,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._on_imu: Callable[[ImuSampleEvent], None] = on_imu or (lambda _event: None)
         self._on_depth: Callable[[DepthSampleEvent], None] = on_depth or (lambda _event: None)
         self._on_confidence: Callable[[ConfidenceSampleEvent], None] = on_confidence or (lambda _event: None)
+        self._on_calibration: Callable[[CalibrationEvent], None] = on_calibration or (lambda _event: None)
         self.auto_start: bool = auto_start
         self.transfer: TransferServicer = TransferServicer(transfer_root)
         self._observation_root: Path = transfer_root / "observations"
@@ -342,6 +364,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 for stream_id, stream_health in self._health.streams.items()
             }
             snapshot.capabilities = dict(self._health.capabilities)
+            snapshot.calibrations = dict(self._health.calibrations)
             snapshot.applied_configuration = dict(self._health.applied_configuration)
         if snapshot.state == "streaming":
             advancement_time: float | None = snapshot.last_sample_monotonic
@@ -560,6 +583,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 )
                 for stream in hello.capabilities.streams
             }
+            self._health.calibrations = {}
             self._health.last_error = ""
             self._health.recording = _recording_from_proto(hello.recording)
 
@@ -634,6 +658,44 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 if configure_ack.command_id in pending_configurations:
                     pending_configurations.discard(configure_ack.command_id)
                     self._apply_configuration(configure_ack.applied)
+            elif message_type == "calibration":
+                self._apply_calibration(message.calibration)
+
+    def _apply_calibration(self, report: calibration_pb2.CalibrationReport) -> None:
+        """Validate and publish one epoch-scoped camera-rig report."""
+        with self._health_lock:
+            if report.node_id != self._health.node_id or report.session_id != self.session_id:
+                self._health.observed_drops += len(report.cameras)
+                return
+            events: list[CalibrationEvent] = []
+            for camera in report.cameras:
+                intrinsics: pose_pb2.CameraIntrinsics = camera.intrinsics
+                event: CalibrationEvent = CalibrationEvent(
+                    node_id=report.node_id,
+                    session_id=report.session_id,
+                    stream_epoch=report.stream_epoch,
+                    stream_id=camera.stream_id,
+                    intrinsics_fx_fy_cx_cy=(
+                        intrinsics.fx,
+                        intrinsics.fy,
+                        intrinsics.cx,
+                        intrinsics.cy,
+                    ),
+                    resolution_wh=(intrinsics.width, intrinsics.height),
+                    parent_stream_id=camera.parent_stream_id,
+                    parent_from_camera=tuple(camera.parent_from_camera),
+                    calibration_id=camera.calibration_id,
+                )
+                self._health.calibrations[camera.stream_id] = CalibrationHealth(
+                    intrinsics_fx_fy_cx_cy=event.intrinsics_fx_fy_cx_cy,
+                    resolution_wh=event.resolution_wh,
+                    parent_stream_id=event.parent_stream_id,
+                    parent_from_camera=event.parent_from_camera,
+                    calibration_id=event.calibration_id,
+                )
+                events.append(event)
+        for event in events:
+            self._on_calibration(event)
 
     def _apply_configuration(
         self,
@@ -994,9 +1056,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     ) -> tuple[int, float, str, int] | None:
         """Apply shared peer, session, epoch, and sequence admission rules.
 
-        A None expected_stream_id means the hello-advertised video stream:
-        the node names its one video stream for the camera that actually
-        captures it (video/wide in ARKit mode, video/ultrawide otherwise).
+        A None expected_stream_id accepts any supported video stream advertised
+        by the hello. This covers both single-camera and dual-camera nodes.
         """
         if context.peer() != self._control_peer:
             await context.abort(
@@ -1008,27 +1069,20 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             admission_camera: str = self._health.camera
             recording_id: str = self._health.recording.recording_id
             control_generation: int = self._control_generation
-            if expected_stream_id is None:
-                expected_stream_id = next(
-                    (
-                        stream_id
-                        for stream_id in self._health.capabilities
-                        if stream_id.startswith("video/")
-                    ),
-                    VIDEO_ULTRAWIDE,
-                )
+            admitted_stream_id: str = identity.stream_id if expected_stream_id is None else expected_stream_id
             capability: CapabilityHealth | None = self._health.capabilities.get(
-                expected_stream_id
+                admitted_stream_id
             )
             if (
                 identity.node_id != active_node_id
-                or identity.stream_id != expected_stream_id
+                or identity.stream_id != admitted_stream_id
+                or (expected_stream_id is None and not identity.stream_id.startswith("video/"))
                 or capability is None
                 or not capability.supported
             ):
                 self._health.observed_drops += 1
                 expected_health: StreamHealth | None = self._health.streams.get(
-                    expected_stream_id
+                    admitted_stream_id
                 )
                 if expected_health is not None:
                     expected_health.observed_drops += 1

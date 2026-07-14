@@ -6,16 +6,17 @@ from typing import Any
 
 from mcap_protobuf.writer import Writer
 
-from iphone_rerun.mcap_events import accepted_segment_paths
+from iphone_rerun.mcap_events import accepted_segment_paths, iter_segment_events
 from iphone_rerun.replay import replay_recording
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
+    CalibrationEvent,
     DepthSampleEvent,
     ImuSampleEvent,
     PoseSampleEvent,
     VideoSampleEvent,
 )
-from iphone_rerun.v1 import common_pb2, depth_pb2, imu_pb2, video_pb2
+from iphone_rerun.v1 import calibration_pb2, common_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 
 class CountingLogger:
@@ -38,6 +39,9 @@ class CountingLogger:
 
     def log_confidence(self, event: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None:
         self.events.append((event, associated_with_depth))
+
+    def on_calibration(self, event: CalibrationEvent) -> None:
+        self.events.append(event)
 
 
 def _identity(stream: str, sequence: int) -> common_pb2.SampleIdentity:
@@ -84,6 +88,49 @@ def test_replay_maps_synthetic_depth_and_confidence_through_video_logger(tmp_pat
     assert output.stat().st_size > 0
 
 
+def test_mcap_calibration_channel_decodes_and_replays_rig(tmp_path: Path) -> None:
+    """CameraCalibration master records become domain events and reach replay."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    segment: Path = accepted / "segment-000001.mcap"
+    transform: tuple[float, ...] = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        -0.014, 0.0, 0.0, 1.0,
+    )
+    with segment.open("wb") as output:
+        writer: Writer = Writer(output, compression=None)
+        writer.write_message("calibration/ultrawide", calibration_pb2.CameraCalibration(
+            stream_id="video/ultrawide",
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=494.3, fy=494.0, cx=640.0, cy=360.0, width=1280, height=720,
+            ),
+            parent_stream_id="video/wide",
+            parent_from_camera=transform,
+            calibration_id=7,
+        ), log_time=1)
+        writer.write_message("video/ultrawide", video_pb2.VideoSample(
+            identity=_identity("video/ultrawide", 1), keyframe=True, payload=b"frame",
+        ), log_time=2)
+        writer.finish()
+
+    events = list(iter_segment_events(segment))
+    calibration: CalibrationEvent = events[0]
+    assert isinstance(calibration, CalibrationEvent)
+    assert calibration.stream_id == "video/ultrawide"
+    assert calibration.parent_stream_id == "video/wide"
+    assert calibration.calibration_id == 7
+    logger: CountingLogger = CountingLogger()
+
+    assert replay_recording(tmp_path, "recording", tmp_path / "derived.rrd", logger=logger) == 2
+    replayed: CalibrationEvent = logger.events[0]
+    assert isinstance(replayed, CalibrationEvent)
+    assert replayed.node_id == "phone"
+    assert replayed.stream_epoch == 1
+    assert logger.events[1][1] == "rear-dual"
+
+
 def test_replay_writes_master_data_to_the_output_rrd(tmp_path: Path) -> None:
     """The derived RRD holds the replayed payloads, not just stream headers."""
     accepted: Path = tmp_path / "accepted" / "recording"
@@ -102,6 +149,29 @@ def test_replay_writes_master_data_to_the_output_rrd(tmp_path: Path) -> None:
     count: int = replay_recording(tmp_path, "recording", output_rrd)
     assert count == 1
     assert output_rrd.stat().st_size > len(payload) // 2
+
+
+def test_replay_routes_both_dual_video_streams_to_dual_mode(tmp_path: Path) -> None:
+    """Wide and ultrawide master channels preserve their ids under one dual layout."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    with (accepted / "segment-000001.mcap").open("wb") as output:
+        writer: Writer = Writer(output, compression=None)
+        writer.write_message("video/wide", video_pb2.VideoSample(
+            identity=_identity("video/wide", 1), keyframe=True, payload=b"wide",
+        ), log_time=1)
+        writer.write_message("video/ultrawide", video_pb2.VideoSample(
+            identity=_identity("video/ultrawide", 2), keyframe=True, payload=b"ultrawide",
+        ), log_time=2)
+        writer.finish()
+    logger: CountingLogger = CountingLogger()
+
+    assert replay_recording(tmp_path, "recording", tmp_path / "derived.rrd", logger=logger) == 2
+    routed = [(event.stream_id, camera) for event, camera in logger.events]
+    assert routed == [
+        ("video/wide", "rear-dual"),
+        ("video/ultrawide", "rear-dual"),
+    ]
 
 
 def test_accepted_segments_sort_by_numeric_suffix_with_lexical_fallback(tmp_path: Path) -> None:

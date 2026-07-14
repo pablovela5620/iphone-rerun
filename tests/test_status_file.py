@@ -8,15 +8,16 @@ from iphone_rerun.app import STATUS_SCHEMA_VERSION, build_status
 from iphone_rerun.server import (
     AppliedStreamHealth,
     CapabilityHealth,
+    CalibrationHealth,
     NodeHealth,
     RecordingHealth,
     StreamHealth,
 )
 from iphone_rerun.status import CoordinatorStatus
-from iphone_rerun.streams import DEPTH_ARKIT, POSE_ARKIT
+from iphone_rerun.streams import DEPTH_ARKIT, POSE_ARKIT, VIDEO_ULTRAWIDE, VIDEO_WIDE
 
 
-def test_status_schema_four_contains_recording_multimodal_health_and_latency() -> None:
+def test_status_schema_five_contains_calibration_recording_and_multimodal_health() -> None:
     health: NodeHealth = NodeHealth(
         state="streaming",
         session_id="session",
@@ -41,6 +42,15 @@ def test_status_schema_four_contains_recording_multimodal_health_and_latency() -
         ),
         capabilities={
             DEPTH_ARKIT: CapabilityHealth(supported=False, detail="no LiDAR")
+        },
+        calibrations={
+            VIDEO_ULTRAWIDE: CalibrationHealth(
+                intrinsics_fx_fy_cx_cy=(494.3, 494.0, 640.0, 360.0),
+                resolution_wh=(1280, 720),
+                parent_stream_id=VIDEO_WIDE,
+                parent_from_camera=tuple(float(index) for index in range(16)),
+                calibration_id=7,
+            )
         },
         applied_configuration={
             DEPTH_ARKIT: AppliedStreamHealth(
@@ -88,7 +98,7 @@ def test_status_schema_four_contains_recording_multimodal_health_and_latency() -
         "association_pose_evictions",
         "logging_dropped_events",
         "capabilities", "applied_configuration", "thermal_state", "battery_level",
-        "recording",
+        "recording", "calibrations",
     }
     assert status.schema_version == STATUS_SCHEMA_VERSION
     assert status.state == "streaming"
@@ -114,5 +124,15 @@ def test_status_schema_four_contains_recording_multimodal_health_and_latency() -
     assert status.battery_level == 0.75
     assert status.recording.recording_id == "recording-1"
     assert status.recording.active is True
+    assert status.calibrations[VIDEO_ULTRAWIDE].calibration_id == 7
+    assert status.calibrations[VIDEO_ULTRAWIDE].width == 1280
     round_tripped: CoordinatorStatus = from_json(CoordinatorStatus, serialized)
     assert round_tripped == status
+
+    legacy_document = json.loads(serialized)
+    del legacy_document["calibrations"]
+    legacy_status: CoordinatorStatus = from_json(
+        CoordinatorStatus,
+        json.dumps(legacy_document),
+    )
+    assert legacy_status.calibrations == {}

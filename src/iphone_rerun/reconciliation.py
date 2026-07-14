@@ -9,6 +9,7 @@ import serde
 from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.mcap_events import MasterEvent, accepted_segment_paths, iter_segment_records
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
+from iphone_rerun.samples import CalibrationEvent
 
 
 @serde.serde
@@ -67,6 +68,7 @@ class ReconciliationReport:
 def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
     """Reconcile accepted segments against all matching live sidecars."""
     master_by_stream: dict[tuple[str, str, int], list[ObservedIdentity]] = defaultdict(list)
+    calibration_by_stream: dict[tuple[str, str, int], list[CalibrationEvent]] = defaultdict(list)
     corrupt_by_stream_id: dict[str, int] = defaultdict(int)
     for segment in accepted_segment_paths(root, recording_id):
         for record in iter_segment_records(segment):
@@ -75,6 +77,13 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
                     corrupt_by_stream_id[record.corrupt_stream_id] += 1
                 continue
             event: MasterEvent = record.event
+            if isinstance(event, CalibrationEvent):
+                # CameraCalibration intentionally carries no sample identity.
+                # Live sidecars only observe sample RPCs, so calibration is a
+                # master-only channel with no missing-live requirement. Its
+                # channel topic and calibration revision remain countable.
+                calibration_by_stream[("", record.master_stream_id, 0)].append(event)
+                continue
             master_by_stream[(event.node_id, event.stream_id, event.stream_epoch)].append(
                 ObservedIdentity(
                     event.node_id, event.stream_id, event.stream_epoch,
@@ -105,6 +114,25 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
             corrupt=corrupt_by_stream_id.pop(key[1], 0),
             time_range=ReconciliationRange(min(timestamps), max(timestamps)),
             sequence_range=ReconciliationRange(min(sequences), max(sequences)),
+        ))
+    for key, calibrations in sorted(calibration_by_stream.items()):
+        calibration_ids: list[int] = [calibration.calibration_id for calibration in calibrations]
+        unique_calibrations: set[CalibrationEvent] = set(calibrations)
+        ids_to_values: dict[int, set[CalibrationEvent]] = defaultdict(set)
+        for calibration in unique_calibrations:
+            ids_to_values[calibration.calibration_id].add(calibration)
+        reports.append(StreamReconciliation(
+            node_id=key[0],
+            stream_id=key[1],
+            epoch=key[2],
+            master=len(calibrations),
+            live_observed=0,
+            missing_live=0,
+            duplicates=len(calibrations) - len(unique_calibrations),
+            conflicts=sum(max(0, len(values) - 1) for values in ids_to_values.values()),
+            corrupt=corrupt_by_stream_id.pop(key[1], 0),
+            time_range=ReconciliationRange(0, 0),
+            sequence_range=ReconciliationRange(min(calibration_ids), max(calibration_ids)),
         ))
     for stream_id, corrupt in sorted(corrupt_by_stream_id.items()):
         reports.append(StreamReconciliation(

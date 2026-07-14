@@ -26,6 +26,7 @@ from iphone_rerun.rerun_stream import (
 )
 from iphone_rerun.samples import (
     AssociatedFrame,
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
@@ -36,6 +37,7 @@ from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, Nod
 from iphone_rerun.streams import CONFIDENCE_ARKIT, DEPTH_ARKIT, IMU_MOTION, POSE_ARKIT
 from iphone_rerun.status import (
     AppliedStreamStatus,
+    CalibrationStatus,
     CapabilityStatus,
     CoordinatorStatus,
     RecordingStatus,
@@ -43,7 +45,7 @@ from iphone_rerun.status import (
 )
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 4
+STATUS_SCHEMA_VERSION: Final[int] = 5
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 # Cross-language capture-mode contract with Swift CaptureMode.cameraName.
@@ -82,7 +84,7 @@ def build_status(
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-four status snapshot.
+        Typed schema-version-five status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -160,6 +162,20 @@ def build_status(
         association_video_evictions=health.association_video_evictions,
         association_pose_evictions=health.association_pose_evictions,
         logging_dropped_events=health.logging_dropped_events,
+        calibrations={
+            stream_id: CalibrationStatus(
+                fx=calibration.intrinsics_fx_fy_cx_cy[0],
+                fy=calibration.intrinsics_fx_fy_cx_cy[1],
+                cx=calibration.intrinsics_fx_fy_cx_cy[2],
+                cy=calibration.intrinsics_fx_fy_cx_cy[3],
+                width=calibration.resolution_wh[0],
+                height=calibration.resolution_wh[1],
+                parent_stream_id=calibration.parent_stream_id,
+                parent_from_camera=calibration.parent_from_camera,
+                calibration_id=calibration.calibration_id,
+            )
+            for stream_id, calibration in health.calibrations.items()
+        },
     )
 
 
@@ -195,6 +211,7 @@ class CoordinatorRuntime:
             on_imu=self._on_imu,
             on_depth=self._on_depth,
             on_confidence=self._on_confidence,
+            on_calibration=self._on_calibration,
             auto_start=auto_start,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -260,6 +277,10 @@ class CoordinatorRuntime:
     def _on_confidence(self, event: ConfidenceSampleEvent) -> None:
         """Admit accepted confidence to the disposable live-logging queue."""
         self._admit_logging(event)
+
+    def _on_calibration(self, event: CalibrationEvent) -> None:
+        """Log infrequent epoch calibration through the thread-safe sink."""
+        self.logger.on_calibration(event)
 
     def _admit_logging(self, event: RerunLogEvent) -> None:
         """Queue one event with its immutable server-captured admission context."""
@@ -452,7 +473,7 @@ class CoordinatorRuntime:
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-four status snapshot."""
+        """Return the latest schema-version-five status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(

@@ -2,6 +2,7 @@
 
 from typing import Final
 
+CALIBRATION_PREFIX: Final[str] = "calibration/"
 VIDEO_ULTRAWIDE: Final[str] = "video/ultrawide"
 VIDEO_WIDE: Final[str] = "video/wide"
 POSE_ARKIT: Final[str] = "pose/arkit"

@@ -4,6 +4,30 @@ from dataclasses import dataclass, field
 
 
 @dataclass(slots=True, frozen=True)
+class CalibrationEvent:
+    """One epoch-scoped camera calibration from live control or MCAP."""
+
+    node_id: str
+    """Stable identifier of the sending sensor node, when known."""
+    session_id: str
+    """Coordinator session associated with the calibration, when known."""
+    stream_epoch: int
+    """Capture epoch for which the calibration is valid, when known."""
+    stream_id: str
+    """Video stream described by this calibration."""
+    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float]
+    """Focal lengths and top-left-origin principal point, in pixels."""
+    resolution_wh: tuple[int, int]
+    """Streamed resolution as width and height."""
+    parent_stream_id: str
+    """Reference video stream, or empty for the rig root."""
+    parent_from_camera: tuple[float, ...]
+    """Column-major 4x4 camera-to-parent transform, or empty when absent."""
+    calibration_id: int
+    """Node-owned calibration revision within the session."""
+
+
+@dataclass(slots=True, frozen=True)
 class SampleEventBase:
     """Identity and coordinator receive fields shared by accepted samples."""
 

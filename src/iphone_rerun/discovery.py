@@ -150,7 +150,8 @@ def browse_coordinators() -> list[DiscoveredCoordinator]:
     elif sys.platform.startswith("linux"):
         if shutil.which("avahi-browse") is None:
             raise RuntimeError(
-                "single-coordinator discovery requires avahi-browse from the avahi-utils package"
+                "avahi-browse not found; run the coordinator through pixi "
+                "(the Linux env ships it) or install avahi-utils"
             )
         command = ["avahi-browse", "-rp", SERVICE_TYPE]
         parser = _parse_avahi_browse
@@ -164,6 +165,7 @@ def browse_coordinators() -> list[DiscoveredCoordinator]:
             text=True,
             timeout=BROWSE_SECONDS,
             check=False,
+            env=_mdns_environment(),
         )
     except subprocess.TimeoutExpired as error:
         output = _captured_text(error.stdout) + _captured_text(error.stderr)
@@ -200,6 +202,21 @@ def local_ip_address() -> str:
     return address
 
 
+def _mdns_environment() -> dict[str, str]:
+    """Environment for mDNS tool children.
+
+    conda-forge's avahi clients default to a D-Bus socket under their own
+    prefix; point them at the host system bus unless the caller already
+    chose one.
+    """
+    environment: dict[str, str] = dict(os.environ)
+    if sys.platform.startswith("linux"):
+        environment.setdefault(
+            "DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket"
+        )
+    return environment
+
+
 def registration_command(port: int) -> list[str]:
     """Build the platform mDNS registration command.
 
@@ -217,8 +234,10 @@ def registration_command(port: int) -> list[str]:
     if sys.platform.startswith("linux"):
         if shutil.which("avahi-publish") is None:
             raise RuntimeError(
-                "production discovery requires the avahi-utils package (avahi-publish) "
-                "and a running avahi-daemon; set IPHONE_RERUN_NO_ADVERTISE=1 only for synthetic CI runs"
+                "avahi-publish not found; run the coordinator through pixi "
+                "(the Linux env ships it) or install avahi-utils. A running "
+                "avahi-daemon is required either way; set "
+                "IPHONE_RERUN_NO_ADVERTISE=1 only for synthetic CI runs"
             )
         return ["avahi-publish", "-s", SERVICE_NAME, SERVICE_TYPE, str(port)]
     raise RuntimeError(f"no supported mDNS registration tool for platform {sys.platform!r}")
@@ -296,6 +315,7 @@ class ServiceAdvertiser:
             registration_command(self.port),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=_mdns_environment(),
         )
         with self._lock:
             stopped: bool = self._stopped

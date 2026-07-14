@@ -423,3 +423,6 @@ def test_node_blueprint_sent_once_per_camera_mode_not_per_epoch() -> None:
     assert len(recording.blueprints) == 1
     logger.log_video(event(samples[2], epoch=3, timestamp_ns=3_000_000_000), camera="ultrawide")
     assert len(recording.blueprints) == 2
+    # A late-joining viewer replays static state and must get the layout too.
+    logger.replay_static_state()
+    assert len(recording.blueprints) == 3

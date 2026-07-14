@@ -505,6 +505,10 @@ class VideoLogger:
     def replay_static_state(self) -> None:
         """Re-log complete current ARKit state for every node."""
         with self._lock:
+            # Blueprints ride the stream, so late-joining viewers need the
+            # layout resent alongside the static state.
+            for node_id, camera in sorted(self._blueprint_camera_by_node.items()):
+                self.recording.send_blueprint(make_node_blueprint(node_id, camera))
             for node_id, snapshot in sorted(self._replay_by_node.items()):
                 prefix: str = f"{node_id}/world"
                 self.recording.set_time("video", duration=snapshot.time_seconds)

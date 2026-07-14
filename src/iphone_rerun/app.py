@@ -33,6 +33,7 @@ class CoordinatorRuntime:
             host="0.0.0.0",
             port=DEFAULT_INGEST_PORT,
             on_sample=self.logger.log_sample,
+            on_hello=lambda _hello: self.logger.begin_recording(),
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         self.thread: threading.Thread = threading.Thread(

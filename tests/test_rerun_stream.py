@@ -140,3 +140,47 @@ def test_replay_static_state_is_noop_without_posed_samples() -> None:
     logger.drain()
     logger.replay_static_state()
     assert not logger.drain()
+
+def test_begin_recording_starts_a_fresh_capture_session() -> None:
+    """A new capture session rotates the recording id and resets state."""
+    encoded: list[SyntheticSample] = _tiny_samples()
+    logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-rotate-test")
+    pose: ArkitPose = ArkitPose(
+        translation=(0.0, 1.0, 0.0),
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+        intrinsics_fx_fy_cx_cy=(120.0, 121.0, 80.0, 48.0),
+        resolution_wh=(160, 96),
+    )
+    first: SyntheticSample = encoded[0]
+    logger.log_sample(
+        VideoSample(
+            device_id="synthetic-arkit-cam",
+            pts_ns=first.pts_ns,
+            keyframe=first.keyframe,
+            payload=first.data,
+            pose=pose,
+        )
+    )
+    assert logger.drain()
+    previous_recording_id: str | None = logger.recording.get_recording_id()
+
+    logger.begin_recording()
+
+    assert logger.recording.get_recording_id() != previous_recording_id
+    # Drain the new recording's header; after that the late-join replay
+    # has nothing to emit because the cached calibration is gone.
+    assert logger.drain()
+    logger.replay_static_state()
+    assert not logger.drain()
+    # The new recording still accepts samples end-to-end.
+    second: SyntheticSample = encoded[1]
+    logger.log_sample(
+        VideoSample(
+            device_id="synthetic-arkit-cam",
+            pts_ns=second.pts_ns,
+            keyframe=second.keyframe,
+            payload=second.data,
+            pose=pose,
+        )
+    )
+    assert logger.drain()

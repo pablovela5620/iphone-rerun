@@ -162,3 +162,36 @@ def test_server_survives_malformed_client_and_accepts_reconnect() -> None:
         del good_reader
 
     asyncio.run(scenario())
+
+def test_on_hello_fires_once_per_capture_session() -> None:
+    """Every hello-activated connection triggers the session callback."""
+    async def scenario() -> None:
+        """Connect two clients in turn and count session starts."""
+        samples: list[VideoSample] = []
+        hello_device_ids: list[str] = []
+        server: IngestServer = IngestServer(
+            "127.0.0.1",
+            0,
+            samples.append,
+            on_hello=lambda hello: hello_device_ids.append(hello.device_id),
+        )
+        await server.start()
+        for connection_index in range(2):
+            writer: asyncio.StreamWriter
+            _, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            writer.write(
+                encode_hello(
+                    f"phone-{connection_index}", model="iPhone", camera="back-wide"
+                )
+            )
+            await writer.drain()
+            await _wait_for(
+                lambda: len(hello_device_ids) == connection_index + 1
+            )
+            writer.close()
+            await writer.wait_closed()
+
+        assert hello_device_ids == ["phone-0", "phone-1"]
+        await server.stop()
+
+    asyncio.run(scenario())

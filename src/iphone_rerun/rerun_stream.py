@@ -16,6 +16,8 @@ from iphone_rerun.protocol import VideoSample
 class VideoLogger:
     """Log H.264 samples and expose their serialized RRD bytes."""
 
+    application_id: str
+    """Rerun application identifier shared by every capture session."""
     recording: rr.RecordingStream
     """Recording receiving video and status archetypes."""
     stream: BinaryStream
@@ -49,13 +51,38 @@ class VideoLogger:
         Returns:
             Ready-to-use video logger.
         """
-        recording_id: str = uuid4().hex
         recording: rr.RecordingStream = rr.RecordingStream(
             application_id=application_id,
-            recording_id=recording_id,
+            recording_id=uuid4().hex,
         )
         stream: BinaryStream = recording.binary_stream()
-        return cls(recording=recording, stream=stream, _lock=Lock())
+        return cls(
+            application_id=application_id,
+            recording=recording,
+            stream=stream,
+            _lock=Lock(),
+        )
+
+    def begin_recording(self) -> None:
+        """Start a fresh recording for a new capture session.
+
+        Each phone connection gets its own recording id, so a reconnect or
+        mode switch appears in the viewer as a new recording instead of
+        appending into the previous session's timeline. Resets the time
+        base and cached calibration; any undrained tail of the previous
+        recording is discarded.
+        """
+        with self._lock:
+            self.recording = rr.RecordingStream(
+                application_id=self.application_id,
+                recording_id=uuid4().hex,
+            )
+            self.stream = self.recording.binary_stream()
+            self._device_id = None
+            self._base_pts_ns = None
+            self._latest_time_seconds = 0.0
+            self._last_calibration = None
+            self._last_pinhole = None
 
     def log_sample(self, sample: VideoSample) -> None:
         """Log one H.264 access unit at its normalized presentation time.

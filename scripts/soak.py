@@ -34,7 +34,7 @@ def read_status() -> CoordinatorStatus | None:
 
 
 def wait_for_streaming(minimum_new_samples: int = 60) -> CoordinatorStatus:
-    """Wait for a fresh, advancing schema-three streaming snapshot."""
+    """Wait for a fresh, advancing schema-four streaming snapshot."""
     deadline: float = time.monotonic() + RECOVERY_TIMEOUT_SECONDS
     baseline: int | None = None
     baseline_session: str | None = None

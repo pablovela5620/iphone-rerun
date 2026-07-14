@@ -38,11 +38,12 @@ from iphone_rerun.status import (
     AppliedStreamStatus,
     CapabilityStatus,
     CoordinatorStatus,
+    RecordingStatus,
     StreamStatus,
 )
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 3
+STATUS_SCHEMA_VERSION: Final[int] = 4
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 # Cross-language capture-mode contract with Swift CaptureMode.cameraName.
@@ -81,7 +82,7 @@ def build_status(
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-three status snapshot.
+        Typed schema-version-four status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -146,6 +147,13 @@ def build_status(
         },
         thermal_state=health.thermal_state,
         battery_level=health.battery_level,
+        recording=RecordingStatus(
+            recording_id=health.recording.recording_id,
+            active=health.recording.active,
+            segment_index=health.recording.segment_index,
+            incomplete=health.recording.incomplete,
+            detail=health.recording.detail,
+        ),
         association_matches=health.association_matches,
         association_video_orphans=health.association_video_orphans,
         association_pose_orphans=health.association_pose_orphans,
@@ -206,7 +214,7 @@ class CoordinatorRuntime:
             f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}",
             flush=True,
         )
-        self.logger.log_status("Waiting for a V3 sensor node")
+        self.logger.log_status("Waiting for a V4 sensor node")
         self.fanout: ChunkFanout = ChunkFanout()
         drain_thread: threading.Thread = threading.Thread(
             target=self._drain_forever,
@@ -436,7 +444,7 @@ class CoordinatorRuntime:
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-three status snapshot."""
+        """Return the latest schema-version-four status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(

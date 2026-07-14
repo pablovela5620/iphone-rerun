@@ -9,7 +9,8 @@ from types import ModuleType
 import pytest
 from serde.json import to_json
 
-from iphone_rerun.status import CoordinatorStatus
+from iphone_rerun.app import STATUS_SCHEMA_VERSION
+from iphone_rerun.status import CoordinatorStatus, RecordingStatus
 
 SCRIPTS_DIR: Path = Path(__file__).parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -22,7 +23,7 @@ finally:
 def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
     """Build the status fields used by cycle validation."""
     return CoordinatorStatus(
-        schema_version=3,
+        schema_version=STATUS_SCHEMA_VERSION,
         state="streaming",
         session_id=session_id,
         node_id="phone-1",
@@ -46,6 +47,13 @@ def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
         applied_configuration={},
         thermal_state="unspecified",
         battery_level=-1.0,
+        recording=RecordingStatus(
+            recording_id="recording-1",
+            active=True,
+            segment_index=1,
+            incomplete=False,
+            detail="",
+        ),
     )
 
 

@@ -59,8 +59,25 @@ class StreamStatus:
 
 @serde.serde
 @dataclass(frozen=True, slots=True)
+class RecordingStatus:
+    """Status-file form of node-owned local recording state."""
+
+    recording_id: str
+    """Stable node-generated recording identifier."""
+    active: bool
+    """Whether local recording is active."""
+    segment_index: int
+    """Currently open or most recent segment index."""
+    incomplete: bool
+    """Whether recording has a known gap or recovery candidate."""
+    detail: str
+    """Machine-readable incomplete-state detail."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
 class CoordinatorStatus:
-    """Complete schema-version-three coordinator status-file document."""
+    """Complete schema-version-four coordinator status-file document."""
 
     schema_version: int
     """Version of the status-file schema."""
@@ -110,6 +127,8 @@ class CoordinatorStatus:
     """Latest node thermal state."""
     battery_level: float
     """Battery fraction, or negative one when unavailable."""
+    recording: RecordingStatus
+    """Latest node-owned device-local recording state."""
     association_matches: int = 0
     """Exact ARKit video/pose capture-key matches."""
     association_video_orphans: int = 0

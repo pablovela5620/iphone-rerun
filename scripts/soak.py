@@ -1,95 +1,90 @@
-"""Unattended soak: coordinator restarts and app relaunches must self-heal.
-
-Runs alternating disruption cycles and asserts the stream recovers each time
-with a single, advancing sample flow and no stale state. Requires the
-coordinator started via `pixi run app` and the app installed on Mini1.
-"""
+"""Unattended recovery soak for coordinator restarts and app relaunches."""
 
 import json
+import os
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from iphone_rerun.app import STATUS_FILE
+import tyro
 
-MINI1_UDID: str = "E9766329-FF80-5DA2-84E6-DF305155E0C5"
-APP_BUNDLE: str = "com.emve.iPhoneRerun"
+from iphone_rerun.app import STATUS_FILE, STATUS_SCHEMA_VERSION
+from select_device import discover_udid
+
+APP_BUNDLE: str = os.environ.get("APP_BUNDLE", "com.emve.iPhoneRerun")
 RECOVERY_TIMEOUT_SECONDS: float = 120.0
-"""Worst observed recovery is ~90s: pixi app spawn (~10s) + client backoff
-(cap 8s) + up to two 10s connect-watchdog rounds while mDNS re-resolves."""
 
 
 @dataclass(slots=True)
 class Status:
-    """Snapshot parsed from the coordinator's status file."""
+    """Relevant fields from a schema-version-two coordinator snapshot."""
 
-    connected: bool
-    """Whether a hello-authenticated client is connected."""
-    device_id: str | None
-    """Connected device identifier."""
+    state: str
+    """Derived coordinator state."""
+    session_id: str
+    """Coordinator process session."""
+    node_id: str
+    """Connected or latest node."""
+    stream_epoch: int
+    """Latest capture run."""
     sample_count: int
-    """Samples received on the current connection."""
+    """Accepted samples in the coordinator session."""
     last_frame_age_seconds: float | None
-    """Seconds since the most recent sample."""
+    """Age of the newest sample."""
     written_at: float
-    """Unix time the coordinator wrote this snapshot."""
+    """Unix time at which the snapshot was written."""
+
+
+def selected_udid() -> str:
+    """Resolve the device through the shared selection logic."""
+    override: str | None = os.environ.get("IPHONE_RERUN_DEVICE_UDID")
+    return override or discover_udid()
 
 
 def read_status() -> Status | None:
-    """Read the latest coordinator status snapshot.
-
-    Returns:
-        Parsed status, or None when the file is missing or torn.
-    """
+    """Read a complete current status snapshot, tolerating torn writes."""
     try:
         raw: dict[str, object] = json.loads(STATUS_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
+        if int(raw["schema_version"]) != STATUS_SCHEMA_VERSION:  # type: ignore[arg-type]
+            return None
+        age_raw: object = raw["last_frame_age_seconds"]
+        return Status(
+            state=str(raw["state"]),
+            session_id=str(raw["session_id"]),
+            node_id=str(raw["node_id"]),
+            stream_epoch=int(raw["stream_epoch"]),  # type: ignore[arg-type]
+            sample_count=int(raw["sample_count"]),  # type: ignore[arg-type]
+            last_frame_age_seconds=float(age_raw) if age_raw is not None else None,  # type: ignore[arg-type]
+            written_at=float(raw["written_at"]),  # type: ignore[arg-type]
+        )
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
-    return Status(
-        connected=bool(raw["connected"]),
-        device_id=raw["device_id"] if isinstance(raw["device_id"], str) else None,
-        sample_count=int(raw["sample_count"]),  # type: ignore[arg-type]
-        last_frame_age_seconds=(
-            float(raw["last_frame_age_seconds"])  # type: ignore[arg-type]
-            if raw["last_frame_age_seconds"] is not None
-            else None
-        ),
-        written_at=float(raw["written_at"]),  # type: ignore[arg-type]
-    )
 
 
 def wait_for_streaming(minimum_new_samples: int = 60) -> Status:
-    """Block until the stream is connected and samples advance.
-
-    Args:
-        minimum_new_samples: Samples that must accumulate after connection.
-
-    Returns:
-        The status snapshot that satisfied the condition.
-
-    Raises:
-        TimeoutError: If recovery does not happen in time.
-    """
+    """Wait for a fresh, advancing schema-two streaming snapshot."""
     deadline: float = time.monotonic() + RECOVERY_TIMEOUT_SECONDS
     baseline: int | None = None
     while time.monotonic() < deadline:
         status: Status | None = read_status()
-        now: float = time.time()
-        if status is not None and status.connected and now - status.written_at < 5.0:
+        if (
+            status is not None
+            and status.state == "streaming"
+            and time.time() - status.written_at < 5.0
+        ):
             if baseline is None:
                 baseline = status.sample_count
-            grown: int = status.sample_count - baseline
-            if grown >= minimum_new_samples and (status.last_frame_age_seconds or 99) < 2.0:
+            age: float = status.last_frame_age_seconds or 99.0
+            if status.sample_count - baseline >= minimum_new_samples and age < 2.0:
                 return status
         time.sleep(1.0)
     raise TimeoutError("stream did not recover within timeout")
 
 
 def restart_coordinator() -> None:
-    """Kill the coordinator process and start a fresh one."""
-    subprocess.run("lsof -nP -ti :7861 | xargs kill", shell=True, check=False)
+    """Kill the UI-bound coordinator and restart it through pixi."""
+    subprocess.run("lsof -nP -ti :7860 | xargs kill", shell=True, check=False)
     time.sleep(3.0)
     subprocess.Popen(
         "nohup pixi run app > /tmp/coordinator.log 2>&1 &",
@@ -98,58 +93,60 @@ def restart_coordinator() -> None:
     )
 
 
-def relaunch_phone_app() -> None:
-    """Terminate the app on Mini1 and launch it again."""
+def relaunch_phone_app(udid: str) -> None:
+    """Terminate and relaunch the selected development phone app."""
     processes: str = subprocess.run(
-        ["xcrun", "devicectl", "device", "info", "processes", "--device", MINI1_UDID],
+        ["xcrun", "devicectl", "device", "info", "processes", "--device", udid],
         capture_output=True,
         text=True,
         check=False,
     ).stdout
-    pid: str | None = None
-    for line in processes.splitlines():
-        if "iPhoneRerun.app/iPhoneRerun" in line:
-            pid = line.split()[0]
-            break
+    pid: str | None = next(
+        (line.split()[0] for line in processes.splitlines() if "iPhoneRerun.app/iPhoneRerun" in line),
+        None,
+    )
     if pid is not None:
         subprocess.run(
-            ["xcrun", "devicectl", "device", "process", "terminate",
-             "--device", MINI1_UDID, "--pid", pid],
+            [
+                "xcrun", "devicectl", "device", "process", "terminate",
+                "--device", udid, "--pid", pid,
+            ],
             check=False,
             capture_output=True,
         )
         time.sleep(2.0)
     subprocess.run(
-        ["xcrun", "devicectl", "device", "process", "launch",
-         "--device", MINI1_UDID, APP_BUNDLE],
+        [
+            "xcrun", "devicectl", "device", "process", "launch",
+            "--device", udid, APP_BUNDLE,
+        ],
         check=True,
         capture_output=True,
     )
 
 
-def main() -> None:
-    """Run the alternating soak cycles."""
-    cycles: int = int(sys.argv[1]) if len(sys.argv) > 1 else 6
-    print(f"soak: {cycles} cycles, waiting for initial stream")
+def main(cycles: int = 6) -> None:
+    """Run alternating coordinator-restart and app-relaunch cycles."""
+    udid: str = selected_udid()
+    print(f"soak: {cycles} cycles on {udid}, waiting for initial stream")
     status: Status = wait_for_streaming()
-    print(f"soak: baseline streaming ok, device={status.device_id}")
+    print(f"soak: baseline streaming, node={status.node_id}, epoch={status.stream_epoch}")
     for cycle in range(1, cycles + 1):
         kind: str = "coordinator-restart" if cycle % 2 == 1 else "app-relaunch"
-        print(f"soak: cycle {cycle}/{cycles} [{kind}]", flush=True)
         started: float = time.monotonic()
+        print(f"soak: cycle {cycle}/{cycles} [{kind}]", flush=True)
         if kind == "coordinator-restart":
             restart_coordinator()
         else:
-            relaunch_phone_app()
+            relaunch_phone_app(udid)
         status = wait_for_streaming()
-        elapsed: float = time.monotonic() - started
         print(
-            f"soak: cycle {cycle} recovered in {elapsed:.1f}s "
-            f"(device={status.device_id} samples={status.sample_count})",
+            f"soak: recovered in {time.monotonic() - started:.1f}s "
+            f"(session={status.session_id} epoch={status.stream_epoch} samples={status.sample_count})",
             flush=True,
         )
-    print("soak: PASS — all cycles recovered with a single advancing stream")
+    print("soak: PASS")
 
 
 if __name__ == "__main__":
-    main()
+    tyro.cli(main)

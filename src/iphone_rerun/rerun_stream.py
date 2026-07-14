@@ -1,7 +1,7 @@
 """Thread-safe bridge from ingest samples to a Rerun binary stream."""
 
 from _thread import LockType
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import Self
 from uuid import uuid4
@@ -9,7 +9,7 @@ from uuid import uuid4
 import rerun as rr
 from rerun.recording_stream import BinaryStream
 
-from iphone_rerun.protocol import VideoSample
+from iphone_rerun.samples import VideoSampleEvent
 
 
 @dataclass(slots=True)
@@ -22,10 +22,8 @@ class VideoLogger:
     """In-memory binary sink used by the embedded viewer."""
     _lock: LockType
     """Lock serializing the ingest producer and viewer consumer."""
-    _device_id: str | None = None
-    """Device whose presentation timestamp currently defines the time base."""
-    _base_pts_ns: int | None = None
-    """First presentation timestamp observed for the current device."""
+    _base_timestamp_ns_by_node: dict[str, int] = field(default_factory=dict)
+    """First source timestamp for each node, retained across epoch changes."""
     _latest_time_seconds: float = 0.0
     """Latest normalized video timeline position in seconds."""
 
@@ -45,24 +43,28 @@ class VideoLogger:
             recording_id=recording_id,
         )
         stream: BinaryStream = recording.binary_stream()
-        return cls(recording=recording, stream=stream, _lock=Lock())
+        return cls(
+            recording=recording,
+            stream=stream,
+            _lock=Lock(),
+        )
 
-    def log_sample(self, sample: VideoSample) -> None:
+    def log_sample(self, sample: VideoSampleEvent) -> None:
         """Log one H.264 access unit at its normalized presentation time.
 
         Args:
             sample: Ingest sample containing Annex-B H.264 bytes.
         """
         with self._lock:
-            if sample.device_id != self._device_id:
-                self._device_id = sample.device_id
-                self._base_pts_ns = sample.pts_ns
-            relative_pts_ns: int = sample.pts_ns - self._base_pts_ns
+            base_timestamp_ns: int = self._base_timestamp_ns_by_node.setdefault(
+                sample.node_id, sample.source_timestamp_ns
+            )
+            relative_pts_ns: int = sample.source_timestamp_ns - base_timestamp_ns
             relative_seconds: float = relative_pts_ns / 1_000_000_000.0
             self._latest_time_seconds = relative_seconds
             self.recording.set_time("video", duration=relative_seconds)
             self.recording.log(
-                f"video/{sample.device_id}",
+                f"video/{sample.node_id}",
                 rr.VideoStream(
                     codec=rr.VideoCodec.H264,
                     sample=sample.payload,

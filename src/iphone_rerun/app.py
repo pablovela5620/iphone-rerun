@@ -1,11 +1,12 @@
-"""Gradio application embedding a live Rerun video viewer."""
+"""Gradio coordinator application with capture and viewer controls."""
 
 import asyncio
 import json
 import os
-import queue
 import threading
 import time
+from _thread import LockType
+from collections import deque
 from collections.abc import Generator
 from concurrent.futures import Future
 from pathlib import Path
@@ -15,32 +16,89 @@ import gradio as gr
 import gradio_rerun
 
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
-from iphone_rerun.ingest import IngestServer, IngestState
-from iphone_rerun.protocol import DEFAULT_INGEST_PORT
+from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.rerun_stream import VideoLogger
+from iphone_rerun.samples import VideoSampleEvent
+from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-"""Machine-readable ingest state, rewritten every second for automation."""
+STATUS_SCHEMA_VERSION: Final[int] = 2
+LATENCY_WINDOW: Final[int] = 120
 
-VIEWER_QUEUE_MAX_CHUNKS: Final[int] = 256
-"""Bound on buffered viewer chunks (~25 s of drains); oldest are dropped."""
+
+def status_payload(
+    health: NodeHealth,
+    auto_start: bool,
+    receive_to_viewer_ms: list[float],
+    now_monotonic: float | None = None,
+    written_at: float | None = None,
+) -> dict[str, object]:
+    """Build the complete automation status document.
+
+    Args:
+        health: Latest derived node health snapshot.
+        auto_start: Whether handshake-triggered capture is enabled.
+        receive_to_viewer_ms: Recent handoff latency approximations.
+        now_monotonic: Override coordinator monotonic time for tests.
+        written_at: Override Unix write time for tests.
+
+    Returns:
+        JSON-compatible schema-version-two status mapping.
+    """
+    now: float = time.monotonic() if now_monotonic is None else now_monotonic
+    receive_mean: float = (
+        sum(receive_to_viewer_ms) / len(receive_to_viewer_ms)
+        if receive_to_viewer_ms
+        else 0.0
+    )
+    receive_max: float = max(receive_to_viewer_ms, default=0.0)
+    return {
+        "schema_version": STATUS_SCHEMA_VERSION,
+        "state": health.state,
+        "session_id": health.session_id,
+        "node_id": health.node_id,
+        "stream_epoch": health.stream_epoch,
+        "last_sequence": health.last_sequence,
+        "sample_count": health.sample_count,
+        "keyframe_count": health.keyframe_count,
+        "last_frame_age_seconds": health.last_frame_age_seconds(now),
+        "approx_rate_hz": health.approx_rate_hz,
+        "local_drops": health.local_drops,
+        "observed_drops": health.observed_drops,
+        "capture_to_send_ms_mean": health.capture_to_send_ms_mean,
+        "capture_to_send_ms_max": health.capture_to_send_ms_max,
+        "receive_to_viewer_ms_mean": receive_mean,
+        "receive_to_viewer_ms_max": receive_max,
+        "last_error": health.last_error,
+        "auto_start": auto_start,
+        "written_at": time.time() if written_at is None else written_at,
+    }
 
 
 class CoordinatorRuntime:
-    """Long-lived ingest and Rerun runtime shared by every browser session."""
+    """Long-lived gRPC, Rerun, discovery, and fanout runtime."""
 
-    def __init__(self) -> None:
-        """Create the singleton services and start the ingest listener."""
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = DEFAULT_COORDINATOR_PORT,
+        auto_start: bool = True,
+    ) -> None:
+        """Start the coordinator services and background workers."""
         self.logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun")
-        self.server: IngestServer = IngestServer(
-            host="0.0.0.0",
-            port=DEFAULT_INGEST_PORT,
-            on_sample=self.logger.log_sample,
+        self._latency_lock: LockType = threading.Lock()
+        self._pending_receive_times: deque[float] = deque()
+        self._receive_to_viewer_ms: deque[float] = deque(maxlen=LATENCY_WINDOW)
+        self.server: CoordinatorServer = CoordinatorServer(
+            host=host,
+            port=port,
+            on_sample=self._on_sample,
+            auto_start=auto_start,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         self.thread: threading.Thread = threading.Thread(
             target=self._run_event_loop,
-            name="iphone-rerun-ingest",
+            name="iphone-rerun-grpc",
             daemon=True,
         )
         self.thread.start()
@@ -50,141 +108,149 @@ class CoordinatorRuntime:
         start_future.result(timeout=10.0)
         self.advertiser: ServiceAdvertiser = ServiceAdvertiser(port=self.server.port)
         advertised_address: str = self.advertiser.register()
-        print(f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}", flush=True)
-        self.logger.log_status("Waiting for an H.264 ingest client")
-        self._viewer_lock: threading.Lock = threading.Lock()
-        self._viewer_queue: queue.Queue[bytes] | None = None
-        threading.Thread(target=self._drain_forever, name="iphone-rerun-drain", daemon=True).start()
-        threading.Thread(target=self._write_status_forever, name="iphone-rerun-status", daemon=True).start()
+        print(
+            f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}",
+            flush=True,
+        )
+        self.logger.log_status("Waiting for a V1 sensor node")
+        self.fanout: ChunkFanout = ChunkFanout()
+        threading.Thread(
+            target=self._drain_forever,
+            name="iphone-rerun-drain",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._write_status_forever,
+            name="iphone-rerun-status",
+            daemon=True,
+        ).start()
 
     def _run_event_loop(self) -> None:
-        """Run the ingest asyncio loop for the lifetime of the process."""
+        """Run the coordinator asyncio loop for the process lifetime."""
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def _drain_forever(self) -> None:
-        """Continuously drain the Rerun binary stream.
+    def _on_sample(self, event: VideoSampleEvent) -> None:
+        """Log one accepted event and remember its coordinator receive time."""
+        self.logger.log_sample(event)
+        with self._latency_lock:
+            self._pending_receive_times.append(event.receive_monotonic)
 
-        The BinaryStream buffers unboundedly unless read, so this runs even
-        with no browser attached (chunks are then discarded). The most recent
-        subscriber receives chunks through a bounded drop-oldest queue.
+    def _drain_forever(self) -> None:
+        """Drain RRD bytes and publish them to all attached viewers.
+
+        Receive-to-viewer latency is approximated at each nonempty drain as
+        the time from the oldest accepted sample since the preceding drain to
+        the moment that drain's bytes are handed to viewer queues.
         """
         while True:
             chunk: bytes = self.logger.drain()
             if not chunk:
                 time.sleep(0.05)
                 continue
-            with self._viewer_lock:
-                viewer_queue: queue.Queue[bytes] | None = self._viewer_queue
-            if viewer_queue is None:
-                continue
-            while True:
-                try:
-                    viewer_queue.put_nowait(chunk)
-                    break
-                except queue.Full:
-                    try:
-                        viewer_queue.get_nowait()
-                    except queue.Empty:
-                        pass
-
-    def subscribe_viewer(self) -> "queue.Queue[bytes]":
-        """Attach the newest browser session as the sole chunk consumer.
-
-        Returns:
-            Bounded queue receiving serialized RRD chunks.
-        """
-        viewer_queue: queue.Queue[bytes] = queue.Queue(maxsize=VIEWER_QUEUE_MAX_CHUNKS)
-        with self._viewer_lock:
-            self._viewer_queue = viewer_queue
-        return viewer_queue
+            now: float = time.monotonic()
+            with self._latency_lock:
+                if self._pending_receive_times:
+                    oldest: float = self._pending_receive_times[0]
+                    self._pending_receive_times.clear()
+                    self._receive_to_viewer_ms.append(max(0.0, now - oldest) * 1000.0)
+            self.fanout.publish(chunk)
 
     def stream_chunks(self) -> Generator[bytes, None, None]:
-        """Yield serialized RRD chunks for a streaming Gradio output.
+        """Yield serialized RRD chunks for one viewer session."""
+        yield from stream_from(self.fanout)
 
-        Yields:
-            Non-empty serialized RRD chunks.
-        """
-        viewer_queue: queue.Queue[bytes] = self.subscribe_viewer()
-        while True:
-            try:
-                yield viewer_queue.get(timeout=1.0)
-            except queue.Empty:
-                continue
+    def start_capture(self) -> str:
+        """Thread-safely request device capture START."""
+        future: Future[str] = asyncio.run_coroutine_threadsafe(
+            self.server.start_capture(), self.loop
+        )
+        return future.result(timeout=10.0)
+
+    def stop_capture(self) -> str:
+        """Thread-safely request device capture STOP."""
+        future: Future[str] = asyncio.run_coroutine_threadsafe(
+            self.server.stop_capture(), self.loop
+        )
+        return future.result(timeout=10.0)
 
     def status_markdown(self) -> str:
-        """Render the latest ingest state as Markdown.
-
-        Returns:
-            Compact human-readable ingest status.
-        """
-        state: IngestState = self.server.state
-        age_seconds: float | None = state.last_frame_age_seconds(time.monotonic())
-        age_text: str = "—" if age_seconds is None else f"{age_seconds:.1f}"
-        device_text: str = state.device_id or "—"
-        error_text: str = state.last_error or "—"
+        """Render the full node-health summary as Markdown."""
+        health: NodeHealth = self.server.health
+        age_seconds: float | None = health.last_frame_age_seconds(time.monotonic())
+        age_text: str = "—" if age_seconds is None else f"{age_seconds:.1f} s"
         return (
-            f"**Connected:** {state.connected} · **Device:** {device_text} · "
-            f"**Samples:** {state.sample_count} · **Keyframes:** {state.keyframe_count} · "
-            f"**Last-frame age:** {age_text} s · **Last error:** {error_text}"
+            f"**State:** {health.state} · **Session:** {health.session_id or '—'} · "
+            f"**Node:** {health.node_id or '—'} ({health.model or '—'}, {health.camera or '—'})  \n"
+            f"**Epoch:** {health.stream_epoch} · **Sequence:** {health.last_sequence} · "
+            f"**Rate:** {health.approx_rate_hz:.1f} Hz · **Samples/keyframes:** "
+            f"{health.sample_count}/{health.keyframe_count} · **Age:** {age_text}  \n"
+            f"**Drops local/observed:** {health.local_drops}/{health.observed_drops} · "
+            f"**Capture→send mean/max:** {health.capture_to_send_ms_mean:.2f}/"
+            f"{health.capture_to_send_ms_max:.2f} ms · **Last error:** {health.last_error or '—'}"
+        )
+
+    def current_status_payload(self) -> dict[str, object]:
+        """Return the latest schema-version-two status mapping."""
+        with self._latency_lock:
+            receive_latencies: list[float] = list(self._receive_to_viewer_ms)
+        return status_payload(
+            health=self.server.health,
+            auto_start=self.server.auto_start,
+            receive_to_viewer_ms=receive_latencies,
         )
 
     def _write_status_forever(self) -> None:
-        """Dump ingest state to STATUS_FILE every second for automation."""
+        """Rewrite the machine-readable status file once per second."""
         while True:
-            state: IngestState = self.server.state
-            age_seconds: float | None = state.last_frame_age_seconds(time.monotonic())
-            payload: dict[str, object] = {
-                "connected": state.connected,
-                "device_id": state.device_id,
-                "sample_count": state.sample_count,
-                "keyframe_count": state.keyframe_count,
-                "last_frame_age_seconds": age_seconds,
-                "last_error": state.last_error,
-                "written_at": time.time(),
-            }
-            STATUS_FILE.write_text(json.dumps(payload))
+            STATUS_FILE.write_text(json.dumps(self.current_status_payload()))
             time.sleep(1.0)
 
 
 def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
-    """Build the Gradio interface over a running coordinator runtime.
-
-    Args:
-        runtime: Started runtime owning ingest, Rerun, and discovery.
-
-    Returns:
-        Configured Gradio Blocks application.
-    """
+    """Build capture controls and independently cancellable viewer controls."""
     blocks: gr.Blocks
     with gr.Blocks(title="iPhone Rerun") as blocks:
         gr.Markdown("# iPhone Rerun")
         status: gr.Markdown = gr.Markdown(runtime.status_markdown())
+        gr.Markdown("## Device capture")
+        with gr.Row():
+            capture_start: gr.Button = gr.Button("Start capture", variant="primary")
+            capture_stop: gr.Button = gr.Button("Stop capture")
+        capture_start.click(fn=runtime.start_capture, show_progress="hidden")
+        capture_stop.click(fn=runtime.stop_capture, show_progress="hidden")
+        gr.Markdown("## Viewer")
+        with gr.Row():
+            watch_start: gr.Button = gr.Button("Watch live", variant="primary")
+            watch_stop: gr.Button = gr.Button("Stop watching", interactive=False)
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
-        blocks.load(
+        start_event = watch_start.click(
+            fn=lambda: (gr.Button(interactive=False), gr.Button(interactive=True)),
+            outputs=[watch_start, watch_stop],
+            show_progress="hidden",
+        ).then(
             fn=runtime.stream_chunks,
             outputs=viewer,
             show_progress="hidden",
+            concurrency_limit=None,
         )
-        timer.tick(
-            fn=runtime.status_markdown,
-            outputs=status,
+        watch_stop.click(
+            fn=lambda: (gr.Button(interactive=True), gr.Button(interactive=False)),
+            outputs=[watch_start, watch_stop],
             show_progress="hidden",
+            cancels=[start_event],
         )
+        timer.tick(fn=runtime.status_markdown, outputs=status, show_progress="hidden")
     return blocks
 
 
 def main() -> None:
-    """Start the coordinator runtime and launch the web UI."""
+    """Start the process runtime and launch the web UI."""
     runtime: CoordinatorRuntime = CoordinatorRuntime()
     app: gr.Blocks = build_app(runtime)
-    server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7861"))
-    app.launch(
-        server_name="0.0.0.0",
-        server_port=server_port,
-        show_error=True,
-    )
+    server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
+    app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)
 
 
 if __name__ == "__main__":

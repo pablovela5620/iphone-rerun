@@ -66,6 +66,7 @@ def wait_for_streaming(minimum_new_samples: int = 60) -> Status:
     """Wait for a fresh, advancing schema-two streaming snapshot."""
     deadline: float = time.monotonic() + RECOVERY_TIMEOUT_SECONDS
     baseline: int | None = None
+    baseline_session: str | None = None
     while time.monotonic() < deadline:
         status: Status | None = read_status()
         if (
@@ -73,8 +74,17 @@ def wait_for_streaming(minimum_new_samples: int = 60) -> Status:
             and status.state == "streaming"
             and time.time() - status.written_at < 5.0
         ):
-            if baseline is None:
+            # Re-baseline on a new coordinator session or a count reset:
+            # right after a restart the dying coordinator's final writes are
+            # still fresh, and anchoring growth to its high sample count
+            # would demand the new session re-climb it entirely.
+            if (
+                baseline is None
+                or status.session_id != baseline_session
+                or status.sample_count < baseline
+            ):
                 baseline = status.sample_count
+                baseline_session = status.session_id
             age: float = status.last_frame_age_seconds or 99.0
             if status.sample_count - baseline >= minimum_new_samples and age < 2.0:
                 return status

@@ -206,12 +206,30 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                 continue
             checkpoint: SegmentCheckpoint | None = self._load_checkpoint(recording_id, segment_id)
             part: Path = self._part_path(recording_id, segment_id)
-            matches: bool = (
+            identity_matches: bool = (
                 checkpoint is not None
                 and checkpoint.node_id == request.node_id
                 and checkpoint.total_size == descriptor.byte_size
                 and checkpoint.sha256 == descriptor.sha256
                 and checkpoint.disposition == expected_disposition
+            )
+            if (
+                identity_matches
+                and checkpoint is not None
+                and part.is_file()
+                and part.stat().st_size > checkpoint.durable_offset
+            ):
+                # UploadSegment appends data before persisting the advanced
+                # checkpoint, so a crash routinely leaves the part longer than
+                # the checkpoint. The checkpointed prefix is still durable:
+                # cut back to it instead of discarding the whole prefix.
+                with part.open("rb+") as staged:
+                    staged.truncate(checkpoint.durable_offset)
+                    staged.flush()
+                    self._data_fsync(staged.fileno())
+            matches: bool = (
+                identity_matches
+                and checkpoint is not None
                 and part.is_file()
                 and part.stat().st_size == checkpoint.durable_offset
                 and _sha256(part) == checkpoint.prefix_sha256
@@ -243,6 +261,11 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
     ) -> AsyncIterator[transfer_pb2.SegmentAck]:
         """Append ordered chunks and acknowledge only synchronized state."""
         del context
+        # Incremental prefix hash: one seed read per RPC, one 256 KiB update
+        # per chunk. Re-hashing the whole part per chunk is quadratic and
+        # widens the crash window between data fsync and checkpoint write.
+        prefix_digest: hashlib._Hash | None = None
+        hashed_offset: int = 0
         async for chunk in request_iterator:
             segment_id: str = chunk.segment_id
             try:
@@ -283,12 +306,22 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     raise ValueError("chunk exceeds total size")
                 part: Path = self._part_path(recording_id, segment_id)
                 part.parent.mkdir(parents=True, exist_ok=True)
+                if prefix_digest is None or hashed_offset != chunk.offset:
+                    prefix_digest = hashlib.sha256()
+                    hashed_offset = 0
+                    if part.is_file():
+                        with part.open("rb") as staged:
+                            while block := staged.read(1024 * 1024):
+                                prefix_digest.update(block)
+                                hashed_offset += len(block)
                 with part.open("ab") as output:
-                    if output.tell() != chunk.offset:
+                    if output.tell() != chunk.offset or hashed_offset != chunk.offset:
                         raise ValueError("staged prefix length mismatch")
                     output.write(chunk.data)
                     output.flush()
                     self._data_fsync(output.fileno())
+                prefix_digest.update(chunk.data)
+                hashed_offset = chunk.offset + len(chunk.data)
                 advanced: SegmentCheckpoint = SegmentCheckpoint(
                     node_id=checkpoint.node_id,
                     recording_id=checkpoint.recording_id,
@@ -297,7 +330,7 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     total_size=checkpoint.total_size,
                     sha256=checkpoint.sha256,
                     durable_offset=chunk.offset + len(chunk.data),
-                    prefix_sha256=_sha256(part),
+                    prefix_sha256=prefix_digest.hexdigest(),
                     disposition=checkpoint.disposition,
                 )
                 _atomic_json(self._checkpoint_path(recording_id, segment_id), advanced, self._metadata_fsync)

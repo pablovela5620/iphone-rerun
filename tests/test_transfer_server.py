@@ -136,6 +136,44 @@ async def test_inventory_identity_change_quarantines_retained_prefix(tmp_path: P
 
 
 @pytest.mark.anyio
+async def test_part_ahead_of_checkpoint_truncates_to_durable_prefix(tmp_path: Path) -> None:
+    """A crash between data fsync and checkpoint write resumes, not restarts.
+
+    The server appends chunk bytes before persisting the advanced checkpoint,
+    so a coordinator crash routinely leaves the part one chunk longer than the
+    checkpoint. The durable prefix is still intact: inventory must truncate to
+    it and resume from there instead of quarantining the whole prefix.
+    """
+    payload: bytes = _segment(tmp_path / "source.mcap")
+    digest: str = hashlib.sha256(payload).hexdigest()
+    service: TransferServicer = TransferServicer(tmp_path / "store")
+    inventory = transfer_pb2.TransferInventory(
+        node_id="phone", recording_id="recording",
+        segments=[transfer_pb2.SegmentDescriptor(
+            recording_id="recording", segment_id="segment-1", index=1,
+            byte_size=len(payload), sha256=digest, state=transfer_pb2.SEGMENT_STATE_SEALED,
+        )],
+    )
+    await service.ReportInventory(inventory, object())
+
+    async def prefix() -> AsyncIterator[transfer_pb2.SegmentChunk]:
+        yield transfer_pb2.SegmentChunk(
+            node_id="phone", recording_id="recording", segment_id="segment-1",
+            total_size=len(payload), sha256=digest, offset=0, data=payload[:64],
+        )
+
+    [ack async for ack in service.UploadSegment(prefix(), object())]
+    part: Path = tmp_path / "store" / "staging" / "recording" / "segment-1.part"
+    with part.open("ab") as output:
+        output.write(payload[64:96])
+
+    plan = await service.ReportInventory(inventory, object())
+    assert plan.segments[0].next_offset == 64
+    assert part.stat().st_size == 64
+    assert not list((tmp_path / "store" / "staging" / "recording").glob("*.quarantine-*"))
+
+
+@pytest.mark.anyio
 async def test_verified_reupload_is_idempotent(tmp_path: Path) -> None:
     """An exact verified tuple is skipped by inventory and accidental upload."""
     payload: bytes = _segment(tmp_path / "source.mcap")

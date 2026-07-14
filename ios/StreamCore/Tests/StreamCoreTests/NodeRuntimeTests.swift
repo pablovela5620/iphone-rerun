@@ -99,6 +99,9 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
 
     func messages() -> [IphoneRerun_V1_NodeMessage] { nodeMessages }
     func videos() -> [IphoneRerun_V1_VideoSample] { videoSamples }
+    func videos(streamID: String) -> [IphoneRerun_V1_VideoSample] {
+        videoSamples.filter { $0.identity.streamID == streamID }
+    }
     func poses() -> [IphoneRerun_V1_PoseSample] { poseSamples }
     func imus() -> [IphoneRerun_V1_ImuSample] { imuSamples }
     func depths() -> [IphoneRerun_V1_DepthSample] { depthSamples }
@@ -241,6 +244,21 @@ private func testIntrinsics() -> IphoneRerun_V1_CameraIntrinsics {
     return intrinsics
 }
 
+private func testCalibration(
+    streamID: String,
+    parentStreamID: String = ""
+) -> IphoneRerun_V1_CameraCalibration {
+    var calibration = IphoneRerun_V1_CameraCalibration()
+    calibration.streamID = streamID
+    calibration.intrinsics = testIntrinsics()
+    calibration.parentStreamID = parentStreamID
+    calibration.parentFromCamera = parentStreamID.isEmpty
+        ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.014, 0, 0, 1]
+    calibration.calibrationID = 1
+    return calibration
+}
+
 private final class CallbackCounts: Sendable {
     private struct Values: ~Copyable { var starts = 0; var stops = 0 }
     private let values = Mutex(Values())
@@ -306,6 +324,8 @@ private actor InProcessClientFactory {
     }.first)
     #expect(hello.capabilities.streams.map(\.streamID) == capabilities.streams.map(\.streamID))
     #expect(hello.capabilities.streams.first { $0.streamID == "depth/arkit" }?.supported == false)
+    #expect(runtime.videoStreamIDs == ["video/ultrawide"])
+    #expect(runtime.primaryVideoStreamID == "video/ultrawide")
 
     service.configure([("depth/arkit", true)], id: "config-1")
     service.configure([("depth/arkit", true)], id: "config-2")
@@ -325,6 +345,134 @@ private actor InProcessClientFactory {
     #expect(depth.supported == false)
     #expect(depth.detail.contains("no LiDAR"))
     #expect(ack.applied.streams.first { $0.streamID == "video/ultrawide" }?.enabled == true)
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+@Test func dualVideoUsesIndependentRPCsSequencesAndTelemetry() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator()
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-dual", model: "iPhone", camera: "rear-dual"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: "video/wide", supported: true),
+            NodeStreamCapability(streamID: "video/ultrawide", supported: true),
+        ]),
+        statusInterval: .milliseconds(10),
+        epochStore: InMemoryEpochStore(),
+        transportFactory: { transport.client }
+    )
+    #expect(runtime.videoStreamIDs == ["video/wide", "video/ultrawide"])
+    #expect(runtime.primaryVideoStreamID == "video/wide")
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "dual-start")
+    try await eventually("two video RPCs") { await service.videoRPCCounts().starts == 2 }
+
+    for sequence in 1...3 {
+        runtime.submitVideoSample(
+            streamID: "video/wide", sourceTimestampNs: Int64(sequence),
+            keyframe: sequence == 1, codecConfigId: 1, payload: Data([UInt8(sequence)])
+        )
+        runtime.submitVideoSample(
+            streamID: "video/ultrawide", sourceTimestampNs: Int64(sequence),
+            keyframe: sequence == 1, codecConfigId: 2, payload: Data([UInt8(sequence + 10)])
+        )
+    }
+    try await eventually("both video streams delivered") {
+        let wide = await service.videos(streamID: "video/wide").count
+        let ultrawide = await service.videos(streamID: "video/ultrawide").count
+        return wide == 3 && ultrawide == 3
+    }
+    let wide = await service.videos(streamID: "video/wide")
+    let ultrawide = await service.videos(streamID: "video/ultrawide")
+    #expect(wide.map(\.identity.sequence) == [1, 2, 3])
+    #expect(ultrawide.map(\.identity.sequence) == [1, 2, 3])
+    let captureIDs = (wide + ultrawide).map(\.identity.captureID)
+    #expect(Set(captureIDs).count == 6)
+    #expect(Set(captureIDs) == Set(1...6))
+
+    try await eventually("per-stream telemetry") {
+        let statuses = await service.messages().compactMap { message -> IphoneRerun_V1_NodeStatus? in
+            if case .status(let status)? = message.msg { status } else { nil }
+        }
+        guard let streams = statuses.last?.streams else { return false }
+        let telemetry = Dictionary(uniqueKeysWithValues: streams.map { ($0.streamID, $0) })
+        return telemetry["video/wide"]?.lastSequence == 3
+            && telemetry["video/ultrawide"]?.lastSequence == 3
+            && telemetry["video/wide"]?.localDrops == 0
+            && telemetry["video/ultrawide"]?.localDrops == 0
+    }
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+@Test func calibrationIsReportedAfterStartAckAndResentForNewEpoch() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator(sessionID: "calibration-session")
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let cameras = [
+        testCalibration(streamID: "video/wide"),
+        testCalibration(streamID: "video/ultrawide", parentStreamID: "video/wide"),
+    ]
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-calibration", model: "iPhone", camera: "rear-dual"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: "video/wide", supported: true),
+            NodeStreamCapability(streamID: "video/ultrawide", supported: true),
+        ]),
+        epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(onProvideCalibration: { cameras }),
+        transportFactory: { transport.client }
+    )
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "start-1")
+    try await eventually("first calibration") {
+        await service.messages().filter {
+            if case .calibration? = $0.msg { true } else { false }
+        }.count == 1
+    }
+    var messages = await service.messages()
+    let firstAckIndex = try #require(messages.firstIndex {
+        if case .ack(let ack)? = $0.msg { ack.commandID == "start-1" } else { false }
+    })
+    let firstCalibrationIndex = try #require(messages.firstIndex {
+        if case .calibration? = $0.msg { true } else { false }
+    })
+    #expect(firstAckIndex < firstCalibrationIndex)
+    let firstReports = messages.compactMap { message in
+        if case .calibration(let report)? = message.msg { report } else { nil }
+    }
+    let firstReport = try #require(firstReports.first)
+    #expect(firstReport.nodeID == "node-calibration")
+    #expect(firstReport.sessionID == "calibration-session")
+    #expect(firstReport.streamEpoch == 1)
+    #expect(firstReport.cameras == cameras)
+
+    service.send(.stop, id: "stop-1")
+    try await eventually("ready after stop") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "start-2")
+    try await eventually("second calibration") {
+        await service.messages().filter {
+            if case .calibration? = $0.msg { true } else { false }
+        }.count == 2
+    }
+    messages = await service.messages()
+    let reports = messages.compactMap { message -> IphoneRerun_V1_CalibrationReport? in
+        if case .calibration(let report)? = message.msg { report } else { nil }
+    }
+    #expect(reports.map(\.streamEpoch) == [1, 2])
+    #expect(reports.allSatisfy { $0.cameras == cameras })
 
     service.endControl()
     await runtime.stop()
@@ -354,6 +502,7 @@ private actor InProcessClientFactory {
 
     for value in 1...10 {
         runtime.submitVideoSample(
+            streamID: "video/ultrawide",
             sourceTimestampNs: Int64(value),
             keyframe: value == 1,
             codecConfigId: 1,
@@ -877,6 +1026,7 @@ private actor InProcessClientFactory {
     try await eventually("streaming") { await runtime.snapshot().state == .streaming }
     for byte in 1...3 {
         runtime.submitVideoSample(
+            streamID: "video/ultrawide",
             sourceTimestampNs: NodeClock.nowNanoseconds() - 1_000,
             keyframe: byte == 1,
             codecConfigId: 7,
@@ -911,6 +1061,7 @@ private actor InProcessClientFactory {
     service.send(.start, id: "start-2")
     try await eventually("epoch two") { await runtime.snapshot().epoch == 2 }
     runtime.submitVideoSample(
+        streamID: "video/ultrawide",
         sourceTimestampNs: NodeClock.nowNanoseconds() - 1_000,
         keyframe: true,
         codecConfigId: 8,
@@ -945,6 +1096,7 @@ private actor InProcessClientFactory {
     startAction.set {
         for value in 1...5 {
             runtime.submitVideoSample(
+                streamID: "video/ultrawide",
                 sourceTimestampNs: NodeClock.nowNanoseconds() - 1_000,
                 keyframe: value == 1,
                 codecConfigId: 1,
@@ -1006,6 +1158,7 @@ private actor InProcessClientFactory {
         return counts.starts == 2 && snapshot.epoch == 2
     }
     runtime.submitVideoSample(
+        streamID: "video/ultrawide",
         sourceTimestampNs: NodeClock.nowNanoseconds() - 1_000,
         keyframe: true,
         codecConfigId: 2,
@@ -1160,6 +1313,7 @@ private actor InProcessClientFactory {
     firstService.send(.start, id: "first-start")
     try await eventually("first capture starts") { counts.starts == 1 }
     runtime.submitVideoSample(
+        streamID: "video/ultrawide",
         sourceTimestampNs: NodeClock.nowNanoseconds(),
         keyframe: true,
         codecConfigId: 1,
@@ -1474,7 +1628,8 @@ private actor CancellationTrackingTransferService:
     try await eventually("streaming") { await runtime.snapshot().state == .streaming }
     let recordingID = try #require(defaults.string(forKey: key))
     runtime.submitVideoSample(
-        sourceTimestampNs: 1, keyframe: true, codecConfigId: 1, payload: Data([1])
+        streamID: "video/ultrawide", sourceTimestampNs: 1,
+        keyframe: true, codecConfigId: 1, payload: Data([1])
     )
     try await Task.sleep(for: .milliseconds(100))
     try FileManager.default.createDirectory(

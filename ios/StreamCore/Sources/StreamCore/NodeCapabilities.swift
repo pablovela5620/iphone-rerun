@@ -23,11 +23,12 @@ public struct NodeCapabilities: Sendable, Equatable {
         streams.first { $0.streamID == streamID }
     }
 
-    /// The advertised video stream's id; a node streams exactly one video,
-    /// named for the camera that actually captures it.
-    public var videoStreamID: String {
-        streams.first { $0.streamID.hasPrefix("video/") }?.streamID
-            ?? NodeRuntimeStream.videoUltraWide
+    /// All advertised video stream ids, in capability order. The first is the
+    /// primary stream used by capture modes that associate video with ARKit.
+    public var videoStreamIDs: [String] {
+        streams.compactMap { capability in
+            capability.streamID.hasPrefix("video/") ? capability.streamID : nil
+        }
     }
 
     var protobuf: IphoneRerun_V1_NodeCapabilities {

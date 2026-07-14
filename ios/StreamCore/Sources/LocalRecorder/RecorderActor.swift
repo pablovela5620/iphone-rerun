@@ -53,7 +53,8 @@ private struct OpenSegment {
     var channelStats: [String: ChannelManifest]
     var startTime: UInt64?
     var endTime: UInt64?
-    var hasVideo = false
+    var videoChannels: Set<String> = []
+    var videoChannelsAwaitingKeyframe: Set<String> = []
     var rotationRequested = false
     var hardKeyframeRequested = false
 }
@@ -159,12 +160,24 @@ public actor RecorderActor {
                 try await openSegment(index: maximum + 1)
             }
             guard var segment = open else { throw RecorderError.inactive }
-            if sample.isVideo && !segment.hasVideo && !sample.keyframe {
-                recordGap(for: sample, detail: "dependent video frame cannot begin a segment")
-                configuration.requestKeyframe()
-                return
-            }
             let channelKey = "\(sample.streamID)|\(sample.epoch)"
+            if sample.isVideo {
+                if segment.videoChannels.insert(channelKey).inserted {
+                    segment.videoChannelsAwaitingKeyframe.insert(channelKey)
+                }
+                if sample.keyframe {
+                    segment.videoChannelsAwaitingKeyframe.remove(channelKey)
+                } else if segment.videoChannelsAwaitingKeyframe.contains(channelKey) {
+                    open = segment
+                    recordGap(
+                        for: sample,
+                        kind: "awaiting_keyframe",
+                        detail: "dependent video frame arrived before this channel's first keyframe"
+                    )
+                    configuration.requestKeyframe()
+                    return
+                }
+            }
             let channel = try await channel(for: sample, key: channelKey, in: &segment)
             await segment.writer.addMessage(Message(
                 channelID: channel,
@@ -291,7 +304,6 @@ public actor RecorderActor {
         }
         segment.startTime = min(segment.startTime ?? sample.ingestTimeNs, sample.ingestTimeNs)
         segment.endTime = max(segment.endTime ?? sample.ingestTimeNs, sample.ingestTimeNs)
-        if sample.isVideo { segment.hasVideo = true }
     }
 
     private func rotationTrigger(_ segment: OpenSegment) -> Bool {
@@ -305,7 +317,8 @@ public actor RecorderActor {
     }
 
     private func shouldRotate(before sample: RecordedSample) -> Bool {
-        guard let segment = open, segment.hasVideo, sample.isVideo, sample.keyframe else { return false }
+        guard let segment = open, !segment.videoChannels.isEmpty,
+              sample.isVideo, sample.keyframe else { return false }
         return segment.rotationRequested || rotationTrigger(segment)
     }
 
@@ -341,9 +354,9 @@ public actor RecorderActor {
         }
     }
 
-    private func recordGap(for sample: RecordedSample, detail: String) {
+    private func recordGap(for sample: RecordedSample, kind: String, detail: String) {
         manifest.errors.append(RecordingError(
-            kind: "segment_boundary_gap", detail: detail,
+            kind: kind, detail: detail,
             gap: RecordingGap(streamID: sample.streamID, epoch: sample.epoch,
                               firstSequence: sample.sequence, lastSequence: sample.sequence, count: 1)
         ))

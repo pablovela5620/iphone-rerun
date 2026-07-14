@@ -14,14 +14,65 @@ private func temporaryDirectory() throws -> URL {
 
 private func sample(
     sequence: UInt64, time: UInt64, keyframe: Bool = false,
-    bytes: Int = 64, session: String = "session-1"
+    bytes: Int = 64, session: String = "session-1",
+    streamID: String = "video", epoch: UInt64 = 1
 ) -> RecordedSample {
     RecordedSample(
-        streamID: "video", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
-        sessionID: session, epoch: 1, sequence: sequence, isVideo: true,
+        streamID: streamID, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+        sessionID: session, epoch: epoch, sequence: sequence, isVideo: true,
         keyframe: keyframe, data: Data(repeating: UInt8(sequence & 0xff), count: bytes),
         ingestTimeNs: time
     )
+}
+
+@Test func eachVideoChannelWaitsForItsOwnFirstKeyframe() async throws {
+    let root = try temporaryDirectory()
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: "dual-keyframes", nodeID: "node", clockID: "clock",
+        configuration: RecorderConfiguration(targetDurationNs: 3, softSizeBytes: .max)
+    )
+    try await recorder.start()
+    await recorder.record(sample(
+        sequence: 1, time: 1, keyframe: true, streamID: "video/wide"
+    ))
+    await recorder.record(sample(
+        sequence: 1, time: 2, streamID: "video/ultrawide"
+    ))
+    await recorder.record(sample(
+        sequence: 2, time: 3, streamID: "video/ultrawide"
+    ))
+    await recorder.record(sample(
+        sequence: 3, time: 4, keyframe: true, streamID: "video/ultrawide"
+    ))
+    await recorder.record(sample(
+        sequence: 4, time: 5, streamID: "video/ultrawide"
+    ))
+    await recorder.record(sample(
+        sequence: 2, time: 6, keyframe: true, streamID: "video/wide"
+    ))
+    await recorder.record(sample(
+        sequence: 5, time: 7, streamID: "video/ultrawide"
+    ))
+    await recorder.record(sample(
+        sequence: 6, time: 8, keyframe: true, streamID: "video/ultrawide"
+    ))
+    await recorder.finish()
+
+    let manifest = await recorder.currentManifest()
+    let firstUltrawide = try #require(manifest.segments[0].channels.first {
+        $0.streamID == "video/ultrawide"
+    })
+    let secondUltrawide = try #require(manifest.segments[1].channels.first {
+        $0.streamID == "video/ultrawide"
+    })
+    #expect(firstUltrawide.sequenceRange.first == 3)
+    #expect(firstUltrawide.sequenceRange.last == 4)
+    #expect(firstUltrawide.count == 2)
+    #expect(secondUltrawide.sequenceRange.first == 6)
+    #expect(secondUltrawide.count == 1)
+    let gaps = manifest.errors.filter { $0.kind == "awaiting_keyframe" }
+    #expect(gaps.map { $0.gap?.firstSequence } == [1, 2, 5])
+    #expect(gaps.allSatisfy { $0.gap?.streamID == "video/ultrawide" })
 }
 
 @Test func recorderSealsWithManifestSizeAndSHA256() async throws {

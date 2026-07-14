@@ -36,9 +36,28 @@ def resolves_service() -> bool:
             check=False,
         )
     except subprocess.TimeoutExpired as error:
-        output: str = (error.stdout or "") + (error.stderr or "")
-        return SERVICE_NAME in output
+        # `dns-sd -L` browses until killed, so the timeout is the normal
+        # macOS path. TimeoutExpired captures raw bytes regardless of text=.
+        stdout: str = _as_text(error.stdout)
+        stderr: str = _as_text(error.stderr)
+        return SERVICE_NAME in stdout + stderr
     return result.returncode == 0 and SERVICE_NAME in result.stdout + result.stderr
+
+
+def _as_text(captured: bytes | str | None) -> str:
+    """Normalize captured subprocess output to text.
+
+    Args:
+        captured: Raw captured stream, if any.
+
+    Returns:
+        Decoded text, empty when nothing was captured.
+    """
+    if captured is None:
+        return ""
+    if isinstance(captured, bytes):
+        return captured.decode("utf-8", errors="replace")
+    return captured
 
 
 def test_advertisement_still_resolves_after_ttl_failure_window() -> None:

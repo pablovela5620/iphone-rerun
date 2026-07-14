@@ -1,19 +1,44 @@
 """Typed coordinator automation status schema."""
 
 from dataclasses import dataclass
+from typing import Literal, TypeAlias
 
 import serde
+
+ThermalStatus: TypeAlias = Literal["unspecified", "nominal", "fair", "serious", "critical"]
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class CapabilityStatus:
+    """Status-file form of one advertised stream capability."""
+
+    supported: bool
+    """Whether the node can produce this stream."""
+    detail: str
+    """Human-readable capability detail."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class AppliedStreamStatus:
+    """Status-file form of one applied stream configuration."""
+
+    enabled: bool
+    """Whether the stream is currently enabled."""
+    supported: bool
+    """Whether the node supports the stream."""
+    detail: str
+    """Human-readable application detail."""
 
 
 @serde.serde
 @dataclass(frozen=True, slots=True)
 class StreamStatus:
-    """Status-file snapshot for one logical stream.
+    """Status-file snapshot for one logical stream."""
 
-    Local drops are absent because protocol V2 reports only the node-wide
-    video-plus-pose aggregate in ``CoordinatorStatus.local_drops``.
-    """
-
+    stream_epoch: int
+    """Latest node-reported or accepted stream epoch."""
     last_sequence: int
     """Most recent accepted sequence."""
     sample_count: int
@@ -24,12 +49,18 @@ class StreamStatus:
     """Sequence gaps, duplicates, and stale-session samples."""
     last_frame_age_seconds: float | None
     """Age of the newest accepted sample, or None before one arrives."""
+    local_drops: int
+    """Node-reported bounded-queue drops for this stream."""
+    queue_depth: int
+    """Latest node-reported queue depth."""
+    reported_rate_hz: float
+    """Latest node-reported production rate."""
 
 
 @serde.serde
 @dataclass(frozen=True, slots=True)
 class CoordinatorStatus:
-    """Complete schema-version-two coordinator status-file document."""
+    """Complete schema-version-three coordinator status-file document."""
 
     schema_version: int
     """Version of the status-file schema."""
@@ -71,6 +102,14 @@ class CoordinatorStatus:
     """Unix time at which the status snapshot was written."""
     streams: dict[str, StreamStatus]
     """Per-logical-stream receive and sequence health."""
+    capabilities: dict[str, CapabilityStatus]
+    """Capabilities advertised by the connected node."""
+    applied_configuration: dict[str, AppliedStreamStatus]
+    """Latest full configuration applied by the node."""
+    thermal_state: ThermalStatus
+    """Latest node thermal state."""
+    battery_level: float
+    """Battery fraction, or negative one when unavailable."""
     association_matches: int = 0
     """Exact ARKit video/pose capture-key matches."""
     association_video_orphans: int = 0

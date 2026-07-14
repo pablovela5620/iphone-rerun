@@ -1,4 +1,4 @@
-"""Async gRPC coordinator for the V1 sensor protocol."""
+"""Async gRPC coordinator for the V3 sensor protocol."""
 
 import asyncio
 import time
@@ -13,10 +13,19 @@ from uuid import uuid4
 import grpc
 
 from iphone_rerun.association import AssociationStats
-from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import (
+    ConfidenceSampleEvent,
+    DepthSampleEvent,
+    ImuSampleEvent,
+    PoseSampleEvent,
+    VideoSampleEvent,
+)
 from iphone_rerun.v1 import (
+    capability_pb2,
     common_pb2,
     control_pb2,
+    depth_pb2,
+    imu_pb2,
     pose_pb2,
     service_pb2_grpc,
     video_pb2,
@@ -59,6 +68,34 @@ class StreamHealth:
     """Coordinator receive time of the latest accepted sample."""
     approx_rate_hz: float = 0.0
     """Approximate receive rate over the rolling stream window."""
+    local_drops: int = 0
+    """Node-reported bounded-queue drops for this stream."""
+    queue_depth: int = 0
+    """Latest node-reported queue depth."""
+    reported_rate_hz: float = 0.0
+    """Latest node-reported production rate."""
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityHealth:
+    """One node-advertised stream capability."""
+
+    supported: bool
+    """Whether the stream can be produced on this device."""
+    detail: str
+    """Human-readable capability detail."""
+
+
+@dataclass(frozen=True, slots=True)
+class AppliedStreamHealth:
+    """One node-applied stream configuration."""
+
+    enabled: bool
+    """Whether the stream is currently enabled."""
+    supported: bool
+    """Whether the node supports the stream."""
+    detail: str
+    """Human-readable application detail."""
 
 
 @dataclass(slots=True)
@@ -107,6 +144,14 @@ class NodeHealth:
     """Rolling maximum node capture-to-send latency in milliseconds."""
     streams: dict[str, StreamHealth] = field(default_factory=dict)
     """Per-logical-stream receive and sequence health."""
+    capabilities: dict[str, CapabilityHealth] = field(default_factory=dict)
+    """Capabilities advertised by the current node."""
+    applied_configuration: dict[str, AppliedStreamHealth] = field(default_factory=dict)
+    """Latest full applied stream configuration."""
+    thermal_state: int = capability_pb2.THERMAL_STATE_UNSPECIFIED
+    """Latest node-reported thermal-state enum value."""
+    battery_level: float = -1.0
+    """Battery fraction, or negative one when unavailable."""
     association_matches: int = 0
     """Exact ARKit video/pose capture-key matches."""
     association_video_orphans: int = 0
@@ -133,7 +178,7 @@ class NodeHealth:
 
 
 class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
-    """V1 coordinator service and its process-lifetime session state."""
+    """V3 coordinator service and its process-lifetime session state."""
 
     def __init__(
         self,
@@ -141,6 +186,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         port: int = DEFAULT_COORDINATOR_PORT,
         on_sample: Callable[[VideoSampleEvent], None] | None = None,
         on_pose: Callable[[PoseSampleEvent], None] | None = None,
+        on_imu: Callable[[ImuSampleEvent], None] | None = None,
+        on_depth: Callable[[DepthSampleEvent], None] | None = None,
+        on_confidence: Callable[[ConfidenceSampleEvent], None] | None = None,
         auto_start: bool = True,
     ) -> None:
         """Configure an unstarted coordinator.
@@ -150,6 +198,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             port: TCP port, or zero for an ephemeral loopback-test port.
             on_sample: Synchronous callback for each accepted domain event.
             on_pose: Synchronous callback for each accepted pose event.
+            on_imu: Synchronous callback for each accepted IMU event.
+            on_depth: Synchronous callback for each accepted depth event.
+            on_confidence: Synchronous callback for each accepted confidence event.
             auto_start: Whether a valid hello is immediately followed by START.
         """
         self._host: str = host
@@ -157,15 +208,19 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._bound_port: int | None = None
         self._on_sample: Callable[[VideoSampleEvent], None] = on_sample or (lambda _event: None)
         self._on_pose: Callable[[PoseSampleEvent], None] = on_pose or (lambda _event: None)
+        self._on_imu: Callable[[ImuSampleEvent], None] = on_imu or (lambda _event: None)
+        self._on_depth: Callable[[DepthSampleEvent], None] = on_depth or (lambda _event: None)
+        self._on_confidence: Callable[[ConfidenceSampleEvent], None] = on_confidence or (lambda _event: None)
         self.auto_start: bool = auto_start
         self.session_id: str = uuid4().hex
         self._server: grpc.aio.Server | None = None
         self._health: NodeHealth = NodeHealth(session_id=self.session_id)
         self._health_lock: LockType = Lock()
-        self._command_queue: asyncio.Queue[control_pb2.Command] | None = None
+        self._command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] | None = None
         self._connection_token: str | None = None
         self._control_peer: str | None = None
         self._pending_commands: dict[str, set[str]] = {}
+        self._pending_configurations: dict[str, set[str]] = {}
         self._sample_times: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
         self._stream_sample_times: dict[tuple[str, str], deque[float]] = {}
         self._capture_to_send_ms: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
@@ -196,6 +251,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 stream_id: replace(stream_health)
                 for stream_id, stream_health in self._health.streams.items()
             }
+            snapshot.capabilities = dict(self._health.capabilities)
+            snapshot.applied_configuration = dict(self._health.applied_configuration)
         if snapshot.state == "streaming":
             advancement_time: float | None = snapshot.last_sample_monotonic
             if advancement_time is None:
@@ -212,6 +269,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Return the current capture source without building a snapshot."""
         with self._health_lock:
             return self._health.camera
+
+    def supports_stream(self, stream_id: str) -> bool:
+        """Return whether the current node truthfully advertises a stream."""
+        with self._health_lock:
+            capability: CapabilityHealth | None = self._health.capabilities.get(stream_id)
+            return capability is not None and capability.supported
 
     def record_association_stats(self, stats: AssociationStats) -> None:
         """Publish detached association verification counters to health."""
@@ -271,6 +334,39 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """
         return await self._send_command(control_pb2.COMMAND_TYPE_STOP)
 
+    async def request_configuration(self, streams: dict[str, bool]) -> str:
+        """Request a complete stream configuration from the connected node.
+
+        Args:
+            streams: Stream identifiers mapped to requested enabled states.
+
+        Returns:
+            Unique configuration command identifier.
+
+        Raises:
+            RuntimeError: If no node has a live Control stream.
+        """
+        command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] | None = self._command_queue
+        connection_token: str | None = self._connection_token
+        if command_queue is None or connection_token is None:
+            raise RuntimeError("no node is connected")
+        pending: set[str] | None = self._pending_configurations.get(connection_token)
+        if pending is None:
+            raise RuntimeError("no node is connected")
+        command_id: str = uuid4().hex
+        configure: control_pb2.Configure = control_pb2.Configure(
+            command_id=command_id,
+            request=capability_pb2.ConfigurationRequest(
+                streams=[
+                    capability_pb2.StreamConfigRequest(stream_id=stream_id, enabled=enabled)
+                    for stream_id, enabled in sorted(streams.items())
+                ]
+            ),
+        )
+        pending.add(command_id)
+        command_queue.put_nowait(control_pb2.CoordinatorMessage(configure=configure))
+        return command_id
+
     async def _send_command(self, command_type: int) -> str:
         """Queue a command for the current Control RPC.
 
@@ -283,7 +379,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         Raises:
             RuntimeError: If no node is connected.
         """
-        command_queue: asyncio.Queue[control_pb2.Command] | None = self._command_queue
+        command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] | None = self._command_queue
         connection_token: str | None = self._connection_token
         if command_queue is None or connection_token is None:
             raise RuntimeError("no node is connected")
@@ -295,7 +391,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     @staticmethod
     def _enqueue_command(
         command_type: int,
-        command_queue: asyncio.Queue[control_pb2.Command],
+        command_queue: asyncio.Queue[control_pb2.CoordinatorMessage],
         pending_commands: set[str],
     ) -> str:
         """Put one command on a specific Control connection's queue."""
@@ -305,7 +401,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             type=command_type,
         )
         pending_commands.add(command_id)
-        command_queue.put_nowait(command)
+        command_queue.put_nowait(control_pb2.CoordinatorMessage(command=command))
         return command_id
 
     async def Control(
@@ -323,34 +419,48 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
             return
         hello: control_pb2.NodeHello = first_message.hello
-        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_2:
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_3:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_2}",
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_3}",
             )
             return
 
         connection_token: str = uuid4().hex
-        command_queue: asyncio.Queue[control_pb2.Command] = asyncio.Queue()
+        command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] = asyncio.Queue()
         pending_commands: set[str] = set()
+        pending_configurations: set[str] = set()
         self._connection_token = connection_token
         self._control_peer = context.peer()
         self._command_queue = command_queue
         self._pending_commands[connection_token] = pending_commands
+        self._pending_configurations[connection_token] = pending_configurations
         with self._health_lock:
             self._health.state = "connected"
             self._health.node_id = hello.node_id
             self._health.model = hello.model
             self._health.camera = hello.camera
+            self._health.capabilities = {
+                stream.stream_id: CapabilityHealth(
+                    supported=stream.supported,
+                    detail=stream.detail,
+                )
+                for stream in hello.capabilities.streams
+            }
             self._health.last_error = ""
 
         consumer_task: asyncio.Task[None] = asyncio.create_task(
-            self._consume_control(request_iterator, connection_token, pending_commands)
+            self._consume_control(
+                request_iterator,
+                connection_token,
+                pending_commands,
+                pending_configurations,
+            )
         )
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_3,
                     session_id=self.session_id,
                 )
             )
@@ -367,14 +477,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     await consumer_task
                     return
                 try:
-                    command: control_pb2.Command = await asyncio.wait_for(command_queue.get(), timeout=0.1)
+                    response: control_pb2.CoordinatorMessage = await asyncio.wait_for(command_queue.get(), timeout=0.1)
                 except TimeoutError:
                     continue
-                yield control_pb2.CoordinatorMessage(command=command)
+                yield response
         finally:
             consumer_task.cancel()
             await asyncio.gather(consumer_task, return_exceptions=True)
             self._pending_commands.pop(connection_token, None)
+            self._pending_configurations.pop(connection_token, None)
             if self._connection_token == connection_token:
                 self._connection_token = None
                 self._control_peer = None
@@ -387,6 +498,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         request_iterator: AsyncIterator[control_pb2.NodeMessage],
         connection_token: str,
         pending_commands: set[str],
+        pending_configurations: set[str],
     ) -> None:
         """Consume acknowledgements and status updates for one Control RPC."""
         async for message in request_iterator:
@@ -402,13 +514,31 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                         self._health.last_error = ack.error
             elif message_type == "status":
                 self._apply_status(message.status)
+            elif message_type == "configure_ack":
+                configure_ack: control_pb2.ConfigureAck = message.configure_ack
+                if configure_ack.command_id in pending_configurations:
+                    pending_configurations.discard(configure_ack.command_id)
+                    self._apply_configuration(configure_ack.applied)
+
+    def _apply_configuration(
+        self,
+        applied: capability_pb2.AppliedConfiguration,
+    ) -> None:
+        """Store one complete token-gated applied configuration."""
+        with self._health_lock:
+            self._health.applied_configuration = {
+                stream.stream_id: AppliedStreamHealth(
+                    enabled=stream.enabled,
+                    supported=stream.supported,
+                    detail=stream.detail,
+                )
+                for stream in applied.streams
+            }
 
     def _apply_status(self, status: control_pb2.NodeStatus) -> None:
         """Apply one node-owned health update.
 
-        ``NodeStatus.local_drops`` is the node's aggregate video-plus-pose
-        queue loss. The current protocol has no per-stream local-drop fields,
-        so ``StreamHealth`` cannot attribute that aggregate to one stream.
+        V3 stream telemetry augments the legacy aggregate fields.
         """
         state_names: dict[int, HealthState] = {
             control_pb2.NODE_STATE_READY: "ready",
@@ -423,6 +553,27 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.local_drops = status.local_drops
             self._health.last_capture_to_send_ns = status.last_capture_to_send_ns
             self._health.last_error = status.last_error
+            self._health.thermal_state = status.thermal_state
+            self._health.battery_level = status.battery_level
+            self._health.applied_configuration = {
+                stream.stream_id: AppliedStreamHealth(
+                    enabled=stream.enabled,
+                    supported=stream.supported,
+                    detail=stream.detail,
+                )
+                for stream in status.applied_configuration.streams
+            }
+            telemetry: capability_pb2.StreamTelemetry
+            for telemetry in status.streams:
+                stream_health: StreamHealth = self._health.streams.setdefault(
+                    telemetry.stream_id,
+                    StreamHealth(),
+                )
+                stream_health.stream_epoch = telemetry.stream_epoch
+                stream_health.last_sequence = telemetry.last_sequence
+                stream_health.local_drops = telemetry.local_drops
+                stream_health.queue_depth = telemetry.queue_depth
+                stream_health.reported_rate_hz = telemetry.rate_hz
             if self._health.state == "streaming" and previous_state != "streaming":
                 self._streaming_since_monotonic = time.monotonic()
             elif self._health.state != "streaming":
@@ -530,6 +681,135 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 gap=gap,
             )
         return pose_pb2.PoseStreamSummary(received_count=received_count)
+
+    async def StreamImu(
+        self,
+        request_iterator: AsyncIterator[imu_pb2.ImuSample],
+        context: Any,
+    ) -> imu_pb2.ImuStreamSummary:
+        """Accept one ordered client-streaming raw IMU RPC."""
+        await self._require_active_peer(context, "imu")
+        received_count: int = 0
+        async for sample in request_iterator:
+            identity: common_pb2.SampleIdentity = sample.identity
+            acceptance: tuple[int, float] | None = await self._accept_identity(
+                identity, context, "imu"
+            )
+            if acceptance is None:
+                continue
+            event: ImuSampleEvent = ImuSampleEvent(
+                node_id=identity.node_id,
+                stream_id=identity.stream_id,
+                session_id=identity.session_id,
+                stream_epoch=identity.stream_epoch,
+                sequence=identity.sequence,
+                capture_id=identity.capture_id,
+                source_timestamp_ns=identity.source_timestamp_ns,
+                clock_domain_id=identity.clock_domain_id,
+                receive_monotonic=acceptance[1],
+                acceleration_xyz=(sample.accel_x, sample.accel_y, sample.accel_z),
+                angular_velocity_xyz=(sample.gyro_x, sample.gyro_y, sample.gyro_z),
+            )
+            self._on_imu(event)
+            received_count += 1
+            self._record_accepted_sample(identity, acceptance[1], acceptance[0])
+        return imu_pb2.ImuStreamSummary(received_count=received_count)
+
+    async def StreamDepth(
+        self,
+        request_iterator: AsyncIterator[depth_pb2.DepthSample],
+        context: Any,
+    ) -> depth_pb2.DepthStreamSummary:
+        """Accept one ordered client-streaming uint16 millimeter depth RPC."""
+        await self._require_active_peer(context, "depth")
+        received_count: int = 0
+        async for sample in request_iterator:
+            await self._validate_depth_sample(sample, context)
+            identity: common_pb2.SampleIdentity = sample.identity
+            acceptance: tuple[int, float] | None = await self._accept_identity(
+                identity, context, "depth"
+            )
+            if acceptance is None:
+                continue
+            event: DepthSampleEvent = DepthSampleEvent(
+                node_id=identity.node_id,
+                stream_id=identity.stream_id,
+                session_id=identity.session_id,
+                stream_epoch=identity.stream_epoch,
+                sequence=identity.sequence,
+                capture_id=identity.capture_id,
+                source_timestamp_ns=identity.source_timestamp_ns,
+                clock_domain_id=identity.clock_domain_id,
+                receive_monotonic=acceptance[1],
+                width=sample.width,
+                height=sample.height,
+                row_stride_bytes=sample.row_stride_bytes,
+                unit_scale=sample.unit_scale,
+                invalid_value=sample.invalid_value,
+                data=sample.data,
+            )
+            if self.supports_stream(identity.stream_id):
+                self._on_depth(event)
+            received_count += 1
+            self._record_accepted_sample(identity, acceptance[1], acceptance[0])
+        return depth_pb2.DepthStreamSummary(received_count=received_count)
+
+    async def StreamConfidence(
+        self,
+        request_iterator: AsyncIterator[depth_pb2.ConfidenceSample],
+        context: Any,
+    ) -> depth_pb2.ConfidenceStreamSummary:
+        """Accept one ordered client-streaming ARKit confidence RPC."""
+        await self._require_active_peer(context, "confidence")
+        received_count: int = 0
+        async for sample in request_iterator:
+            if (
+                sample.width <= 0
+                or sample.height <= 0
+                or sample.row_stride_bytes < sample.width
+                or len(sample.data) != sample.row_stride_bytes * sample.height
+            ):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid confidence image layout")
+            identity: common_pb2.SampleIdentity = sample.identity
+            acceptance: tuple[int, float] | None = await self._accept_identity(
+                identity, context, "confidence"
+            )
+            if acceptance is None:
+                continue
+            event: ConfidenceSampleEvent = ConfidenceSampleEvent(
+                node_id=identity.node_id,
+                stream_id=identity.stream_id,
+                session_id=identity.session_id,
+                stream_epoch=identity.stream_epoch,
+                sequence=identity.sequence,
+                capture_id=identity.capture_id,
+                source_timestamp_ns=identity.source_timestamp_ns,
+                clock_domain_id=identity.clock_domain_id,
+                receive_monotonic=acceptance[1],
+                width=sample.width,
+                height=sample.height,
+                row_stride_bytes=sample.row_stride_bytes,
+                data=sample.data,
+            )
+            if self.supports_stream(identity.stream_id):
+                self._on_confidence(event)
+            received_count += 1
+            self._record_accepted_sample(identity, acceptance[1], acceptance[0])
+        return depth_pb2.ConfidenceStreamSummary(received_count=received_count)
+
+    @staticmethod
+    async def _validate_depth_sample(sample: depth_pb2.DepthSample, context: Any) -> None:
+        """Reject depth payloads outside the V3 live-wire contract."""
+        if (
+            sample.encoding != depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE
+            or sample.width <= 0
+            or sample.height <= 0
+            or sample.row_stride_bytes < sample.width * 2
+            or len(sample.data) != sample.row_stride_bytes * sample.height
+            or abs(sample.unit_scale - 0.001) > 1e-9
+            or sample.invalid_value != 0
+        ):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid V3 depth image")
 
     async def _require_active_peer(self, context: Any, stream_name: str) -> None:
         """Require a data RPC to share the current Control transport peer."""

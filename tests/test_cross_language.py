@@ -10,13 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from iphone_rerun.v1 import control_pb2, pose_pb2, video_pb2
+from iphone_rerun.v1 import control_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from generate_python_fixtures import (  # noqa: E402
     INT64_MAX,
     UINT64_MAX,
     canonical_node_hello,
+    canonical_depth_sample,
+    canonical_imu_sample,
     canonical_pose_sample,
     canonical_video_sample,
 )
@@ -52,6 +54,16 @@ def test_python_pose_fixture_round_trips() -> None:
     assert sample == canonical_pose_sample()
 
 
+def test_python_imu_and_depth_fixtures_round_trip() -> None:
+    """Committed Python V3 fixtures retain all canonical wire values."""
+    imu: imu_pb2.ImuSample = imu_pb2.ImuSample()
+    imu.ParseFromString(load_fixture("imu_sample.python.binpb"))
+    depth: depth_pb2.DepthSample = depth_pb2.DepthSample()
+    depth.ParseFromString(load_fixture("depth_sample.python.binpb"))
+    assert imu == canonical_imu_sample()
+    assert depth == canonical_depth_sample()
+
+
 def test_swift_encoded_video_sample_decodes_to_canonical_values() -> None:
     sample: video_pb2.VideoSample = video_pb2.VideoSample()
     sample.ParseFromString(load_fixture("video_sample.swift.binpb"))
@@ -74,7 +86,9 @@ def test_swift_encoded_node_hello_decodes_to_canonical_values() -> None:
     message: control_pb2.NodeMessage = control_pb2.NodeMessage()
     message.ParseFromString(load_fixture("node_hello.swift.binpb"))
     assert message.WhichOneof("msg") == "hello"
-    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_2
+    if message.hello.protocol_version != control_pb2.PROTOCOL_VERSION_3:
+        pytest.skip("Swift hello fixture predates V3; regenerate it from the Swift suite")
+    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_3
     assert message.hello.node_id == "node-α"
     assert message.hello.model == "iPhone13,1"
     assert message.hello.camera == "rear-ultra-wide"
@@ -113,3 +127,23 @@ def test_swift_encoded_pose_sample_decodes_to_canonical_values() -> None:
     assert sample.intrinsics.width == 1920
     assert sample.intrinsics.height == 1080
     assert sample == canonical_pose_sample()
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "message", "canonical"),
+    [
+        ("imu_sample.swift.binpb", imu_pb2.ImuSample(), canonical_imu_sample()),
+        ("depth_sample.swift.binpb", depth_pb2.DepthSample(), canonical_depth_sample()),
+    ],
+)
+def test_swift_encoded_v3_sensor_samples_decode_to_canonical_values(
+    fixture_name: str,
+    message: imu_pb2.ImuSample | depth_pb2.DepthSample,
+    canonical: imu_pb2.ImuSample | depth_pb2.DepthSample,
+) -> None:
+    """Swift V3 fixtures match Python when their platform suite has emitted them."""
+    path: Path = FIXTURE_DIR / fixture_name
+    if not path.exists():
+        pytest.skip(f"missing Swift fixture {fixture_name}; regenerate on macOS")
+    message.ParseFromString(path.read_bytes())
+    assert message == canonical

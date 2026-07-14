@@ -19,12 +19,26 @@ from iphone_rerun.association import FrameAssociator
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
 from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.rerun_stream import VideoLogger
-from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import (
+    AssociatedFrame,
+    ConfidenceSampleEvent,
+    DepthSampleEvent,
+    ImuSampleEvent,
+    PoseSampleEvent,
+    VideoSampleEvent,
+)
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
-from iphone_rerun.status import CoordinatorStatus, StreamStatus
+from iphone_rerun.status import (
+    AppliedStreamStatus,
+    CapabilityStatus,
+    CoordinatorStatus,
+    StreamStatus,
+    ThermalStatus,
+)
+from iphone_rerun.v1 import capability_pb2
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 2
+STATUS_SCHEMA_VERSION: Final[int] = 3
 LATENCY_WINDOW: Final[int] = 120
 # Cross-language capture-mode contract with Swift CaptureMode.cameraName.
 ARKIT_CAMERA: Final[str] = "arkit-rgb"
@@ -47,7 +61,7 @@ def build_status(
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-two status snapshot.
+        Typed schema-version-three status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -58,6 +72,7 @@ def build_status(
     receive_max: float = max(receive_to_viewer_ms, default=0.0)
     streams: dict[str, StreamStatus] = {
         stream_id: StreamStatus(
+            stream_epoch=stream_health.stream_epoch,
             last_sequence=stream_health.last_sequence,
             sample_count=stream_health.sample_count,
             approx_rate_hz=stream_health.approx_rate_hz,
@@ -67,8 +82,17 @@ def build_status(
                 if stream_health.last_sample_monotonic is None
                 else max(0.0, now - stream_health.last_sample_monotonic)
             ),
+            local_drops=stream_health.local_drops,
+            queue_depth=stream_health.queue_depth,
+            reported_rate_hz=stream_health.reported_rate_hz,
         )
         for stream_id, stream_health in health.streams.items()
+    }
+    thermal_names: dict[int, ThermalStatus] = {
+        capability_pb2.THERMAL_STATE_NOMINAL: "nominal",
+        capability_pb2.THERMAL_STATE_FAIR: "fair",
+        capability_pb2.THERMAL_STATE_SERIOUS: "serious",
+        capability_pb2.THERMAL_STATE_CRITICAL: "critical",
     }
     return CoordinatorStatus(
         schema_version=STATUS_SCHEMA_VERSION,
@@ -91,6 +115,23 @@ def build_status(
         auto_start=auto_start,
         written_at=time.time() if written_at is None else written_at,
         streams=streams,
+        capabilities={
+            stream_id: CapabilityStatus(
+                supported=capability.supported,
+                detail=capability.detail,
+            )
+            for stream_id, capability in health.capabilities.items()
+        },
+        applied_configuration={
+            stream_id: AppliedStreamStatus(
+                enabled=configuration.enabled,
+                supported=configuration.supported,
+                detail=configuration.detail,
+            )
+            for stream_id, configuration in health.applied_configuration.items()
+        },
+        thermal_state=thermal_names.get(health.thermal_state, "unspecified"),
+        battery_level=health.battery_level,
         association_matches=health.association_matches,
         association_video_orphans=health.association_video_orphans,
         association_pose_orphans=health.association_pose_orphans,
@@ -116,11 +157,16 @@ class CoordinatorRuntime:
         self._pending_receive_times: deque[float] = deque()
         self._receive_to_viewer_ms: deque[float] = deque(maxlen=LATENCY_WINDOW)
         self.associator: FrameAssociator = FrameAssociator()
+        self._associated_depth_logged: set[tuple[str, int, int]] = set()
+        self._associated_confidence_logged: set[tuple[str, int, int]] = set()
         self.server: CoordinatorServer = CoordinatorServer(
             host=host,
             port=port,
             on_sample=self._on_video,
             on_pose=self._on_pose,
+            on_imu=self._on_imu,
+            on_depth=self._on_depth,
+            on_confidence=self._on_confidence,
             auto_start=auto_start,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -140,7 +186,7 @@ class CoordinatorRuntime:
             f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}",
             flush=True,
         )
-        self.logger.log_status("Waiting for a V1 sensor node")
+        self.logger.log_status("Waiting for a V3 sensor node")
         self.fanout: ChunkFanout = ChunkFanout()
         drain_thread: threading.Thread = threading.Thread(
             target=self._drain_forever,
@@ -174,7 +220,68 @@ class CoordinatorRuntime:
         """Log accepted pose immediately, then update ARKit accounting."""
         self.logger.log_pose(event)
         self.associator.add_pose(event)
+        match: AssociatedFrame | None = self.associator.last_match
+        key: tuple[str, int, int] = (event.node_id, event.stream_epoch, event.capture_id)
+        if (
+            match is not None
+            and match.pose is event
+            and match.depth is not None
+            and key not in self._associated_depth_logged
+        ):
+            self.logger.log_depth(match.depth, associated_with_pose=True)
+            self._associated_depth_logged.add(key)
+        if (
+            match is not None
+            and match.pose is event
+            and match.confidence is not None
+            and key not in self._associated_confidence_logged
+        ):
+            self.logger.log_confidence(match.confidence, associated_with_depth=True)
+            self._associated_confidence_logged.add(key)
         self.server.record_association_stats(self.associator.snapshot())
+        self._track_receive(event.receive_monotonic)
+
+    def _on_imu(self, event: ImuSampleEvent) -> None:
+        """Log accepted IMU independently of video pacing."""
+        self.logger.log_imu(event)
+        self._track_receive(event.receive_monotonic)
+
+    def _on_depth(self, event: DepthSampleEvent) -> None:
+        """Log depth under the camera only when an exact pose is present."""
+        self.associator.add_depth(event)
+        match: AssociatedFrame | None = self.associator.last_match
+        associated: bool = (
+            match is not None
+            and match.pose is not None
+            and match.depth is event
+            and match.pose.node_id == event.node_id
+            and match.pose.stream_epoch == event.stream_epoch
+            and match.pose.capture_id == event.capture_id
+        )
+        self.logger.log_depth(event, associated_with_pose=associated)
+        if associated:
+            self._associated_depth_logged.add(
+                (event.node_id, event.stream_epoch, event.capture_id)
+            )
+        self._track_receive(event.receive_monotonic)
+
+    def _on_confidence(self, event: ConfidenceSampleEvent) -> None:
+        """Log confidence under the camera only with exact-key depth."""
+        self.associator.add_confidence(event)
+        match: AssociatedFrame | None = self.associator.last_match
+        associated: bool = (
+            match is not None
+            and match.depth is not None
+            and match.confidence is event
+            and match.depth.node_id == event.node_id
+            and match.depth.stream_epoch == event.stream_epoch
+            and match.depth.capture_id == event.capture_id
+        )
+        self.logger.log_confidence(event, associated_with_depth=associated)
+        if associated:
+            self._associated_confidence_logged.add(
+                (event.node_id, event.stream_epoch, event.capture_id)
+            )
         self._track_receive(event.receive_monotonic)
 
     def _track_receive(self, receive_monotonic: float) -> None:
@@ -223,6 +330,27 @@ class CoordinatorRuntime:
         )
         return future.result(timeout=10.0)
 
+    def request_configuration(
+        self,
+        imu_enabled: bool,
+        depth_enabled: bool,
+        confidence_enabled: bool,
+    ) -> str:
+        """Thread-safely request the fixed V3 stream configuration."""
+        future: Future[str] = asyncio.run_coroutine_threadsafe(
+            self.server.request_configuration(
+                {
+                    "video/arkit": True,
+                    "pose/arkit": True,
+                    "imu/motion": imu_enabled,
+                    "depth/arkit": depth_enabled,
+                    "confidence/arkit": confidence_enabled,
+                }
+            ),
+            self.loop,
+        )
+        return future.result(timeout=10.0)
+
     def status_markdown(self) -> str:
         """Render the full node-health summary as Markdown."""
         health: NodeHealth = self.server.health
@@ -240,7 +368,7 @@ class CoordinatorRuntime:
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-two status snapshot."""
+        """Return the latest schema-version-three status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(
@@ -300,6 +428,18 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             capture_stop: gr.Button = gr.Button("Stop capture")
         capture_start.click(fn=runtime.start_capture, show_progress="hidden")
         capture_stop.click(fn=runtime.stop_capture, show_progress="hidden")
+        gr.Markdown("## Optional streams")
+        with gr.Row():
+            imu_enabled: gr.Checkbox = gr.Checkbox(True, label="IMU")
+            depth_enabled: gr.Checkbox = gr.Checkbox(False, label="Depth")
+            confidence_enabled: gr.Checkbox = gr.Checkbox(False, label="Confidence")
+            apply_configuration: gr.Button = gr.Button("Apply")
+        apply_configuration.click(
+            fn=runtime.request_configuration,
+            inputs=[imu_enabled, depth_enabled, confidence_enabled],
+            show_progress="hidden",
+            api_name="apply_configuration",
+        )
         gr.Markdown("## Viewer")
         with gr.Row():
             watch_start: gr.Button = gr.Button("Watch live", variant="primary")

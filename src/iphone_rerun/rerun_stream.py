@@ -7,10 +7,18 @@ from threading import Lock
 from typing import Any, Final, Protocol, Self, TypeAlias, runtime_checkable
 from uuid import uuid4
 
+import numpy as np
 import rerun as rr
 from rerun.recording_stream import BinaryStream
 
-from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import (
+    AssociatedFrame,
+    ConfidenceSampleEvent,
+    DepthSampleEvent,
+    ImuSampleEvent,
+    PoseSampleEvent,
+    VideoSampleEvent,
+)
 
 TRAJECTORY_CAPACITY: Final[int] = 2000
 # Rebuilding a growing LineStrips3D is O(n) per pose; at 30 Hz, log it at 5 Hz.
@@ -91,6 +99,8 @@ class VideoLogger:
     """Latest epoch and camera mode observed for each node."""
     _latest_time_seconds_by_node: dict[str, float] = field(default_factory=dict)
     """Latest normalized logged time for each node."""
+    _confidence_annotations_logged: set[str] = field(default_factory=set)
+    """Confidence entity paths with static low/medium/high annotations."""
 
     def __post_init__(self) -> None:
         """Initialize capacity-dependent trajectory storage."""
@@ -156,6 +166,63 @@ class VideoLogger:
             self._record_mode(sample, "arkit-rgb")
             self._log_pose(sample)
 
+    def log_imu(self, sample: ImuSampleEvent) -> None:
+        """Log raw acceleration and angular velocity as scalar components."""
+        with self._lock:
+            self._set_time(sample)
+            axis: str
+            value: float
+            for axis, value in zip("xyz", sample.acceleration_xyz, strict=True):
+                self.recording.log(f"imu/accel/{axis}", rr.Scalars(value))
+            for axis, value in zip("xyz", sample.angular_velocity_xyz, strict=True):
+                self.recording.log(f"imu/gyro/{axis}", rr.Scalars(value))
+
+    def log_depth(self, sample: DepthSampleEvent, *, associated_with_pose: bool) -> None:
+        """Log a uint16 millimeter image at its associated or standalone path."""
+        entity_path: str = (
+            f"{sample.node_id}/world/camera/pinhole/depth"
+            if associated_with_pose
+            else f"depth/{sample.node_id}"
+        )
+        with self._lock:
+            self._set_time(sample)
+            depth_hw: np.ndarray = np.ndarray(
+                shape=(sample.height, sample.width),
+                dtype="<u2",
+                buffer=sample.data,
+                strides=(sample.row_stride_bytes, 2),
+            ).copy()
+            self.recording.log(entity_path, rr.DepthImage(depth_hw, meter=1000.0))
+
+    def log_confidence(
+        self,
+        sample: ConfidenceSampleEvent,
+        *,
+        associated_with_depth: bool,
+    ) -> None:
+        """Log categorical ARKit confidence with low/medium/high annotations."""
+        entity_path: str = (
+            f"{sample.node_id}/world/camera/pinhole/confidence"
+            if associated_with_depth
+            else f"confidence/{sample.node_id}"
+        )
+        with self._lock:
+            self._set_time(sample)
+            if entity_path not in self._confidence_annotations_logged:
+                self.recording.log(
+                    entity_path,
+                    rr.AnnotationContext([(0, "low"), (1, "medium"), (2, "high")]),
+                    static=True,
+                )
+                self._confidence_annotations_logged.add(entity_path)
+            confidence_hw: np.ndarray = np.ndarray(
+                shape=(sample.height, sample.width),
+                dtype=np.uint8,
+                buffer=sample.data,
+                strides=(sample.row_stride_bytes, 1),
+            ).copy()
+            self.recording.log(entity_path, rr.SegmentationImage(confidence_hw))
+
     def log_frame(self, frame: AssociatedFrame) -> None:
         """Log one associated, video-only, or pose-only capture.
 
@@ -172,7 +239,10 @@ class VideoLogger:
                 camera="arkit-rgb" if frame.pose is not None else "ultrawide",
             )
 
-    def _set_time(self, sample: VideoSampleEvent | PoseSampleEvent) -> float:
+    def _set_time(
+        self,
+        sample: VideoSampleEvent | PoseSampleEvent | ImuSampleEvent | DepthSampleEvent | ConfidenceSampleEvent,
+    ) -> float:
         """Set the normalized per-node source-timestamp timeline."""
         base_timestamp_ns: int = self._base_timestamp_ns_by_node.setdefault(
             sample.node_id,

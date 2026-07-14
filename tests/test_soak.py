@@ -22,7 +22,7 @@ finally:
 def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
     """Build the status fields used by cycle validation."""
     return CoordinatorStatus(
-        schema_version=2,
+        schema_version=3,
         state="streaming",
         session_id=session_id,
         node_id="phone-1",
@@ -42,6 +42,10 @@ def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
         auto_start=True,
         written_at=1.0,
         streams={},
+        capabilities={},
+        applied_configuration={},
+        thermal_state="unspecified",
+        battery_level=-1.0,
     )
 
 

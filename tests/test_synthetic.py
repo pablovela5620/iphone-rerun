@@ -1,7 +1,8 @@
 """Tests for the synthetic Annex-B H.264 source."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 import pytest
 
@@ -12,7 +13,7 @@ from iphone_rerun.synthetic import (
     generate_h264_samples,
 )
 from iphone_rerun.synthetic_client import SyntheticNode
-from iphone_rerun.v1 import control_pb2
+from iphone_rerun.v1 import control_pb2, video_pb2
 
 
 def test_generated_video_is_timed_annex_b_with_self_describing_keyframes() -> None:
@@ -125,5 +126,113 @@ async def test_streaming_node_without_advancing_samples_becomes_stalled() -> Non
     await wait_until(lambda: server.health.sample_count >= 1)
     await asyncio.sleep(2.1)
     assert server.health.state == "stalled"
+    await node.close()
+    await server.stop()
+
+
+@pytest.mark.anyio
+async def test_synthetic_full_multimodal_lifecycle_over_loopback() -> None:
+    """The default synthetic node advances every advertised V3 stream."""
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=20, duration_seconds=0.2
+    )
+    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    await server.start()
+    node: SyntheticNode = SyntheticNode(
+        port=server.port,
+        fps=100,
+        imu_rate=200,
+        samples=samples,
+    )
+    await node.start()
+    expected_streams: set[str] = {
+        "video/synthetic", "pose/arkit", "imu/motion",
+        "depth/arkit", "confidence/arkit",
+    }
+    await wait_until(
+        lambda: expected_streams.issubset(server.health.streams)
+        and all(server.health.streams[stream].sample_count > 0 for stream in expected_streams),
+        timeout=10.0,
+    )
+    assert all(server.health.capabilities[stream].supported for stream in expected_streams)
+    assert server.health.thermal_state == 1
+    assert server.health.battery_level == 1.0
+    await node.close()
+    await server.stop()
+
+
+@pytest.mark.anyio
+async def test_synthetic_capability_subset_never_emits_unadvertised_depth() -> None:
+    """A non-LiDAR synthetic capability subset creates no depth stream."""
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=20, duration_seconds=0.1
+    )
+    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    await server.start()
+    node: SyntheticNode = SyntheticNode(
+        port=server.port,
+        fps=100,
+        samples=samples,
+        loop_count=100,
+        streams="video,pose,imu",
+    )
+    await node.start()
+    await wait_until(lambda: server.health.streams.get("imu/motion") is not None)
+    assert server.health.capabilities["depth/arkit"].supported is False
+    assert "depth/arkit" not in server.health.streams
+    assert "confidence/arkit" not in server.health.streams
+    before_imu: int = server.health.streams["imu/motion"].sample_count
+    await server.request_configuration({"imu/motion": True, "depth/arkit": True})
+    await wait_until(lambda: "depth/arkit" in server.health.applied_configuration)
+    await wait_until(lambda: server.health.streams["imu/motion"].sample_count > before_imu)
+    assert server.health.applied_configuration["depth/arkit"].enabled is False
+    assert server.health.applied_configuration["depth/arkit"].detail
+    await node.close()
+    await server.stop()
+
+
+@pytest.mark.anyio
+async def test_synthetic_imu_advances_while_video_rpc_is_backpressured() -> None:
+    """The independent IMU sender does not wait for video RPC completion."""
+
+    class BackpressuredVideoServer(CoordinatorServer):
+        """Coordinator that deliberately withholds the video stream response."""
+
+        def __init__(self) -> None:
+            super().__init__(host="127.0.0.1", port=0)
+            self.video_started: asyncio.Event = asyncio.Event()
+            self.release_video: asyncio.Event = asyncio.Event()
+
+        async def StreamVideo(
+            self,
+            request_iterator: AsyncIterator[video_pb2.VideoSample],
+            context: Any,
+        ) -> video_pb2.VideoStreamSummary:
+            """Hold video before consumption while other RPCs remain runnable."""
+            self.video_started.set()
+            await self.release_video.wait()
+            return await super().StreamVideo(request_iterator, context)
+
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=20, duration_seconds=0.2
+    )
+    server: BackpressuredVideoServer = BackpressuredVideoServer()
+    await server.start()
+    node: SyntheticNode = SyntheticNode(
+        port=server.port,
+        fps=20,
+        imu_rate=100,
+        loop_count=5,
+        samples=samples,
+        streams="video,imu",
+    )
+    await node.start()
+    await asyncio.wait_for(server.video_started.wait(), timeout=5.0)
+    await wait_until(
+        lambda: server.health.streams.get("imu/motion") is not None
+        and server.health.streams["imu/motion"].sample_count >= 5,
+    )
+    assert server.health.sample_count == 0
+    server.release_video.set()
     await node.close()
     await server.stop()

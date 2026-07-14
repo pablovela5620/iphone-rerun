@@ -1,4 +1,4 @@
-"""Behavioral tests for the V1 gRPC coordinator."""
+"""Behavioral tests for the V3 gRPC coordinator."""
 
 import asyncio
 import time
@@ -11,10 +11,19 @@ import pytest
 
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.server import CoordinatorServer
-from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import (
+    ConfidenceSampleEvent,
+    DepthSampleEvent,
+    ImuSampleEvent,
+    PoseSampleEvent,
+    VideoSampleEvent,
+)
 from iphone_rerun.v1 import (
+    capability_pb2,
     common_pb2,
     control_pb2,
+    depth_pb2,
+    imu_pb2,
     pose_pb2,
     service_pb2_grpc,
     video_pb2,
@@ -42,10 +51,19 @@ async def live_control(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_2,
+                protocol_version=control_pb2.PROTOCOL_VERSION_3,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
+                capabilities=capability_pb2.NodeCapabilities(
+                    streams=[
+                        capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
+                        for stream_id in (
+                            "video/rear", "pose/arkit", "imu/motion",
+                            "depth/arkit", "confidence/arkit",
+                        )
+                    ]
+                ),
             )
         )
         await finished.wait()
@@ -122,6 +140,26 @@ def pose_sample(
     )
 
 
+def sample_identity(
+    session_id: str,
+    stream_id: str,
+    sequence: int = 1,
+    epoch: int = 1,
+    capture_id: int | None = None,
+) -> common_pb2.SampleIdentity:
+    """Build a complete identity for a V3 sensor stream."""
+    return common_pb2.SampleIdentity(
+        node_id="phone-1",
+        stream_id=stream_id,
+        session_id=session_id,
+        stream_epoch=epoch,
+        sequence=sequence,
+        capture_id=sequence if capture_id is None else capture_id,
+        source_timestamp_ns=1_000_000_000 + sequence,
+        clock_domain_id="mach_absolute",
+    )
+
+
 @pytest.mark.anyio
 async def test_video_without_live_control_is_rejected(
     coordinator: CoordinatorServer,
@@ -195,7 +233,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_2,
+                protocol_version=control_pb2.PROTOCOL_VERSION_3,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -207,7 +245,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
-    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_2
+    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_3
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.node_id == "phone-1"
@@ -234,7 +272,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_3,
                     node_id=node_id,
                 )
             )
@@ -312,7 +350,7 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_2,
+                protocol_version=control_pb2.PROTOCOL_VERSION_3,
                 node_id=node_id,
             )
         )
@@ -349,7 +387,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_2,
+                protocol_version=control_pb2.PROTOCOL_VERSION_3,
                 node_id="phone-1",
             )
         )
@@ -380,7 +418,7 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "99" in raised.value.details()
-    assert str(control_pb2.PROTOCOL_VERSION_2) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_3) in raised.value.details()
 
 
 @pytest.mark.anyio
@@ -648,3 +686,127 @@ async def test_slow_sample_consumer_is_serial_and_backpressured(
     assert summary.received_count == 50
     assert sequences == list(range(1, 51))
     assert maximum_active_callbacks == 1
+
+
+@pytest.mark.anyio
+async def test_v3_multimodal_streams_use_shared_identity_admission(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """IMU, depth, and confidence reject replayed identities like video and pose."""
+    imu_events: list[ImuSampleEvent] = []
+    depth_events: list[DepthSampleEvent] = []
+    confidence_events: list[ConfidenceSampleEvent] = []
+    coordinator._on_imu = imu_events.append
+    coordinator._on_depth = depth_events.append
+    coordinator._on_confidence = confidence_events.append
+
+    async def imu_samples() -> AsyncIterator[imu_pb2.ImuSample]:
+        for sequence in (1, 1, 3):
+            yield imu_pb2.ImuSample(
+                identity=sample_identity(coordinator.session_id, "imu/motion", sequence),
+                accel_x=1.0,
+                gyro_z=2.0,
+            )
+
+    async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
+        yield depth_pb2.DepthSample(
+            identity=sample_identity(coordinator.session_id, "depth/arkit", capture_id=7),
+            width=2,
+            height=1,
+            row_stride_bytes=4,
+            encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+            unit_scale=0.001,
+            data=b"\xe8\x03\x00\x00",
+        )
+
+    async def confidence_samples() -> AsyncIterator[depth_pb2.ConfidenceSample]:
+        yield depth_pb2.ConfidenceSample(
+            identity=sample_identity(coordinator.session_id, "confidence/arkit", capture_id=7),
+            width=2,
+            height=1,
+            row_stride_bytes=2,
+            data=b"\x02\x00",
+        )
+
+    async with live_control(coordinator_stub):
+        imu_summary: imu_pb2.ImuStreamSummary = await coordinator_stub.StreamImu(imu_samples())
+        depth_summary: depth_pb2.DepthStreamSummary = await coordinator_stub.StreamDepth(depth_samples())
+        confidence_summary: depth_pb2.ConfidenceStreamSummary = await coordinator_stub.StreamConfidence(confidence_samples())
+
+    assert imu_summary.received_count == 2
+    assert depth_summary.received_count == 1
+    assert confidence_summary.received_count == 1
+    assert [event.sequence for event in imu_events] == [1, 3]
+    assert depth_events[0].capture_id == confidence_events[0].capture_id == 7
+    assert coordinator.health.streams["imu/motion"].observed_drops == 2
+
+
+@pytest.mark.anyio
+async def test_configuration_ack_is_token_gated_and_truthful(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Only the matching live configuration command can update health."""
+    call: Any = coordinator_stub.Control()
+    await call.write(
+        control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                node_id="phone-1",
+                capabilities=capability_pb2.NodeCapabilities(
+                    streams=[
+                        capability_pb2.StreamCapability(stream_id="video/arkit", supported=True),
+                        capability_pb2.StreamCapability(
+                            stream_id="depth/arkit",
+                            supported=False,
+                            detail="no LiDAR/sceneDepth on this device",
+                        ),
+                    ]
+                ),
+            )
+        )
+    )
+    await call.read()
+    await call.read()
+    command_id: str = await coordinator.request_configuration(
+        {"video/arkit": True, "depth/arkit": True}
+    )
+    configure_message: control_pb2.CoordinatorMessage = await call.read()
+    assert configure_message.configure.command_id == command_id
+    await call.write(
+        control_pb2.NodeMessage(
+            configure_ack=control_pb2.ConfigureAck(
+                command_id="unrelated",
+                applied=capability_pb2.AppliedConfiguration(
+                    streams=[capability_pb2.AppliedStreamConfig(stream_id="depth/arkit", enabled=True, supported=True)]
+                ),
+            )
+        )
+    )
+    await asyncio.sleep(0.01)
+    assert coordinator.health.applied_configuration == {}
+    await call.write(
+        control_pb2.NodeMessage(
+            configure_ack=control_pb2.ConfigureAck(
+                command_id=command_id,
+                applied=capability_pb2.AppliedConfiguration(
+                    streams=[
+                        capability_pb2.AppliedStreamConfig(stream_id="video/arkit", enabled=True, supported=True),
+                        capability_pb2.AppliedStreamConfig(
+                            stream_id="depth/arkit",
+                            enabled=False,
+                            supported=False,
+                            detail="no LiDAR/sceneDepth on this device",
+                        ),
+                    ]
+                ),
+            )
+        )
+    )
+    await asyncio.sleep(0.01)
+    health = coordinator.health
+    assert health.capabilities["depth/arkit"].supported is False
+    assert health.applied_configuration["depth/arkit"].enabled is False
+    assert health.applied_configuration["video/arkit"].enabled is True
+    call.cancel()

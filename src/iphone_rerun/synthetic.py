@@ -92,6 +92,29 @@ def _render_frame(width: int, height: int, frame_index: int) -> np.ndarray:
     return rgb_hwc
 
 
+def generate_synthetic_depth(width: int, height: int, frame_index: int) -> np.ndarray:
+    """Generate a deterministic animated radial depth image in meters.
+
+    Args:
+        width: Image width in pixels.
+        height: Image height in pixels.
+        frame_index: Zero-based animation frame number.
+
+    Returns:
+        Float32 meters image with shape ``(height, width)``.
+
+    Raises:
+        ValueError: If either image dimension is non-positive.
+    """
+    if width <= 0 or height <= 0:
+        raise ValueError("depth dimensions must be positive")
+    x_w: np.ndarray = np.linspace(-1.0, 1.0, width, dtype=np.float32)[None, :]
+    y_h: np.ndarray = np.linspace(-1.0, 1.0, height, dtype=np.float32)[:, None]
+    phase: float = frame_index * 0.05
+    depth_hw: np.ndarray = 0.5 + np.sqrt(x_w * x_w + y_h * y_h) + phase
+    return depth_hw.astype(np.float32)
+
+
 def generate_h264_samples(
     width: int = 1280,
     height: int = 720,

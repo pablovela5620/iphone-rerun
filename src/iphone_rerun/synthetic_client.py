@@ -1,4 +1,4 @@
-"""Synthetic V1 gRPC sensor node for lifecycle and soak testing."""
+"""Synthetic V3 gRPC sensor node for lifecycle and soak testing."""
 
 import asyncio
 import time
@@ -6,18 +6,30 @@ from collections.abc import AsyncIterator
 from typing import Any, Final
 
 import grpc
+import numpy as np
 import tyro
 
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT
-from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
-from iphone_rerun.v1 import common_pb2, control_pb2, service_pb2_grpc, video_pb2
+from iphone_rerun.depth import encode_depth_meters
+from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples, generate_synthetic_depth
+from iphone_rerun.v1 import (
+    capability_pb2,
+    common_pb2,
+    control_pb2,
+    depth_pb2,
+    imu_pb2,
+    pose_pb2,
+    service_pb2_grpc,
+    video_pb2,
+)
 
 NODE_ID: Final[str] = "synthetic-cam"
 STREAM_ID: Final[str] = "video/synthetic"
+ALL_STREAMS: Final[tuple[str, ...]] = ("video", "pose", "imu", "depth", "confidence")
 
 
 class SyntheticNode:
-    """Importable synthetic sensor implementing the complete V1 lifecycle."""
+    """Importable synthetic sensor implementing the complete V3 lifecycle."""
 
     def __init__(
         self,
@@ -27,6 +39,8 @@ class SyntheticNode:
         fps: int = 30,
         reconnect: int = 0,
         samples: list[SyntheticSample] | None = None,
+        streams: str = "video,pose,imu,depth,confidence",
+        imu_rate: int = 100,
     ) -> None:
         """Configure an unstarted node.
 
@@ -37,11 +51,13 @@ class SyntheticNode:
             fps: Generation and send pacing rate.
             reconnect: Automatic disconnect/reconnect cycles after a completed send.
             samples: Optional pre-generated sequence for fast integration tests.
+            streams: Comma-separated supported synthetic stream names.
+            imu_rate: Synthetic IMU samples per second.
 
         Raises:
             ValueError: If counts or frame rate are invalid.
         """
-        if loop_count <= 0 or fps <= 0 or reconnect < 0:
+        if loop_count <= 0 or fps <= 0 or reconnect < 0 or imu_rate <= 0:
             raise ValueError("loop_count and fps must be positive; reconnect must be nonnegative")
         self.host: str = host
         self.port: int = port
@@ -49,6 +65,12 @@ class SyntheticNode:
         self.fps: int = fps
         self.reconnect: int = reconnect
         self.samples: list[SyntheticSample] = samples or generate_h264_samples(fps=fps)
+        self.streams: set[str] = {stream.strip() for stream in streams.split(",") if stream.strip()}
+        unknown_streams: set[str] = self.streams.difference(ALL_STREAMS)
+        if unknown_streams:
+            raise ValueError(f"unknown synthetic streams: {sorted(unknown_streams)}")
+        self.imu_rate: int = imu_rate
+        self.enabled_streams: set[str] = set(self.streams)
         self.session_id: str = ""
         self.stream_epoch: int = 0
         self.sent_count: int = 0
@@ -56,6 +78,8 @@ class SyntheticNode:
         self.max_active_senders: int = 0
         self._active_senders: int = 0
         self._sender_task: asyncio.Task[None] | None = None
+        self._sender_tasks: dict[str, asyncio.Task[None]] = {}
+        self._streaming: bool = False
         self._run_task: asyncio.Task[None] | None = None
         self._closing: asyncio.Event = asyncio.Event()
         self._ready: asyncio.Event = asyncio.Event()
@@ -113,10 +137,20 @@ class SyntheticNode:
         await request_queue.put(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_3,
                     node_id=NODE_ID,
                     model="synthetic",
                     camera="pattern",
+                    capabilities=capability_pb2.NodeCapabilities(
+                        streams=[
+                            capability_pb2.StreamCapability(
+                                stream_id=self._protocol_stream_id(stream),
+                                supported=stream in self.streams,
+                                detail=("synthetic" if stream in self.streams else "disabled by --streams"),
+                            )
+                            for stream in ALL_STREAMS
+                        ]
+                    ),
                 )
             )
         )
@@ -131,6 +165,8 @@ class SyntheticNode:
                     await self._send_status(control_pb2.NODE_STATE_READY)
                 elif response_type == "command":
                     await self._handle_command(response.command, stub, connection_index)
+                elif response_type == "configure":
+                    await self._handle_configure(response.configure, stub, connection_index)
         finally:
             await self._stop_sender()
             await request_queue.put(None)
@@ -156,11 +192,10 @@ class SyntheticNode:
     ) -> None:
         """Apply and acknowledge an idempotent START or STOP."""
         if command.type == control_pb2.COMMAND_TYPE_START:
-            if self._sender_task is None or self._sender_task.done():
+            if not self._streaming:
                 self.stream_epoch += 1
-                self._sender_task = asyncio.create_task(
-                    self._stream_video(stub, connection_index)
-                )
+                self._start_senders(stub, connection_index)
+                self._streaming = True
             applied_state: int = control_pb2.NODE_STATE_STREAMING
         elif command.type == control_pb2.COMMAND_TYPE_STOP:
             await self._stop_sender()
@@ -179,6 +214,57 @@ class SyntheticNode:
         )
         await self._send_status(applied_state)
 
+    async def _handle_configure(
+        self,
+        configure: control_pb2.Configure,
+        stub: service_pb2_grpc.CoordinatorServiceStub,
+        connection_index: int,
+    ) -> None:
+        """Apply a fixed V3 configuration truthfully and acknowledge it."""
+        requested: dict[str, bool] = {
+            self._short_stream_name(stream.stream_id): stream.enabled
+            for stream in configure.request.streams
+        }
+        previous_enabled: set[str] = set(self.enabled_streams)
+        self.enabled_streams = {
+            stream for stream in self.streams if requested.get(stream, stream in self.enabled_streams)
+        }
+        if self._streaming and self.enabled_streams != previous_enabled:
+            await self._stop_sender()
+            self.stream_epoch += 1
+            self._start_senders(stub, connection_index)
+            self._streaming = True
+        applied: capability_pb2.AppliedConfiguration = self._applied_configuration()
+        await self._send_node_message(
+            control_pb2.NodeMessage(
+                configure_ack=control_pb2.ConfigureAck(
+                    command_id=configure.command_id,
+                    applied=applied,
+                )
+            )
+        )
+        await self._send_status(
+            control_pb2.NODE_STATE_STREAMING if self._streaming else control_pb2.NODE_STATE_READY
+        )
+
+    def _applied_configuration(self) -> capability_pb2.AppliedConfiguration:
+        """Build the complete truthful synthetic applied configuration."""
+        return capability_pb2.AppliedConfiguration(
+            streams=[
+                capability_pb2.AppliedStreamConfig(
+                    stream_id=self._protocol_stream_id(stream),
+                    enabled=stream in self.enabled_streams,
+                    supported=stream in self.streams,
+                    detail=(
+                        "synthetic"
+                        if stream in self.streams
+                        else "disabled by --streams"
+                    ),
+                )
+                for stream in ALL_STREAMS
+            ]
+        )
+
     async def _send_status(self, state: int) -> None:
         """Send a current node health snapshot."""
         await self._send_node_message(
@@ -190,6 +276,20 @@ class SyntheticNode:
                     local_drops=0,
                     last_capture_to_send_ns=0,
                     last_error="",
+                    streams=[
+                        capability_pb2.StreamTelemetry(
+                            stream_id=self._protocol_stream_id(stream),
+                            stream_epoch=self.stream_epoch,
+                            last_sequence=self.sent_count,
+                            local_drops=0,
+                            queue_depth=0,
+                            rate_hz=float(self.imu_rate if stream == "imu" else self.fps),
+                        )
+                        for stream in sorted(self.enabled_streams)
+                    ],
+                    thermal_state=capability_pb2.THERMAL_STATE_NOMINAL,
+                    battery_level=1.0,
+                    applied_configuration=self._applied_configuration(),
                 )
             )
         )
@@ -204,10 +304,58 @@ class SyntheticNode:
         """Cancel the sole active sample sender, if any."""
         sender_task: asyncio.Task[None] | None = self._sender_task
         self._sender_task = None
-        if sender_task is not None and not sender_task.done():
-            sender_task.cancel()
-        if sender_task is not None:
-            await asyncio.gather(sender_task, return_exceptions=True)
+        tasks: list[asyncio.Task[None]] = list(self._sender_tasks.values())
+        self._sender_tasks.clear()
+        if sender_task is not None and sender_task not in tasks:
+            tasks.append(sender_task)
+        task: asyncio.Task[None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._streaming = False
+
+    def _start_senders(
+        self,
+        stub: service_pb2_grpc.CoordinatorServiceStub,
+        connection_index: int,
+    ) -> None:
+        """Start one independent task for every enabled synthetic stream."""
+        senders = {
+            "video": lambda: self._stream_video(stub, connection_index),
+            "pose": lambda: self._stream_poses(stub),
+            "imu": lambda: self._stream_imu(stub),
+            "depth": lambda: self._stream_depth(stub),
+            "confidence": lambda: self._stream_confidence(stub),
+        }
+        stream: str
+        for stream in sorted(self.enabled_streams):
+            self._sender_tasks[stream] = asyncio.create_task(senders[stream]())
+        self._sender_task = self._sender_tasks.get("video")
+
+    @staticmethod
+    def _protocol_stream_id(stream: str) -> str:
+        """Map a CLI stream name to its fixed protocol identifier."""
+        return {
+            "video": STREAM_ID,
+            "pose": "pose/arkit",
+            "imu": "imu/motion",
+            "depth": "depth/arkit",
+            "confidence": "confidence/arkit",
+        }[stream]
+
+    @staticmethod
+    def _short_stream_name(stream_id: str) -> str:
+        """Map a fixed protocol identifier to its CLI stream name."""
+        return {
+            STREAM_ID: "video",
+            "video/arkit": "video",
+            "pose/arkit": "pose",
+            "imu/motion": "imu",
+            "depth/arkit": "depth",
+            "confidence/arkit": "confidence",
+        }.get(stream_id, stream_id)
 
     async def _stream_video(
         self,
@@ -259,6 +407,130 @@ class SyntheticNode:
         finally:
             self._active_senders -= 1
 
+    async def _stream_poses(self, stub: service_pb2_grpc.CoordinatorServiceStub) -> None:
+        """Stream deterministic camera poses independently from video transport."""
+        epoch: int = self.stream_epoch
+
+        async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+            sequence: int = 0
+            started_at: float = time.monotonic()
+            for _loop_index in range(self.loop_count):
+                for _sample in self.samples:
+                    sequence += 1
+                    await self._pace(started_at, sequence, self.fps)
+                    yield pose_pb2.PoseSample(
+                        identity=self._identity("pose/arkit", epoch, sequence),
+                        pose=pose_pb2.CameraPose(
+                            translation_x=sequence * 0.01,
+                            quaternion_w=1.0,
+                        ),
+                        intrinsics=pose_pb2.CameraIntrinsics(
+                            fx=150.0, fy=150.0, cx=80.0, cy=48.0,
+                            width=160, height=96,
+                        ),
+                    )
+
+        await stub.StreamPoses(samples())
+
+    async def _stream_imu(self, stub: service_pb2_grpc.CoordinatorServiceStub) -> None:
+        """Stream IMU from a task independent of every image sender."""
+        epoch: int = self.stream_epoch
+        sample_count: int = max(1, round(len(self.samples) * self.loop_count * self.imu_rate / self.fps))
+
+        async def samples() -> AsyncIterator[imu_pb2.ImuSample]:
+            started_at: float = time.monotonic()
+            sequence: int
+            for sequence in range(1, sample_count + 1):
+                await self._pace(started_at, sequence, self.imu_rate)
+                phase: float = sequence / self.imu_rate
+                yield imu_pb2.ImuSample(
+                    identity=self._identity("imu/motion", epoch, sequence),
+                    accel_x=phase,
+                    accel_y=phase * 2.0,
+                    accel_z=1.0,
+                    gyro_x=phase * 0.1,
+                    gyro_y=phase * 0.2,
+                    gyro_z=phase * 0.3,
+                )
+
+        await stub.StreamImu(samples())
+
+    async def _stream_depth(self, stub: service_pb2_grpc.CoordinatorServiceStub) -> None:
+        """Stream deterministic uint16 millimeter depth images."""
+        epoch: int = self.stream_epoch
+
+        async def samples() -> AsyncIterator[depth_pb2.DepthSample]:
+            sequence: int = 0
+            started_at: float = time.monotonic()
+            for _loop_index in range(self.loop_count):
+                for _sample in self.samples:
+                    sequence += 1
+                    await self._pace(started_at, sequence, self.fps)
+                    depth_hw: np.ndarray = generate_synthetic_depth(16, 12, sequence)
+                    yield depth_pb2.DepthSample(
+                        identity=self._identity("depth/arkit", epoch, sequence),
+                        width=16,
+                        height=12,
+                        row_stride_bytes=32,
+                        encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+                        unit_scale=0.001,
+                        invalid_value=0,
+                        data=encode_depth_meters(depth_hw),
+                    )
+
+        await stub.StreamDepth(samples())
+
+    async def _stream_confidence(
+        self,
+        stub: service_pb2_grpc.CoordinatorServiceStub,
+    ) -> None:
+        """Stream deterministic categorical confidence matching depth captures."""
+        epoch: int = self.stream_epoch
+
+        async def samples() -> AsyncIterator[depth_pb2.ConfidenceSample]:
+            sequence: int = 0
+            started_at: float = time.monotonic()
+            for _loop_index in range(self.loop_count):
+                for _sample in self.samples:
+                    sequence += 1
+                    await self._pace(started_at, sequence, self.fps)
+                    pattern: bytes = bytes((index + sequence) % 3 for index in range(16 * 12))
+                    yield depth_pb2.ConfidenceSample(
+                        identity=self._identity("confidence/arkit", epoch, sequence),
+                        width=16,
+                        height=12,
+                        row_stride_bytes=16,
+                        data=pattern,
+                    )
+
+        await stub.StreamConfidence(samples())
+
+    def _identity(
+        self,
+        stream_id: str,
+        epoch: int,
+        sequence: int,
+    ) -> common_pb2.SampleIdentity:
+        """Build one complete synthetic V3 identity."""
+        return common_pb2.SampleIdentity(
+            node_id=NODE_ID,
+            stream_id=stream_id,
+            session_id=self.session_id,
+            stream_epoch=epoch,
+            sequence=sequence,
+            capture_id=sequence,
+            source_timestamp_ns=time.monotonic_ns(),
+            clock_domain_id="python_monotonic",
+        )
+
+    @staticmethod
+    async def _pace(started_at: float, sequence: int, rate_hz: int) -> None:
+        """Pace one sequence number against a monotonic start time."""
+        target: float = started_at + (sequence - 1) / rate_hz
+        delay: float = target - time.monotonic()
+        if delay > 0.0:
+            await asyncio.sleep(delay)
+
 
 async def _run_cli_node(
     host: str,
@@ -266,6 +538,8 @@ async def _run_cli_node(
     loop_count: int,
     fps: int,
     reconnect: int,
+    streams: str,
+    imu_rate: int,
 ) -> None:
     """Run one CLI node until interrupted."""
     node: SyntheticNode = SyntheticNode(
@@ -274,6 +548,8 @@ async def _run_cli_node(
         loop_count=loop_count,
         fps=fps,
         reconnect=reconnect,
+        streams=streams,
+        imu_rate=imu_rate,
     )
     print(f"Connecting synthetic node to {host}:{port}", flush=True)
     try:
@@ -288,9 +564,11 @@ def main(
     loop_count: int = 1,
     fps: int = 30,
     reconnect: int = 0,
+    streams: str = "video,pose,imu,depth,confidence",
+    imu_rate: int = 100,
 ) -> None:
     """Run the synthetic gRPC node from the command line."""
-    asyncio.run(_run_cli_node(host, port, loop_count, fps, reconnect))
+    asyncio.run(_run_cli_node(host, port, loop_count, fps, reconnect, streams, imu_rate))
 
 
 if __name__ == "__main__":

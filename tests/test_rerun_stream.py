@@ -1,14 +1,34 @@
 """Tests for mapping coordinator domain events into one Rerun recording."""
 
 from threading import Lock
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 import rerun as rr
 
 from iphone_rerun.rerun_stream import VideoLogger
-from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import (
+    AssociatedFrame,
+    ConfidenceSampleEvent,
+    DepthSampleEvent,
+    ImuSampleEvent,
+    PoseSampleEvent,
+    VideoSampleEvent,
+)
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
+
+
+class SampleCommon(TypedDict):
+    """Shared typed identity fields for multimodal logger tests."""
+
+    node_id: str
+    session_id: str
+    stream_epoch: int
+    sequence: int
+    capture_id: int
+    source_timestamp_ns: int
+    clock_domain_id: str
+    receive_monotonic: float
 
 
 def event(sample: SyntheticSample, epoch: int, timestamp_ns: int) -> VideoSampleEvent:
@@ -93,6 +113,66 @@ def fake_logger(
         trajectory_capacity=trajectory_capacity,
     )
     return logger, recording
+
+
+def test_imu_depth_and_confidence_map_to_v3_entity_paths() -> None:
+    """Multimodal domain events use the specified scalar and camera paths."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    common: SampleCommon = dict(
+        node_id="phone", session_id="session", stream_epoch=1, sequence=1,
+        capture_id=1, source_timestamp_ns=1, clock_domain_id="mach_absolute",
+        receive_monotonic=1.0,
+    )
+    logger.log_imu(
+        ImuSampleEvent(
+            **common, stream_id="imu/motion",
+            acceleration_xyz=(1.0, 2.0, 3.0),
+            angular_velocity_xyz=(4.0, 5.0, 6.0),
+        )
+    )
+    logger.log_depth(
+        DepthSampleEvent(
+            **common, stream_id="depth/arkit", width=2, height=1,
+            row_stride_bytes=4, unit_scale=0.001, invalid_value=0,
+            data=b"\xe8\x03\x00\x00",
+        ),
+        associated_with_pose=True,
+    )
+    logger.log_confidence(
+        ConfidenceSampleEvent(
+            **common, stream_id="confidence/arkit", width=2, height=1,
+            row_stride_bytes=2, data=b"\x00\x02",
+        ),
+        associated_with_depth=True,
+    )
+
+    paths: list[str] = [path for path, _archetype, _static in recording.logs]
+    assert paths[:6] == [
+        "imu/accel/x", "imu/accel/y", "imu/accel/z",
+        "imu/gyro/x", "imu/gyro/y", "imu/gyro/z",
+    ]
+    assert "phone/world/camera/pinhole/depth" in paths
+    assert "phone/world/camera/pinhole/confidence" in paths
+
+
+def test_unassociated_depth_uses_standalone_node_path() -> None:
+    """Depth without an exact pose association remains outside the camera tree."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.log_depth(
+        DepthSampleEvent(
+            node_id="phone", stream_id="depth/arkit", session_id="session",
+            stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
+            clock_domain_id="mach_absolute", receive_monotonic=1.0,
+            width=1, height=1, row_stride_bytes=2, unit_scale=0.001,
+            invalid_value=0, data=b"\xe8\x03",
+        ),
+        associated_with_pose=False,
+    )
+    assert recording.logs[0][0] == "depth/phone"
 
 
 def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:

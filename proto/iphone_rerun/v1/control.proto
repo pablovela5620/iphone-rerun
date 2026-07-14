@@ -9,14 +9,19 @@ syntax = "proto3";
 
 package iphone_rerun.v1;
 
+import "iphone_rerun/v1/capability.proto";
+
 // The single supported protocol version, carried in NodeHello and Welcome.
 // Bump in lockstep on both sides; there is no capability negotiation.
 // (An enum so the value lives in generated code for both languages.)
 // Version 2 added the StreamPoses RPC and pose association semantics.
+// Version 3 added capabilities, requested/applied configuration, IMU, and
+// optional depth/confidence streams.
 enum ProtocolVersion {
   PROTOCOL_VERSION_UNSPECIFIED = 0;
   PROTOCOL_VERSION_1 = 1;
   PROTOCOL_VERSION_2 = 2;
+  PROTOCOL_VERSION_3 = 3;
 }
 
 // Node lifecycle states as reported by the node itself. The coordinator
@@ -41,6 +46,9 @@ message NodeHello {
   string model = 3;
   // Capture source description for display, e.g. "rear-ultra-wide".
   string camera = 4;
+  // Runtime-detected stream capabilities (V3+). Truthful hardware state,
+  // never a hard-coded model list.
+  NodeCapabilities capabilities = 5;
 }
 
 // Coordinator's handshake reply accepting the node.
@@ -93,6 +101,28 @@ message NodeStatus {
   int64 last_capture_to_send_ns = 5;
   // Most recent capture/encoder error, empty when healthy.
   string last_error = 6;
+  // Per-stream health detail (V3+): one entry per active stream.
+  repeated StreamTelemetry streams = 7;
+  // Device thermal pressure (V3+).
+  ThermalState thermal_state = 8;
+  // Battery level in [0, 1], or -1 when unknown (V3+).
+  float battery_level = 9;
+  // Truthful post-application configuration (V3+), refreshed whenever it
+  // changes.
+  AppliedConfiguration applied_configuration = 10;
+}
+
+// Coordinator -> node stream configuration request (V3+). Idempotent; the
+// node answers with ConfigureAck carrying the full truthful applied state.
+message Configure {
+  // Unique id echoed by the matching ConfigureAck.
+  string command_id = 1;
+  ConfigurationRequest request = 2;
+}
+
+message ConfigureAck {
+  string command_id = 1;
+  AppliedConfiguration applied = 2;
 }
 
 message NodeMessage {
@@ -100,6 +130,7 @@ message NodeMessage {
     NodeHello hello = 1;
     CommandAck ack = 2;
     NodeStatus status = 3;
+    ConfigureAck configure_ack = 4;
   }
 }
 
@@ -107,5 +138,6 @@ message CoordinatorMessage {
   oneof msg {
     Welcome welcome = 1;
     Command command = 2;
+    Configure configure = 3;
   }
 }

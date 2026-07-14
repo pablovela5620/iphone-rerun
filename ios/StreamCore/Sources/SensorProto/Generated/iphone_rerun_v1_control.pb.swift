@@ -31,11 +31,14 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
 /// Bump in lockstep on both sides; there is no capability negotiation.
 /// (An enum so the value lives in generated code for both languages.)
 /// Version 2 added the StreamPoses RPC and pose association semantics.
+/// Version 3 added capabilities, requested/applied configuration, IMU, and
+/// optional depth/confidence streams.
 public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
   case protocolVersion1 // = 1
   case protocolVersion2 // = 2
+  case protocolVersion3 // = 3
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -47,6 +50,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case 0: self = .unspecified
     case 1: self = .protocolVersion1
     case 2: self = .protocolVersion2
+    case 3: self = .protocolVersion3
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -56,6 +60,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case .unspecified: return 0
     case .protocolVersion1: return 1
     case .protocolVersion2: return 2
+    case .protocolVersion3: return 3
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -65,6 +70,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     .unspecified,
     .protocolVersion1,
     .protocolVersion2,
+    .protocolVersion3,
   ]
 
 }
@@ -178,9 +184,22 @@ public nonisolated struct IphoneRerun_V1_NodeHello: Sendable {
   /// Capture source description for display, e.g. "rear-ultra-wide".
   public var camera: String = String()
 
+  /// Runtime-detected stream capabilities (V3+). Truthful hardware state,
+  /// never a hard-coded model list.
+  public var capabilities: IphoneRerun_V1_NodeCapabilities {
+    get {_capabilities ?? IphoneRerun_V1_NodeCapabilities()}
+    set {_capabilities = newValue}
+  }
+  /// Returns true if `capabilities` has been explicitly set.
+  public var hasCapabilities: Bool {self._capabilities != nil}
+  /// Clears the value of `capabilities`. Subsequent reads from it will return its default value.
+  public mutating func clearCapabilities() {self._capabilities = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _capabilities: IphoneRerun_V1_NodeCapabilities? = nil
 }
 
 /// Coordinator's handshake reply accepting the node.
@@ -262,9 +281,80 @@ public nonisolated struct IphoneRerun_V1_NodeStatus: Sendable {
   /// Most recent capture/encoder error, empty when healthy.
   public var lastError: String = String()
 
+  /// Per-stream health detail (V3+): one entry per active stream.
+  public var streams: [IphoneRerun_V1_StreamTelemetry] = []
+
+  /// Device thermal pressure (V3+).
+  public var thermalState: IphoneRerun_V1_ThermalState = .unspecified
+
+  /// Battery level in [0, 1], or -1 when unknown (V3+).
+  public var batteryLevel: Float = 0
+
+  /// Truthful post-application configuration (V3+), refreshed whenever it
+  /// changes.
+  public var appliedConfiguration: IphoneRerun_V1_AppliedConfiguration {
+    get {_appliedConfiguration ?? IphoneRerun_V1_AppliedConfiguration()}
+    set {_appliedConfiguration = newValue}
+  }
+  /// Returns true if `appliedConfiguration` has been explicitly set.
+  public var hasAppliedConfiguration: Bool {self._appliedConfiguration != nil}
+  /// Clears the value of `appliedConfiguration`. Subsequent reads from it will return its default value.
+  public mutating func clearAppliedConfiguration() {self._appliedConfiguration = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _appliedConfiguration: IphoneRerun_V1_AppliedConfiguration? = nil
+}
+
+/// Coordinator -> node stream configuration request (V3+). Idempotent; the
+/// node answers with ConfigureAck carrying the full truthful applied state.
+public nonisolated struct IphoneRerun_V1_Configure: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Unique id echoed by the matching ConfigureAck.
+  public var commandID: String = String()
+
+  public var request: IphoneRerun_V1_ConfigurationRequest {
+    get {_request ?? IphoneRerun_V1_ConfigurationRequest()}
+    set {_request = newValue}
+  }
+  /// Returns true if `request` has been explicitly set.
+  public var hasRequest: Bool {self._request != nil}
+  /// Clears the value of `request`. Subsequent reads from it will return its default value.
+  public mutating func clearRequest() {self._request = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _request: IphoneRerun_V1_ConfigurationRequest? = nil
+}
+
+public nonisolated struct IphoneRerun_V1_ConfigureAck: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var commandID: String = String()
+
+  public var applied: IphoneRerun_V1_AppliedConfiguration {
+    get {_applied ?? IphoneRerun_V1_AppliedConfiguration()}
+    set {_applied = newValue}
+  }
+  /// Returns true if `applied` has been explicitly set.
+  public var hasApplied: Bool {self._applied != nil}
+  /// Clears the value of `applied`. Subsequent reads from it will return its default value.
+  public mutating func clearApplied() {self._applied = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _applied: IphoneRerun_V1_AppliedConfiguration? = nil
 }
 
 public nonisolated struct IphoneRerun_V1_NodeMessage: Sendable {
@@ -298,12 +388,21 @@ public nonisolated struct IphoneRerun_V1_NodeMessage: Sendable {
     set {msg = .status(newValue)}
   }
 
+  public var configureAck: IphoneRerun_V1_ConfigureAck {
+    get {
+      if case .configureAck(let v)? = msg {return v}
+      return IphoneRerun_V1_ConfigureAck()
+    }
+    set {msg = .configureAck(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Msg: Equatable, Sendable {
     case hello(IphoneRerun_V1_NodeHello)
     case ack(IphoneRerun_V1_CommandAck)
     case status(IphoneRerun_V1_NodeStatus)
+    case configureAck(IphoneRerun_V1_ConfigureAck)
 
   }
 
@@ -333,11 +432,20 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
     set {msg = .command(newValue)}
   }
 
+  public var configure: IphoneRerun_V1_Configure {
+    get {
+      if case .configure(let v)? = msg {return v}
+      return IphoneRerun_V1_Configure()
+    }
+    set {msg = .configure(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Msg: Equatable, Sendable {
     case welcome(IphoneRerun_V1_Welcome)
     case command(IphoneRerun_V1_Command)
+    case configure(IphoneRerun_V1_Configure)
 
   }
 
@@ -349,7 +457,7 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
 nonisolated extension IphoneRerun_V1_ProtocolVersion: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0")
 }
 
 nonisolated extension IphoneRerun_V1_NodeState: SwiftProtobuf._ProtoNameProviding {
@@ -362,7 +470,7 @@ nonisolated extension IphoneRerun_V1_CommandType: SwiftProtobuf._ProtoNameProvid
 
 nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NodeHello"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}protocol_version\0\u{3}node_id\0\u{1}model\0\u{1}camera\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}protocol_version\0\u{3}node_id\0\u{1}model\0\u{1}camera\0\u{1}capabilities\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -374,12 +482,17 @@ nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProt
       case 2: try { try decoder.decodeSingularStringField(value: &self.nodeID) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.model) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.camera) }()
+      case 5: try { try decoder.decodeSingularMessageField(value: &self._capabilities) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.protocolVersion != .unspecified {
       try visitor.visitSingularEnumField(value: self.protocolVersion, fieldNumber: 1)
     }
@@ -392,6 +505,9 @@ nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProt
     if !self.camera.isEmpty {
       try visitor.visitSingularStringField(value: self.camera, fieldNumber: 4)
     }
+    try { if let v = self._capabilities {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -400,6 +516,7 @@ nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProt
     if lhs.nodeID != rhs.nodeID {return false}
     if lhs.model != rhs.model {return false}
     if lhs.camera != rhs.camera {return false}
+    if lhs._capabilities != rhs._capabilities {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -517,7 +634,7 @@ nonisolated extension IphoneRerun_V1_CommandAck: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NodeStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{3}stream_epoch\0\u{3}last_sequence\0\u{3}local_drops\0\u{3}last_capture_to_send_ns\0\u{3}last_error\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{3}stream_epoch\0\u{3}last_sequence\0\u{3}local_drops\0\u{3}last_capture_to_send_ns\0\u{3}last_error\0\u{1}streams\0\u{3}thermal_state\0\u{3}battery_level\0\u{3}applied_configuration\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -531,12 +648,20 @@ nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftPro
       case 4: try { try decoder.decodeSingularUInt64Field(value: &self.localDrops) }()
       case 5: try { try decoder.decodeSingularInt64Field(value: &self.lastCaptureToSendNs) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.lastError) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.streams) }()
+      case 8: try { try decoder.decodeSingularEnumField(value: &self.thermalState) }()
+      case 9: try { try decoder.decodeSingularFloatField(value: &self.batteryLevel) }()
+      case 10: try { try decoder.decodeSingularMessageField(value: &self._appliedConfiguration) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.state != .unspecified {
       try visitor.visitSingularEnumField(value: self.state, fieldNumber: 1)
     }
@@ -555,6 +680,18 @@ nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftPro
     if !self.lastError.isEmpty {
       try visitor.visitSingularStringField(value: self.lastError, fieldNumber: 6)
     }
+    if !self.streams.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.streams, fieldNumber: 7)
+    }
+    if self.thermalState != .unspecified {
+      try visitor.visitSingularEnumField(value: self.thermalState, fieldNumber: 8)
+    }
+    if self.batteryLevel.bitPattern != 0 {
+      try visitor.visitSingularFloatField(value: self.batteryLevel, fieldNumber: 9)
+    }
+    try { if let v = self._appliedConfiguration {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 10)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -565,6 +702,88 @@ nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftPro
     if lhs.localDrops != rhs.localDrops {return false}
     if lhs.lastCaptureToSendNs != rhs.lastCaptureToSendNs {return false}
     if lhs.lastError != rhs.lastError {return false}
+    if lhs.streams != rhs.streams {return false}
+    if lhs.thermalState != rhs.thermalState {return false}
+    if lhs.batteryLevel != rhs.batteryLevel {return false}
+    if lhs._appliedConfiguration != rhs._appliedConfiguration {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension IphoneRerun_V1_Configure: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".Configure"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}command_id\0\u{1}request\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.commandID) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._request) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.commandID.isEmpty {
+      try visitor.visitSingularStringField(value: self.commandID, fieldNumber: 1)
+    }
+    try { if let v = self._request {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: IphoneRerun_V1_Configure, rhs: IphoneRerun_V1_Configure) -> Bool {
+    if lhs.commandID != rhs.commandID {return false}
+    if lhs._request != rhs._request {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension IphoneRerun_V1_ConfigureAck: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ConfigureAck"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}command_id\0\u{1}applied\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.commandID) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._applied) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.commandID.isEmpty {
+      try visitor.visitSingularStringField(value: self.commandID, fieldNumber: 1)
+    }
+    try { if let v = self._applied {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: IphoneRerun_V1_ConfigureAck, rhs: IphoneRerun_V1_ConfigureAck) -> Bool {
+    if lhs.commandID != rhs.commandID {return false}
+    if lhs._applied != rhs._applied {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -572,7 +791,7 @@ nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NodeMessage"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}hello\0\u{1}ack\0\u{1}status\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}hello\0\u{1}ack\0\u{1}status\0\u{3}configure_ack\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -619,6 +838,19 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
           self.msg = .status(v)
         }
       }()
+      case 4: try {
+        var v: IphoneRerun_V1_ConfigureAck?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .configureAck(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .configureAck(v)
+        }
+      }()
       default: break
       }
     }
@@ -642,6 +874,10 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
       guard case .status(let v)? = self.msg else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
     }()
+    case .configureAck?: try {
+      guard case .configureAck(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    }()
     case nil: break
     }
     try unknownFields.traverse(visitor: &visitor)
@@ -656,7 +892,7 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension IphoneRerun_V1_CoordinatorMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CoordinatorMessage"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}welcome\0\u{1}command\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}welcome\0\u{1}command\0\u{1}configure\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -690,6 +926,19 @@ nonisolated extension IphoneRerun_V1_CoordinatorMessage: SwiftProtobuf.Message, 
           self.msg = .command(v)
         }
       }()
+      case 3: try {
+        var v: IphoneRerun_V1_Configure?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .configure(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .configure(v)
+        }
+      }()
       default: break
       }
     }
@@ -708,6 +957,10 @@ nonisolated extension IphoneRerun_V1_CoordinatorMessage: SwiftProtobuf.Message, 
     case .command?: try {
       guard case .command(let v)? = self.msg else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    }()
+    case .configure?: try {
+      guard case .configure(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
     }()
     case nil: break
     }

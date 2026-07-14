@@ -66,11 +66,53 @@ public enum IphoneRerun_V1_CoordinatorService: Sendable {
                 type: .clientStreaming
             )
         }
+        /// Namespace for "StreamImu" metadata.
+        public enum StreamImu: Sendable {
+            /// Request type for "StreamImu".
+            public typealias Input = IphoneRerun_V1_ImuSample
+            /// Response type for "StreamImu".
+            public typealias Output = IphoneRerun_V1_ImuStreamSummary
+            /// Descriptor for "StreamImu".
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: GRPCCore.ServiceDescriptor(fullyQualifiedService: "iphone_rerun.v1.CoordinatorService"),
+                method: "StreamImu",
+                type: .clientStreaming
+            )
+        }
+        /// Namespace for "StreamDepth" metadata.
+        public enum StreamDepth: Sendable {
+            /// Request type for "StreamDepth".
+            public typealias Input = IphoneRerun_V1_DepthSample
+            /// Response type for "StreamDepth".
+            public typealias Output = IphoneRerun_V1_DepthStreamSummary
+            /// Descriptor for "StreamDepth".
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: GRPCCore.ServiceDescriptor(fullyQualifiedService: "iphone_rerun.v1.CoordinatorService"),
+                method: "StreamDepth",
+                type: .clientStreaming
+            )
+        }
+        /// Namespace for "StreamConfidence" metadata.
+        public enum StreamConfidence: Sendable {
+            /// Request type for "StreamConfidence".
+            public typealias Input = IphoneRerun_V1_ConfidenceSample
+            /// Response type for "StreamConfidence".
+            public typealias Output = IphoneRerun_V1_ConfidenceStreamSummary
+            /// Descriptor for "StreamConfidence".
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: GRPCCore.ServiceDescriptor(fullyQualifiedService: "iphone_rerun.v1.CoordinatorService"),
+                method: "StreamConfidence",
+                type: .clientStreaming
+            )
+        }
         /// Descriptors for all methods in the "iphone_rerun.v1.CoordinatorService" service.
         public static let descriptors: [GRPCCore.MethodDescriptor] = [
             Control.descriptor,
             StreamVideo.descriptor,
-            StreamPoses.descriptor
+            StreamPoses.descriptor,
+            StreamImu.descriptor,
+            StreamDepth.descriptor,
+            StreamConfidence.descriptor
         ]
     }
 }
@@ -156,6 +198,63 @@ extension IphoneRerun_V1_CoordinatorService {
             request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_PoseSample>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_PoseStreamSummary>
+
+        /// Handle the "StreamImu" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > IMU samples at their native rate (V3). Independent capture path,
+        /// > queue, and sender — never paced by or blocked behind video/depth.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_ImuSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A streaming response of `IphoneRerun_V1_ImuStreamSummary` messages.
+        func streamImu(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ImuSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_ImuStreamSummary>
+
+        /// Handle the "StreamDepth" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+        /// > Only opened when the stream is supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_DepthSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A streaming response of `IphoneRerun_V1_DepthStreamSummary` messages.
+        func streamDepth(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_DepthSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_DepthStreamSummary>
+
+        /// Handle the "StreamConfidence" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional categorical confidence exactly associated with depth capture
+        /// > ids (V3). Only opened when supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_ConfidenceSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A streaming response of `IphoneRerun_V1_ConfidenceStreamSummary` messages.
+        func streamConfidence(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ConfidenceSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_ConfidenceStreamSummary>
     }
 
     /// Service protocol for the "iphone_rerun.v1.CoordinatorService" service.
@@ -226,6 +325,63 @@ extension IphoneRerun_V1_CoordinatorService {
             request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_PoseSample>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_PoseStreamSummary>
+
+        /// Handle the "StreamImu" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > IMU samples at their native rate (V3). Independent capture path,
+        /// > queue, and sender — never paced by or blocked behind video/depth.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_ImuSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A response containing a single `IphoneRerun_V1_ImuStreamSummary` message.
+        func streamImu(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ImuSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_ImuStreamSummary>
+
+        /// Handle the "StreamDepth" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+        /// > Only opened when the stream is supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_DepthSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A response containing a single `IphoneRerun_V1_DepthStreamSummary` message.
+        func streamDepth(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_DepthSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_DepthStreamSummary>
+
+        /// Handle the "StreamConfidence" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional categorical confidence exactly associated with depth capture
+        /// > ids (V3). Only opened when supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_ConfidenceSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A response containing a single `IphoneRerun_V1_ConfidenceStreamSummary` message.
+        func streamConfidence(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ConfidenceSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_ConfidenceStreamSummary>
     }
 
     /// Simple service protocol for the "iphone_rerun.v1.CoordinatorService" service.
@@ -295,6 +451,63 @@ extension IphoneRerun_V1_CoordinatorService {
             request: GRPCCore.RPCAsyncSequence<IphoneRerun_V1_PoseSample, any Swift.Error>,
             context: GRPCCore.ServerContext
         ) async throws -> IphoneRerun_V1_PoseStreamSummary
+
+        /// Handle the "StreamImu" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > IMU samples at their native rate (V3). Independent capture path,
+        /// > queue, and sender — never paced by or blocked behind video/depth.
+        ///
+        /// - Parameters:
+        ///   - request: A stream of `IphoneRerun_V1_ImuSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A `IphoneRerun_V1_ImuStreamSummary` to respond with.
+        func streamImu(
+            request: GRPCCore.RPCAsyncSequence<IphoneRerun_V1_ImuSample, any Swift.Error>,
+            context: GRPCCore.ServerContext
+        ) async throws -> IphoneRerun_V1_ImuStreamSummary
+
+        /// Handle the "StreamDepth" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+        /// > Only opened when the stream is supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A stream of `IphoneRerun_V1_DepthSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A `IphoneRerun_V1_DepthStreamSummary` to respond with.
+        func streamDepth(
+            request: GRPCCore.RPCAsyncSequence<IphoneRerun_V1_DepthSample, any Swift.Error>,
+            context: GRPCCore.ServerContext
+        ) async throws -> IphoneRerun_V1_DepthStreamSummary
+
+        /// Handle the "StreamConfidence" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional categorical confidence exactly associated with depth capture
+        /// > ids (V3). Only opened when supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A stream of `IphoneRerun_V1_ConfidenceSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A `IphoneRerun_V1_ConfidenceStreamSummary` to respond with.
+        func streamConfidence(
+            request: GRPCCore.RPCAsyncSequence<IphoneRerun_V1_ConfidenceSample, any Swift.Error>,
+            context: GRPCCore.ServerContext
+        ) async throws -> IphoneRerun_V1_ConfidenceStreamSummary
     }
 }
 
@@ -335,6 +548,39 @@ extension IphoneRerun_V1_CoordinatorService.StreamingServiceProtocol {
                 )
             }
         )
+        router.registerHandler(
+            forMethod: IphoneRerun_V1_CoordinatorService.Method.StreamImu.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_ImuSample>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_ImuStreamSummary>(),
+            handler: { request, context in
+                try await self.streamImu(
+                    request: request,
+                    context: context
+                )
+            }
+        )
+        router.registerHandler(
+            forMethod: IphoneRerun_V1_CoordinatorService.Method.StreamDepth.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_DepthSample>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_DepthStreamSummary>(),
+            handler: { request, context in
+                try await self.streamDepth(
+                    request: request,
+                    context: context
+                )
+            }
+        )
+        router.registerHandler(
+            forMethod: IphoneRerun_V1_CoordinatorService.Method.StreamConfidence.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_ConfidenceSample>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_ConfidenceStreamSummary>(),
+            handler: { request, context in
+                try await self.streamConfidence(
+                    request: request,
+                    context: context
+                )
+            }
+        )
     }
 }
 
@@ -357,6 +603,39 @@ extension IphoneRerun_V1_CoordinatorService.ServiceProtocol {
         context: GRPCCore.ServerContext
     ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_PoseStreamSummary> {
         let response = try await self.streamPoses(
+            request: request,
+            context: context
+        )
+        return GRPCCore.StreamingServerResponse(single: response)
+    }
+
+    public func streamImu(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ImuSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_ImuStreamSummary> {
+        let response = try await self.streamImu(
+            request: request,
+            context: context
+        )
+        return GRPCCore.StreamingServerResponse(single: response)
+    }
+
+    public func streamDepth(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_DepthSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_DepthStreamSummary> {
+        let response = try await self.streamDepth(
+            request: request,
+            context: context
+        )
+        return GRPCCore.StreamingServerResponse(single: response)
+    }
+
+    public func streamConfidence(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ConfidenceSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_ConfidenceStreamSummary> {
+        let response = try await self.streamConfidence(
             request: request,
             context: context
         )
@@ -403,6 +682,45 @@ extension IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
     ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_PoseStreamSummary> {
         return GRPCCore.ServerResponse<IphoneRerun_V1_PoseStreamSummary>(
             message: try await self.streamPoses(
+                request: request.messages,
+                context: context
+            ),
+            metadata: [:]
+        )
+    }
+
+    public func streamImu(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ImuSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_ImuStreamSummary> {
+        return GRPCCore.ServerResponse<IphoneRerun_V1_ImuStreamSummary>(
+            message: try await self.streamImu(
+                request: request.messages,
+                context: context
+            ),
+            metadata: [:]
+        )
+    }
+
+    public func streamDepth(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_DepthSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_DepthStreamSummary> {
+        return GRPCCore.ServerResponse<IphoneRerun_V1_DepthStreamSummary>(
+            message: try await self.streamDepth(
+                request: request.messages,
+                context: context
+            ),
+            metadata: [:]
+        )
+    }
+
+    public func streamConfidence(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_ConfidenceSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_ConfidenceStreamSummary> {
+        return GRPCCore.ServerResponse<IphoneRerun_V1_ConfidenceStreamSummary>(
+            message: try await self.streamConfidence(
                 request: request.messages,
                 context: context
             ),
@@ -494,6 +812,78 @@ extension IphoneRerun_V1_CoordinatorService {
             deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_PoseStreamSummary>,
             options: GRPCCore.CallOptions,
             onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_PoseStreamSummary>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
+        /// Call the "StreamImu" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > IMU samples at their native rate (V3). Independent capture path,
+        /// > queue, and sender — never paced by or blocked behind video/depth.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_ImuSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_ImuSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_ImuStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        func streamImu<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_ImuSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_ImuSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_ImuStreamSummary>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ImuStreamSummary>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
+        /// Call the "StreamDepth" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+        /// > Only opened when the stream is supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_DepthSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_DepthSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_DepthStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        func streamDepth<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_DepthSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_DepthSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_DepthStreamSummary>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_DepthStreamSummary>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
+        /// Call the "StreamConfidence" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional categorical confidence exactly associated with depth capture
+        /// > ids (V3). Only opened when supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_ConfidenceSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_ConfidenceSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_ConfidenceStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        func streamConfidence<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_ConfidenceSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_ConfidenceSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_ConfidenceStreamSummary>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ConfidenceStreamSummary>) async throws -> Result
         ) async throws -> Result where Result: Sendable
     }
 
@@ -619,6 +1009,111 @@ extension IphoneRerun_V1_CoordinatorService {
                 onResponse: handleResponse
             )
         }
+
+        /// Call the "StreamImu" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > IMU samples at their native rate (V3). Independent capture path,
+        /// > queue, and sender — never paced by or blocked behind video/depth.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_ImuSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_ImuSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_ImuStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        public func streamImu<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_ImuSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_ImuSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_ImuStreamSummary>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ImuStreamSummary>) async throws -> Result = { response in
+                try response.message
+            }
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.clientStreaming(
+                request: request,
+                descriptor: IphoneRerun_V1_CoordinatorService.Method.StreamImu.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
+        }
+
+        /// Call the "StreamDepth" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+        /// > Only opened when the stream is supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_DepthSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_DepthSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_DepthStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        public func streamDepth<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_DepthSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_DepthSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_DepthStreamSummary>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_DepthStreamSummary>) async throws -> Result = { response in
+                try response.message
+            }
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.clientStreaming(
+                request: request,
+                descriptor: IphoneRerun_V1_CoordinatorService.Method.StreamDepth.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
+        }
+
+        /// Call the "StreamConfidence" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Optional categorical confidence exactly associated with depth capture
+        /// > ids (V3). Only opened when supported and enabled.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_ConfidenceSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_ConfidenceSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_ConfidenceStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        public func streamConfidence<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_ConfidenceSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_ConfidenceSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_ConfidenceStreamSummary>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ConfidenceStreamSummary>) async throws -> Result = { response in
+                try response.message
+            }
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.clientStreaming(
+                request: request,
+                descriptor: IphoneRerun_V1_CoordinatorService.Method.StreamConfidence.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
+        }
     }
 }
 
@@ -712,6 +1207,96 @@ extension IphoneRerun_V1_CoordinatorService.ClientProtocol {
             request: request,
             serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_PoseSample>(),
             deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_PoseStreamSummary>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamImu" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > IMU samples at their native rate (V3). Independent capture path,
+    /// > queue, and sender — never paced by or blocked behind video/depth.
+    ///
+    /// - Parameters:
+    ///   - request: A streaming request producing `IphoneRerun_V1_ImuSample` messages.
+    ///   - options: Options to apply to this RPC.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamImu<Result>(
+        request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_ImuSample>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ImuStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        try await self.streamImu(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_ImuSample>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_ImuStreamSummary>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamDepth" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+    /// > Only opened when the stream is supported and enabled.
+    ///
+    /// - Parameters:
+    ///   - request: A streaming request producing `IphoneRerun_V1_DepthSample` messages.
+    ///   - options: Options to apply to this RPC.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamDepth<Result>(
+        request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_DepthSample>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_DepthStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        try await self.streamDepth(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_DepthSample>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_DepthStreamSummary>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamConfidence" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > Optional categorical confidence exactly associated with depth capture
+    /// > ids (V3). Only opened when supported and enabled.
+    ///
+    /// - Parameters:
+    ///   - request: A streaming request producing `IphoneRerun_V1_ConfidenceSample` messages.
+    ///   - options: Options to apply to this RPC.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamConfidence<Result>(
+        request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_ConfidenceSample>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ConfidenceStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        try await self.streamConfidence(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_ConfidenceSample>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_ConfidenceStreamSummary>(),
             options: options,
             onResponse: handleResponse
         )
@@ -822,6 +1407,111 @@ extension IphoneRerun_V1_CoordinatorService.ClientProtocol {
             producer: producer
         )
         return try await self.streamPoses(
+            request: request,
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamImu" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > IMU samples at their native rate (V3). Independent capture path,
+    /// > queue, and sender — never paced by or blocked behind video/depth.
+    ///
+    /// - Parameters:
+    ///   - metadata: Additional metadata to send, defaults to empty.
+    ///   - options: Options to apply to this RPC, defaults to `.defaults`.
+    ///   - producer: A closure producing request messages to send to the server. The request
+    ///       stream is closed when the closure returns.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamImu<Result>(
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults,
+        requestProducer producer: @Sendable @escaping (GRPCCore.RPCWriter<IphoneRerun_V1_ImuSample>) async throws -> Void,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ImuStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        let request = GRPCCore.StreamingClientRequest<IphoneRerun_V1_ImuSample>(
+            metadata: metadata,
+            producer: producer
+        )
+        return try await self.streamImu(
+            request: request,
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamDepth" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+    /// > Only opened when the stream is supported and enabled.
+    ///
+    /// - Parameters:
+    ///   - metadata: Additional metadata to send, defaults to empty.
+    ///   - options: Options to apply to this RPC, defaults to `.defaults`.
+    ///   - producer: A closure producing request messages to send to the server. The request
+    ///       stream is closed when the closure returns.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamDepth<Result>(
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults,
+        requestProducer producer: @Sendable @escaping (GRPCCore.RPCWriter<IphoneRerun_V1_DepthSample>) async throws -> Void,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_DepthStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        let request = GRPCCore.StreamingClientRequest<IphoneRerun_V1_DepthSample>(
+            metadata: metadata,
+            producer: producer
+        )
+        return try await self.streamDepth(
+            request: request,
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamConfidence" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > Optional categorical confidence exactly associated with depth capture
+    /// > ids (V3). Only opened when supported and enabled.
+    ///
+    /// - Parameters:
+    ///   - metadata: Additional metadata to send, defaults to empty.
+    ///   - options: Options to apply to this RPC, defaults to `.defaults`.
+    ///   - producer: A closure producing request messages to send to the server. The request
+    ///       stream is closed when the closure returns.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamConfidence<Result>(
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults,
+        requestProducer producer: @Sendable @escaping (GRPCCore.RPCWriter<IphoneRerun_V1_ConfidenceSample>) async throws -> Void,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_ConfidenceStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        let request = GRPCCore.StreamingClientRequest<IphoneRerun_V1_ConfidenceSample>(
+            metadata: metadata,
+            producer: producer
+        )
+        return try await self.streamConfidence(
             request: request,
             options: options,
             onResponse: handleResponse

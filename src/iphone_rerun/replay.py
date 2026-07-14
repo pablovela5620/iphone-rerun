@@ -18,6 +18,14 @@ from iphone_rerun.samples import (
 )
 
 
+class _NullBinarySink:
+    """BinarySink stand-in for file replay; the file sink owns the bytes."""
+
+    def read(self) -> bytes | None:
+        """Return nothing: file replay never drains viewer chunks."""
+        return None
+
+
 @runtime_checkable
 class ReplayLogger(Protocol):
     """Existing VideoLogger event mapping consumed by authoritative replay."""
@@ -80,10 +88,12 @@ def replay_recording(
             application_id="iphone-rerun-authoritative-replay",
             recording_id=uuid4().hex,
         )
+        # A recording has one sink: calling binary_stream() here would
+        # silently replace the file sink and drop every logged byte.
         recording.save(output)
         active_logger = VideoLogger(
             recording=recording,
-            stream=recording.binary_stream(),
+            stream=_NullBinarySink(),
             _lock=Lock(),
         )
     else:

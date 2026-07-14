@@ -1,5 +1,6 @@
 """Behavioral tests for authoritative MCAP replay."""
 
+import random
 from pathlib import Path
 from typing import Any
 
@@ -80,3 +81,23 @@ def test_replay_maps_synthetic_depth_and_confidence_through_video_logger(tmp_pat
     assert replay_recording(tmp_path, "recording", output) == 4
     assert output.is_file()
     assert output.stat().st_size > 0
+
+
+def test_replay_writes_master_data_to_the_output_rrd(tmp_path: Path) -> None:
+    """The derived RRD holds the replayed payloads, not just stream headers."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    # Deterministic but incompressible: the RRD stream is compressed, so a
+    # repeating pattern would shrink to nothing and mask a dropped payload.
+    payload: bytes = random.Random(0).randbytes(200_000)
+    with (accepted / "segment-000001.mcap").open("wb") as output:
+        writer: Writer = Writer(output, compression=None)
+        writer.write_message("/video", video_pb2.VideoSample(
+            identity=_identity("video/ultrawide", 1), keyframe=True, payload=payload,
+        ), log_time=1)
+        writer.finish()
+
+    output_rrd: Path = tmp_path / "derived.rrd"
+    count: int = replay_recording(tmp_path, "recording", output_rrd)
+    assert count == 1
+    assert output_rrd.stat().st_size > len(payload) // 2

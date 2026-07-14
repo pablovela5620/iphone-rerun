@@ -12,6 +12,7 @@ from iphone_rerun.server import (
     StreamHealth,
 )
 from iphone_rerun.status import CoordinatorStatus
+from iphone_rerun.streams import DEPTH_ARKIT, POSE_ARKIT
 
 
 def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
@@ -30,13 +31,13 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
         capture_to_send_ms_mean=3.5,
         capture_to_send_ms_max=7.0,
         last_error="",
-        thermal_state=2,
+        thermal_state="fair",
         battery_level=0.75,
         capabilities={
-            "depth/arkit": CapabilityHealth(supported=False, detail="no LiDAR")
+            DEPTH_ARKIT: CapabilityHealth(supported=False, detail="no LiDAR")
         },
         applied_configuration={
-            "depth/arkit": AppliedStreamHealth(
+            DEPTH_ARKIT: AppliedStreamHealth(
                 enabled=False,
                 supported=False,
                 detail="no LiDAR",
@@ -48,7 +49,7 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
         association_video_evictions=4,
         association_pose_evictions=3,
         streams={
-            "pose/arkit": StreamHealth(
+            POSE_ARKIT: StreamHealth(
                 stream_epoch=3,
                 last_sequence=41,
                 sample_count=39,
@@ -79,6 +80,7 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
         "streams", "association_matches", "association_video_orphans",
         "association_pose_orphans", "association_video_evictions",
         "association_pose_evictions",
+        "logging_dropped_events",
         "capabilities", "applied_configuration", "thermal_state", "battery_level",
     }
     assert status.schema_version == STATUS_SCHEMA_VERSION
@@ -88,7 +90,7 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
     assert status.receive_to_viewer_ms_max == 15.0
     assert status.written_at == 123.0
     assert status.association_matches == 30
-    assert set(json.loads(serialized)["streams"]["pose/arkit"]) == {
+    assert set(json.loads(serialized)["streams"][POSE_ARKIT]) == {
         "last_sequence",
         "sample_count",
         "approx_rate_hz",
@@ -96,11 +98,11 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
         "last_frame_age_seconds",
         "stream_epoch", "local_drops", "queue_depth", "reported_rate_hz",
     }
-    assert status.streams["pose/arkit"].last_sequence == 41
-    assert status.streams["pose/arkit"].last_frame_age_seconds == 1.0
-    assert status.streams["pose/arkit"].local_drops == 4
-    assert status.capabilities["depth/arkit"].supported is False
-    assert status.applied_configuration["depth/arkit"].enabled is False
+    assert status.streams[POSE_ARKIT].last_sequence == 41
+    assert status.streams[POSE_ARKIT].last_frame_age_seconds == 1.0
+    assert status.streams[POSE_ARKIT].local_drops == 4
+    assert status.capabilities[DEPTH_ARKIT].supported is False
+    assert status.applied_configuration[DEPTH_ARKIT].enabled is False
     assert status.thermal_state == "fair"
     assert status.battery_level == 0.75
     round_tripped: CoordinatorStatus = from_json(CoordinatorStatus, serialized)

@@ -12,6 +12,7 @@ StreamCoreTests/CrossLanguageTests.swift.
 
 from pathlib import Path
 
+from iphone_rerun.streams import DEPTH_ARKIT, IMU_MOTION, POSE_ARKIT, VIDEO_ULTRAWIDE
 from iphone_rerun.v1 import (
     capability_pb2,
     common_pb2,
@@ -37,7 +38,7 @@ def canonical_video_sample() -> video_pb2.VideoSample:
     return video_pb2.VideoSample(
         identity=common_pb2.SampleIdentity(
             node_id="node-α",
-            stream_id="video/ultrawide",
+            stream_id=VIDEO_ULTRAWIDE,
             session_id="sess-0123456789abcdef",
             stream_epoch=3,
             sequence=UINT64_MAX,
@@ -67,12 +68,12 @@ def canonical_node_hello() -> control_pb2.NodeMessage:
             capabilities=capability_pb2.NodeCapabilities(
                 streams=[
                     capability_pb2.StreamCapability(
-                        stream_id="imu/motion",
+                        stream_id=IMU_MOTION,
                         supported=True,
                         detail="accelerometer + gyroscope",
                     ),
                     capability_pb2.StreamCapability(
-                        stream_id="depth/arkit",
+                        stream_id=DEPTH_ARKIT,
                         supported=False,
                         detail="no LiDAR/sceneDepth on this device",
                     ),
@@ -92,7 +93,7 @@ def canonical_pose_sample() -> pose_pb2.PoseSample:
     return pose_pb2.PoseSample(
         identity=common_pb2.SampleIdentity(
             node_id="node-α",
-            stream_id="pose/arkit",
+            stream_id=POSE_ARKIT,
             session_id="sess-0123456789abcdef",
             stream_epoch=3,
             sequence=UINT64_MAX,
@@ -124,7 +125,7 @@ def canonical_imu_sample() -> imu_pb2.ImuSample:
     """Build the shared canonical raw IMU sample."""
     return imu_pb2.ImuSample(
         identity=common_pb2.SampleIdentity(
-            node_id="node-α", stream_id="imu/motion",
+            node_id="node-α", stream_id=IMU_MOTION,
             session_id="sess-0123456789abcdef", stream_epoch=3,
             sequence=UINT64_MAX, capture_id=43,
             source_timestamp_ns=-123_456_789, clock_domain_id="mach_absolute",
@@ -138,7 +139,7 @@ def canonical_depth_sample() -> depth_pb2.DepthSample:
     """Build the shared canonical padded little-endian depth sample."""
     return depth_pb2.DepthSample(
         identity=common_pb2.SampleIdentity(
-            node_id="node-α", stream_id="depth/arkit",
+            node_id="node-α", stream_id=DEPTH_ARKIT,
             session_id="sess-0123456789abcdef", stream_epoch=3,
             sequence=UINT64_MAX, capture_id=42,
             source_timestamp_ns=-123_456_789, clock_domain_id="mach_absolute",

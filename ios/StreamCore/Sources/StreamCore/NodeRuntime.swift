@@ -140,6 +140,12 @@ private struct RuntimeHealth: ~Copyable {
     var batteryLevel: Float = -1
 }
 
+private struct SenderTeardown {
+    let finish: () -> Void
+    let cancel: () -> Void
+    let waitForResult: () async -> Void
+}
+
 private enum NodeRuntimeError: Error, CustomStringConvertible {
     case connectionEnded
     case expectedWelcome
@@ -160,11 +166,11 @@ public actor NodeRuntime<Transport: ClientTransport> {
     public static var defaultPoseCapacity: Int { 60 }
     public static var defaultImuCapacity: Int { 512 }
     /// Logical stream identity for the V1 ultra-wide video stream.
-    public static var videoStreamID: String { "video/ultrawide" }
-    public static var poseStreamID: String { "pose/arkit" }
-    public static var imuStreamID: String { "imu/motion" }
-    public static var depthStreamID: String { "depth/arkit" }
-    public static var confidenceStreamID: String { "confidence/arkit" }
+    public static var videoStreamID: String { NodeRuntimeStream.video }
+    public static var poseStreamID: String { NodeRuntimeStream.pose }
+    public static var imuStreamID: String { NodeRuntimeStream.imu }
+    public static var depthStreamID: String { NodeRuntimeStream.depth }
+    public static var confidenceStreamID: String { NodeRuntimeStream.confidence }
 
     private let identity: NodeIdentity
     private let capabilities: NodeCapabilities
@@ -640,9 +646,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 state.confidenceQueue = BoundedSampleQueue(capacity: poseCapacity)
                 return old
             }
-            metrics.withLock { $0.confidenceDiscardedDrops += UInt64(old?.discardAll() ?? 0) }
-            old?.finish()
-            _ = await confidenceTask?.result
+            await teardownOptionalSender(queue: old, task: confidenceTask) { drops in
+                self.metrics.withLock { $0.confidenceDiscardedDrops += drops }
+            }
             confidenceTask = nil
         }
         if enabled(Self.depthStreamID, in: previous), !enabled(Self.depthStreamID, in: updated) {
@@ -651,9 +657,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 state.depthQueue = BoundedSampleQueue(capacity: poseCapacity)
                 return old
             }
-            metrics.withLock { $0.depthDiscardedDrops += UInt64(old?.discardAll() ?? 0) }
-            old?.finish()
-            _ = await depthTask?.result
+            await teardownOptionalSender(queue: old, task: depthTask) { drops in
+                self.metrics.withLock { $0.depthDiscardedDrops += drops }
+            }
             depthTask = nil
         }
         if enabled(Self.imuStreamID, in: previous), !enabled(Self.imuStreamID, in: updated) {
@@ -662,11 +668,33 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 state.imuQueue = BoundedSampleQueue(capacity: imuCapacity)
                 return old
             }
-            metrics.withLock { $0.imuDiscardedDrops += UInt64(old?.discardAll() ?? 0) }
-            old?.finish()
-            _ = await imuTask?.result
+            await teardownOptionalSender(queue: old, task: imuTask) { drops in
+                self.metrics.withLock { $0.imuDiscardedDrops += drops }
+            }
             imuTask = nil
         }
+    }
+
+    private func teardownOptionalSender<Sample: Sendable>(
+        queue: BoundedSampleQueue<Sample>?,
+        task: Task<Void, Never>?,
+        recordDiscarded: (UInt64) -> Void
+    ) async {
+        recordDiscarded(UInt64(queue?.discardAll() ?? 0))
+        let teardown = makeSenderTeardown(queue: queue, task: task)
+        teardown.finish()
+        await teardown.waitForResult()
+    }
+
+    private func makeSenderTeardown<Sample: Sendable>(
+        queue: BoundedSampleQueue<Sample>?,
+        task: Task<Void, Never>?
+    ) -> SenderTeardown {
+        SenderTeardown(
+            finish: { queue?.finish() },
+            cancel: { task?.cancel() },
+            waitForResult: { _ = await task?.result }
+        )
     }
 
     private func apply(command: IphoneRerun_V1_Command, client: GRPCClient<Transport>) async {
@@ -942,21 +970,16 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 $0.confidenceDiscardedDrops += UInt64(result.9)
             }
         }
-        result.0?.finish()
-        result.2?.finish()
-        result.4?.finish()
-        result.6?.finish()
-        result.8?.finish()
-        videoTask?.cancel()
-        poseTask?.cancel()
-        imuTask?.cancel()
-        depthTask?.cancel()
-        confidenceTask?.cancel()
-        _ = await videoTask?.result
-        _ = await poseTask?.result
-        _ = await imuTask?.result
-        _ = await depthTask?.result
-        _ = await confidenceTask?.result
+        let teardowns = [
+            makeSenderTeardown(queue: result.0, task: videoTask),
+            makeSenderTeardown(queue: result.2, task: poseTask),
+            makeSenderTeardown(queue: result.4, task: imuTask),
+            makeSenderTeardown(queue: result.6, task: depthTask),
+            makeSenderTeardown(queue: result.8, task: confidenceTask),
+        ]
+        for teardown in teardowns { teardown.finish() }
+        for teardown in teardowns { teardown.cancel() }
+        for teardown in teardowns { await teardown.waitForResult() }
         await callbacks.onStopCapture()
     }
 

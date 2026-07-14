@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from iphone_rerun.streams import POSE_ARKIT, VIDEO_ULTRAWIDE
 from iphone_rerun.v1 import control_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
@@ -68,7 +69,7 @@ def test_swift_encoded_video_sample_decodes_to_canonical_values() -> None:
     sample: video_pb2.VideoSample = video_pb2.VideoSample()
     sample.ParseFromString(load_fixture("video_sample.swift.binpb"))
     assert sample.identity.node_id == "node-α"
-    assert sample.identity.stream_id == "video/ultrawide"
+    assert sample.identity.stream_id == VIDEO_ULTRAWIDE
     assert sample.identity.session_id == "sess-0123456789abcdef"
     assert sample.identity.stream_epoch == 3
     assert sample.identity.sequence == UINT64_MAX
@@ -106,7 +107,7 @@ def test_swift_encoded_pose_sample_decodes_to_canonical_values() -> None:
     sample: pose_pb2.PoseSample = pose_pb2.PoseSample()
     sample.ParseFromString(path.read_bytes())
     assert sample.identity.node_id == "node-α"
-    assert sample.identity.stream_id == "pose/arkit"
+    assert sample.identity.stream_id == POSE_ARKIT
     assert sample.identity.session_id == "sess-0123456789abcdef"
     assert sample.identity.stream_epoch == 3
     assert sample.identity.sequence == UINT64_MAX

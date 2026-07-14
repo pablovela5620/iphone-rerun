@@ -212,7 +212,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         let height = CVPixelBufferGetHeight(depthMap)
         let sourceStride = CVPixelBufferGetBytesPerRow(depthMap) / MemoryLayout<Float>.size
         let floats = base.assumingMemoryBound(to: Float.self)
-        let values = Array(UnsafeBufferPointer(start: floats, count: sourceStride * height))
+        let values = UnsafeBufferPointer(start: floats, count: sourceStride * height)
         let converted = DepthConversion.uint16MillimetersLE(
             values: values,
             width: width,

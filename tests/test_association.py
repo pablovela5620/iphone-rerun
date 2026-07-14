@@ -9,6 +9,7 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
+from iphone_rerun.streams import CONFIDENCE_ARKIT, DEPTH_ARKIT, POSE_ARKIT, VIDEO_ULTRAWIDE
 
 
 def video_event(
@@ -20,7 +21,7 @@ def video_event(
     """Build one domain video event for association tests."""
     return VideoSampleEvent(
         node_id=node_id,
-        stream_id="video/arkit",
+        stream_id=VIDEO_ULTRAWIDE,
         session_id="session",
         stream_epoch=epoch,
         sequence=capture_id,
@@ -44,7 +45,7 @@ def pose_event(
     """Build one domain pose event for association tests."""
     return PoseSampleEvent(
         node_id=node_id,
-        stream_id="pose/arkit",
+        stream_id=POSE_ARKIT,
         session_id="session",
         stream_epoch=epoch,
         sequence=capture_id,
@@ -62,7 +63,7 @@ def pose_event(
 def depth_event(*, epoch: int = 1, capture_id: int = 1) -> DepthSampleEvent:
     """Build one depth event for association tests."""
     return DepthSampleEvent(
-        node_id="phone-1", stream_id="depth/arkit", session_id="session",
+        node_id="phone-1", stream_id=DEPTH_ARKIT, session_id="session",
         stream_epoch=epoch, sequence=capture_id, capture_id=capture_id,
         source_timestamp_ns=1_000_000_000 + capture_id,
         clock_domain_id="mach_absolute", receive_monotonic=1.0,
@@ -74,7 +75,7 @@ def depth_event(*, epoch: int = 1, capture_id: int = 1) -> DepthSampleEvent:
 def confidence_event(*, epoch: int = 1, capture_id: int = 1) -> ConfidenceSampleEvent:
     """Build one confidence event for association tests."""
     return ConfidenceSampleEvent(
-        node_id="phone-1", stream_id="confidence/arkit", session_id="session",
+        node_id="phone-1", stream_id=CONFIDENCE_ARKIT, session_id="session",
         stream_epoch=epoch, sequence=capture_id, capture_id=capture_id,
         source_timestamp_ns=1_000_000_000 + capture_id,
         clock_domain_id="mach_absolute", receive_monotonic=1.0,

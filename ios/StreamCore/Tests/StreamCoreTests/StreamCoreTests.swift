@@ -55,12 +55,14 @@ import Testing
         0, -1, .nan, .infinity, -.infinity,
         0.000_5, 0.001_5, 0.002_5, 1, 65.535, 65.536,
     ]
-    let converted = DepthConversion.uint16MillimetersLE(
-        values: values,
-        width: values.count,
-        height: 1,
-        sourceRowStride: values.count
-    )
+    let converted = values.withUnsafeBufferPointer { buffer in
+        DepthConversion.uint16MillimetersLE(
+            values: buffer,
+            width: values.count,
+            height: 1,
+            sourceRowStride: values.count
+        )
+    }
 
     #expect(converted.rowStrideBytes == values.count * 2)
     #expect(converted.data == Data([
@@ -70,12 +72,15 @@ import Testing
 }
 
 @Test func depthConversionHonorsSourceStrideAndPacksOutputRows() {
-    let converted = DepthConversion.uint16MillimetersLE(
-        values: [0.001, 0.002, 99, 99, 1.000, 2.500, 99, 99],
-        width: 2,
-        height: 2,
-        sourceRowStride: 4
-    )
+    let values: [Float] = [0.001, 0.002, 99, 99, 1.000, 2.500, 99, 99]
+    let converted = values.withUnsafeBufferPointer { buffer in
+        DepthConversion.uint16MillimetersLE(
+            values: buffer,
+            width: 2,
+            height: 2,
+            sourceRowStride: 4
+        )
+    }
 
     #expect(converted.rowStrideBytes == 4)
     #expect(converted.data == Data([1, 0, 2, 0, 232, 3, 196, 9]))

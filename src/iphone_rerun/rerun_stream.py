@@ -3,7 +3,8 @@
 from _thread import LockType
 from collections import deque
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import Condition, Lock
+from time import monotonic
 from typing import Any, Final, Protocol, Self, TypeAlias, runtime_checkable
 from uuid import uuid4
 
@@ -26,6 +27,69 @@ TRAJECTORY_LOG_STRIDE: Final[int] = 6
 
 WorldKey: TypeAlias = tuple[str, int]
 CalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int]]
+RerunLogEvent: TypeAlias = (
+    VideoSampleEvent
+    | PoseSampleEvent
+    | ImuSampleEvent
+    | DepthSampleEvent
+    | ConfidenceSampleEvent
+)
+
+
+class DisposableEventQueue:
+    """Bounded live-logging queue that preferentially evicts old images.
+
+    Live visualization is disposable: when saturated, the oldest queued image
+    is dropped so pose and IMU admission remain nonblocking. If no image is
+    queued, the incoming event is dropped and included in the public counter.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        """Create an empty queue with a positive fixed capacity."""
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self._capacity: int = capacity
+        self._events: deque[RerunLogEvent] = deque()
+        self._condition: Condition = Condition()
+        self._dropped_events: int = 0
+
+    @property
+    def dropped_events(self) -> int:
+        """Return the number of events discarded under saturation."""
+        with self._condition:
+            return self._dropped_events
+
+    def put(self, event: RerunLogEvent) -> bool:
+        """Enqueue without blocking, evicting the oldest image if necessary."""
+        with self._condition:
+            if len(self._events) >= self._capacity:
+                image_index: int | None = next(
+                    (
+                        index
+                        for index, queued in enumerate(self._events)
+                        if isinstance(queued, (VideoSampleEvent, DepthSampleEvent, ConfidenceSampleEvent))
+                    ),
+                    None,
+                )
+                if image_index is None:
+                    self._dropped_events += 1
+                    return False
+                del self._events[image_index]
+                self._dropped_events += 1
+            self._events.append(event)
+            self._condition.notify()
+            return True
+
+    def get(self, timeout: float) -> RerunLogEvent | None:
+        """Return the next event, or None after the timeout expires."""
+        deadline: float = monotonic() + timeout
+        with self._condition:
+            while not self._events:
+                remaining: float = deadline - monotonic()
+                if remaining <= 0.0:
+                    return None
+                self._condition.wait(timeout=remaining)
+            return self._events.popleft()
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +255,10 @@ class VideoLogger:
                 dtype="<u2",
                 buffer=sample.data,
                 strides=(sample.row_stride_bytes, 2),
-            ).copy()
+            )
+            if sample.row_stride_bytes != sample.width * 2:
+                # Padded rows are non-contiguous; copy before handing them to Rerun.
+                depth_hw = depth_hw.copy()
             self.recording.log(entity_path, rr.DepthImage(depth_hw, meter=1000.0))
 
     def log_confidence(
@@ -220,7 +287,10 @@ class VideoLogger:
                 dtype=np.uint8,
                 buffer=sample.data,
                 strides=(sample.row_stride_bytes, 1),
-            ).copy()
+            )
+            if sample.row_stride_bytes != sample.width:
+                # Padded rows are non-contiguous; copy before handing them to Rerun.
+                confidence_hw = confidence_hw.copy()
             self.recording.log(entity_path, rr.SegmentationImage(confidence_hw))
 
     def log_frame(self, frame: AssociatedFrame) -> None:

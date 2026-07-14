@@ -18,6 +18,13 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
+from iphone_rerun.streams import (
+    CONFIDENCE_ARKIT,
+    DEPTH_ARKIT,
+    IMU_MOTION,
+    POSE_ARKIT,
+    VIDEO_ULTRAWIDE,
+)
 from iphone_rerun.v1 import (
     capability_pb2,
     common_pb2,
@@ -59,8 +66,8 @@ async def live_control(
                     streams=[
                         capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
                         for stream_id in (
-                            "video/rear", "pose/arkit", "imu/motion",
-                            "depth/arkit", "confidence/arkit",
+                            "video/rear", POSE_ARKIT, IMU_MOTION,
+                            DEPTH_ARKIT, CONFIDENCE_ARKIT,
                         )
                     ]
                 ),
@@ -114,7 +121,7 @@ def pose_sample(
     return pose_pb2.PoseSample(
         identity=common_pb2.SampleIdentity(
             node_id="phone-1",
-            stream_id="pose/arkit",
+            stream_id=POSE_ARKIT,
             session_id=session_id,
             stream_epoch=epoch,
             sequence=sequence,
@@ -480,9 +487,9 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
     assert health.last_sample_monotonic is None
     assert health.approx_rate_hz == 0.0
     assert health.observed_drops == 1
-    assert health.streams["pose/arkit"].sample_count == 2
-    assert health.streams["pose/arkit"].last_sequence == 3
-    assert health.streams["pose/arkit"].observed_drops == 1
+    assert health.streams[POSE_ARKIT].sample_count == 2
+    assert health.streams[POSE_ARKIT].last_sequence == 3
+    assert health.streams[POSE_ARKIT].observed_drops == 1
 
 
 @pytest.mark.anyio
@@ -569,7 +576,7 @@ async def test_epoch_and_sequence_state_persists_across_pose_rpcs(
     assert duplicate.received_count == 0
     assert [event.sequence for event in events] == [2]
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert coordinator.health.streams["pose/arkit"].observed_drops == 2
+    assert coordinator.health.streams[POSE_ARKIT].observed_drops == 2
 
 
 @pytest.mark.anyio
@@ -634,7 +641,7 @@ def test_association_accounting_reaches_node_health() -> None:
     associator.add_video(
         VideoSampleEvent(
             node_id="phone-1",
-            stream_id="video/arkit",
+            stream_id=VIDEO_ULTRAWIDE,
             session_id="session",
             stream_epoch=1,
             sequence=1,
@@ -704,14 +711,14 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
     async def imu_samples() -> AsyncIterator[imu_pb2.ImuSample]:
         for sequence in (1, 1, 3):
             yield imu_pb2.ImuSample(
-                identity=sample_identity(coordinator.session_id, "imu/motion", sequence),
+                identity=sample_identity(coordinator.session_id, IMU_MOTION, sequence),
                 accel_x=1.0,
                 gyro_z=2.0,
             )
 
     async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
         yield depth_pb2.DepthSample(
-            identity=sample_identity(coordinator.session_id, "depth/arkit", capture_id=7),
+            identity=sample_identity(coordinator.session_id, DEPTH_ARKIT, capture_id=7),
             width=2,
             height=1,
             row_stride_bytes=4,
@@ -722,7 +729,7 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
 
     async def confidence_samples() -> AsyncIterator[depth_pb2.ConfidenceSample]:
         yield depth_pb2.ConfidenceSample(
-            identity=sample_identity(coordinator.session_id, "confidence/arkit", capture_id=7),
+            identity=sample_identity(coordinator.session_id, CONFIDENCE_ARKIT, capture_id=7),
             width=2,
             height=1,
             row_stride_bytes=2,
@@ -739,7 +746,7 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
     assert confidence_summary.received_count == 1
     assert [event.sequence for event in imu_events] == [1, 3]
     assert depth_events[0].capture_id == confidence_events[0].capture_id == 7
-    assert coordinator.health.streams["imu/motion"].observed_drops == 2
+    assert coordinator.health.streams[IMU_MOTION].observed_drops == 2
 
 
 @pytest.mark.anyio
@@ -756,9 +763,9 @@ async def test_configuration_ack_is_token_gated_and_truthful(
                 node_id="phone-1",
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
-                        capability_pb2.StreamCapability(stream_id="video/arkit", supported=True),
+                        capability_pb2.StreamCapability(stream_id=VIDEO_ULTRAWIDE, supported=True),
                         capability_pb2.StreamCapability(
-                            stream_id="depth/arkit",
+                            stream_id=DEPTH_ARKIT,
                             supported=False,
                             detail="no LiDAR/sceneDepth on this device",
                         ),
@@ -770,7 +777,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     await call.read()
     await call.read()
     command_id: str = await coordinator.request_configuration(
-        {"video/arkit": True, "depth/arkit": True}
+        {VIDEO_ULTRAWIDE: True, DEPTH_ARKIT: True}
     )
     configure_message: control_pb2.CoordinatorMessage = await call.read()
     assert configure_message.configure.command_id == command_id
@@ -779,7 +786,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
             configure_ack=control_pb2.ConfigureAck(
                 command_id="unrelated",
                 applied=capability_pb2.AppliedConfiguration(
-                    streams=[capability_pb2.AppliedStreamConfig(stream_id="depth/arkit", enabled=True, supported=True)]
+                    streams=[capability_pb2.AppliedStreamConfig(stream_id=DEPTH_ARKIT, enabled=True, supported=True)]
                 ),
             )
         )
@@ -792,9 +799,9 @@ async def test_configuration_ack_is_token_gated_and_truthful(
                 command_id=command_id,
                 applied=capability_pb2.AppliedConfiguration(
                     streams=[
-                        capability_pb2.AppliedStreamConfig(stream_id="video/arkit", enabled=True, supported=True),
+                        capability_pb2.AppliedStreamConfig(stream_id=VIDEO_ULTRAWIDE, enabled=True, supported=True),
                         capability_pb2.AppliedStreamConfig(
-                            stream_id="depth/arkit",
+                            stream_id=DEPTH_ARKIT,
                             enabled=False,
                             supported=False,
                             detail="no LiDAR/sceneDepth on this device",
@@ -806,7 +813,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     )
     await asyncio.sleep(0.01)
     health = coordinator.health
-    assert health.capabilities["depth/arkit"].supported is False
-    assert health.applied_configuration["depth/arkit"].enabled is False
-    assert health.applied_configuration["video/arkit"].enabled is True
+    assert health.capabilities[DEPTH_ARKIT].supported is False
+    assert health.applied_configuration[DEPTH_ARKIT].enabled is False
+    assert health.applied_configuration[VIDEO_ULTRAWIDE].enabled is True
     call.cancel()

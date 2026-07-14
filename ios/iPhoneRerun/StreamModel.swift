@@ -129,24 +129,24 @@ final class StreamModel {
         let supportsImu = imuSource.isAvailable
         let unavailableDepth = "no LiDAR/sceneDepth on this device"
         let capabilities = NodeCapabilities(streams: [
-            NodeStreamCapability(streamID: "video/ultrawide", supported: true),
+            NodeStreamCapability(streamID: NodeRuntimeStream.video, supported: true),
             NodeStreamCapability(
-                streamID: "pose/arkit",
+                streamID: NodeRuntimeStream.pose,
                 supported: selectedMode == .arkit,
                 detail: selectedMode == .arkit ? "" : "requires ARKit capture mode"
             ),
             NodeStreamCapability(
-                streamID: "imu/motion",
+                streamID: NodeRuntimeStream.imu,
                 supported: supportsImu,
                 detail: supportsImu ? "" : "accelerometer or gyroscope unavailable"
             ),
             NodeStreamCapability(
-                streamID: "depth/arkit",
+                streamID: NodeRuntimeStream.depth,
                 supported: supportsDepth,
                 detail: supportsDepth ? "" : unavailableDepth
             ),
             NodeStreamCapability(
-                streamID: "confidence/arkit",
+                streamID: NodeRuntimeStream.confidence,
                 supported: supportsDepth,
                 detail: supportsDepth ? "" : unavailableDepth
             ),
@@ -178,7 +178,7 @@ final class StreamModel {
                 onConfigurationChange: { [weak self] applied in
                     guard selectedMode == .arkit else { return }
                     let enabled = applied.streams.first {
-                        $0.streamID == "depth/arkit"
+                        $0.streamID == NodeRuntimeStream.depth
                     }?.enabled == true
                     await self?.arkitSource.setDepthEnabled(enabled)
                 }

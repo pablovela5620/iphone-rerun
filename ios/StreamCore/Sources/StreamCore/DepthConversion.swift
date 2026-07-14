@@ -35,7 +35,7 @@ public enum DepthConversion {
     /// Finite positive values use IEEE nearest-even rounding. Nonpositive and
     /// nonfinite values, plus rounded results outside 1...65535, become zero.
     public static func uint16MillimetersLE(
-        values: [Float],
+        values: UnsafeBufferPointer<Float>,
         width: Int,
         height: Int,
         sourceRowStride: Int
@@ -45,23 +45,25 @@ public enum DepthConversion {
         precondition(values.count >= sourceRowStride * height)
 
         let rowStrideBytes = width * MemoryLayout<UInt16>.size
-        var bytes = Data(capacity: rowStrideBytes * height)
-        for row in 0..<height {
-            let rowOffset = row * sourceRowStride
-            for column in 0..<width {
-                let meters = values[rowOffset + column]
-                let millimeters = meters * 1_000
-                let encoded: UInt16
-                if meters.isFinite, meters > 0 {
-                    let rounded = millimeters.rounded(.toNearestOrEven)
-                    encoded = rounded >= 1 && rounded <= Float(UInt16.max)
-                        ? UInt16(rounded)
-                        : 0
-                } else {
-                    encoded = 0
+        var bytes = Data(count: rowStrideBytes * height)
+        bytes.withUnsafeMutableBytes { rawBytes in
+            let output = rawBytes.bindMemory(to: UInt16.self)
+            for row in 0..<height {
+                let rowOffset = row * sourceRowStride
+                for column in 0..<width {
+                    let meters = values[rowOffset + column]
+                    let millimeters = meters * 1_000
+                    let encoded: UInt16
+                    if meters.isFinite, meters > 0 {
+                        let rounded = millimeters.rounded(.toNearestOrEven)
+                        encoded = rounded >= 1 && rounded <= Float(UInt16.max)
+                            ? UInt16(rounded)
+                            : 0
+                    } else {
+                        encoded = 0
+                    }
+                    output[row * width + column] = encoded.littleEndian
                 }
-                bytes.append(UInt8(truncatingIfNeeded: encoded))
-                bytes.append(UInt8(truncatingIfNeeded: encoded >> 8))
             }
         }
         return PackedDepthBuffer(

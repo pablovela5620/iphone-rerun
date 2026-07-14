@@ -4,7 +4,7 @@ import asyncio
 import time
 from _thread import LockType
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Any, Final, Literal, TypeAlias
@@ -20,6 +20,7 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
+from iphone_rerun.status import ThermalStatus
 from iphone_rerun.v1 import (
     capability_pb2,
     common_pb2,
@@ -34,6 +35,12 @@ from iphone_rerun.v1 import (
 DEFAULT_COORDINATOR_PORT: Final[int] = 50051
 STALL_SECONDS: Final[float] = 2.0
 ROLLING_SAMPLE_COUNT: Final[int] = 120
+THERMAL_STATE_NAMES: Final[dict[int, ThermalStatus]] = {
+    capability_pb2.THERMAL_STATE_NOMINAL: "nominal",
+    capability_pb2.THERMAL_STATE_FAIR: "fair",
+    capability_pb2.THERMAL_STATE_SERIOUS: "serious",
+    capability_pb2.THERMAL_STATE_CRITICAL: "critical",
+}
 
 HealthState: TypeAlias = Literal[
     "disconnected", "connected", "ready", "streaming", "stalled", "error"
@@ -48,6 +55,22 @@ def _rolling_rate(times: deque[float]) -> float:
     if elapsed <= 0.0:
         return 0.0
     return (len(times) - 1) / elapsed
+
+
+def _validate_image_layout(
+    width: int,
+    height: int,
+    row_stride: int,
+    bytes_per_pixel: int,
+    data: bytes,
+) -> bool:
+    """Return whether an image payload has valid dimensions, stride, and size."""
+    return (
+        width > 0
+        and height > 0
+        and row_stride >= width * bytes_per_pixel
+        and len(data) == row_stride * height
+    )
 
 
 @dataclass(slots=True)
@@ -96,6 +119,20 @@ class AppliedStreamHealth:
     """Whether the node supports the stream."""
     detail: str
     """Human-readable application detail."""
+
+
+def _applied_from_proto(
+    streams: Iterable[capability_pb2.AppliedStreamConfig],
+) -> dict[str, AppliedStreamHealth]:
+    """Map protobuf applied-stream values into the domain health boundary."""
+    return {
+        stream.stream_id: AppliedStreamHealth(
+            enabled=stream.enabled,
+            supported=stream.supported,
+            detail=stream.detail,
+        )
+        for stream in streams
+    }
 
 
 @dataclass(slots=True)
@@ -148,8 +185,8 @@ class NodeHealth:
     """Capabilities advertised by the current node."""
     applied_configuration: dict[str, AppliedStreamHealth] = field(default_factory=dict)
     """Latest full applied stream configuration."""
-    thermal_state: int = capability_pb2.THERMAL_STATE_UNSPECIFIED
-    """Latest node-reported thermal-state enum value."""
+    thermal_state: ThermalStatus = "unspecified"
+    """Latest node-reported thermal state mapped at the protobuf boundary."""
     battery_level: float = -1.0
     """Battery fraction, or negative one when unavailable."""
     association_matches: int = 0
@@ -162,6 +199,8 @@ class NodeHealth:
     """Video orphans evicted from bounded verification state."""
     association_pose_evictions: int = 0
     """Pose orphans evicted from bounded verification state."""
+    logging_dropped_events: int = 0
+    """Disposable live-logging events dropped by the coordinator worker."""
 
     def last_frame_age_seconds(self, now: float) -> float | None:
         """Return elapsed time since the latest accepted sample.
@@ -284,6 +323,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.association_pose_orphans = stats.pose_orphans
             self._health.association_video_evictions = stats.video_evictions
             self._health.association_pose_evictions = stats.pose_evictions
+
+    def record_logging_drops(self, dropped_events: int) -> None:
+        """Publish the disposable live-logging queue drop count to health."""
+        with self._health_lock:
+            self._health.logging_dropped_events = dropped_events
 
     async def start(self) -> None:
         """Start accepting gRPC connections.
@@ -526,14 +570,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     ) -> None:
         """Store one complete token-gated applied configuration."""
         with self._health_lock:
-            self._health.applied_configuration = {
-                stream.stream_id: AppliedStreamHealth(
-                    enabled=stream.enabled,
-                    supported=stream.supported,
-                    detail=stream.detail,
-                )
-                for stream in applied.streams
-            }
+            self._health.applied_configuration = _applied_from_proto(applied.streams)
 
     def _apply_status(self, status: control_pb2.NodeStatus) -> None:
         """Apply one node-owned health update.
@@ -553,16 +590,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.local_drops = status.local_drops
             self._health.last_capture_to_send_ns = status.last_capture_to_send_ns
             self._health.last_error = status.last_error
-            self._health.thermal_state = status.thermal_state
+            self._health.thermal_state = THERMAL_STATE_NAMES.get(
+                status.thermal_state,
+                "unspecified",
+            )
             self._health.battery_level = status.battery_level
-            self._health.applied_configuration = {
-                stream.stream_id: AppliedStreamHealth(
-                    enabled=stream.enabled,
-                    supported=stream.supported,
-                    detail=stream.detail,
-                )
-                for stream in status.applied_configuration.streams
-            }
+            self._health.applied_configuration = _applied_from_proto(
+                status.applied_configuration.streams
+            )
             telemetry: capability_pb2.StreamTelemetry
             for telemetry in status.streams:
                 stream_health: StreamHealth = self._health.streams.setdefault(
@@ -763,11 +798,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         await self._require_active_peer(context, "confidence")
         received_count: int = 0
         async for sample in request_iterator:
-            if (
-                sample.width <= 0
-                or sample.height <= 0
-                or sample.row_stride_bytes < sample.width
-                or len(sample.data) != sample.row_stride_bytes * sample.height
+            if not _validate_image_layout(
+                sample.width,
+                sample.height,
+                sample.row_stride_bytes,
+                1,
+                sample.data,
             ):
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid confidence image layout")
             identity: common_pb2.SampleIdentity = sample.identity
@@ -802,10 +838,13 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Reject depth payloads outside the V3 live-wire contract."""
         if (
             sample.encoding != depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE
-            or sample.width <= 0
-            or sample.height <= 0
-            or sample.row_stride_bytes < sample.width * 2
-            or len(sample.data) != sample.row_stride_bytes * sample.height
+            or not _validate_image_layout(
+                sample.width,
+                sample.height,
+                sample.row_stride_bytes,
+                2,
+                sample.data,
+            )
             or abs(sample.unit_scale - 0.001) > 1e-9
             or sample.invalid_value != 0
         ):

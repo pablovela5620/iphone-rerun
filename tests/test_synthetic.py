@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from iphone_rerun.app import build_configuration_request
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.synthetic import (
     SyntheticSample,
@@ -13,6 +14,13 @@ from iphone_rerun.synthetic import (
     generate_h264_samples,
 )
 from iphone_rerun.synthetic_client import SyntheticNode
+from iphone_rerun.streams import (
+    CONFIDENCE_ARKIT,
+    DEPTH_ARKIT,
+    IMU_MOTION,
+    POSE_ARKIT,
+    VIDEO_ULTRAWIDE,
+)
 from iphone_rerun.v1 import control_pb2, video_pb2
 
 
@@ -49,6 +57,25 @@ async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> Non
             return
         await asyncio.sleep(0.02)
     raise AssertionError("condition did not become true")
+
+
+def test_coordinator_configuration_ids_are_advertised_by_synthetic_node() -> None:
+    """Every configurable stream is part of the node's advertised protocol IDs."""
+    configured_ids: set[str] = set(
+        build_configuration_request(
+            imu_enabled=True,
+            depth_enabled=True,
+            confidence_enabled=True,
+        )
+    )
+    advertised_ids: set[str] = {
+        SyntheticNode._protocol_stream_id(stream)
+        for stream in ("video", "pose", "imu", "depth", "confidence")
+    }
+
+    assert configured_ids <= advertised_ids
+    assert VIDEO_ULTRAWIDE in advertised_ids
+    assert VIDEO_ULTRAWIDE not in configured_ids
 
 
 @pytest.mark.anyio
@@ -146,8 +173,8 @@ async def test_synthetic_full_multimodal_lifecycle_over_loopback() -> None:
     )
     await node.start()
     expected_streams: set[str] = {
-        "video/synthetic", "pose/arkit", "imu/motion",
-        "depth/arkit", "confidence/arkit",
+        VIDEO_ULTRAWIDE, POSE_ARKIT, IMU_MOTION,
+        DEPTH_ARKIT, CONFIDENCE_ARKIT,
     }
     await wait_until(
         lambda: expected_streams.issubset(server.health.streams)
@@ -155,7 +182,7 @@ async def test_synthetic_full_multimodal_lifecycle_over_loopback() -> None:
         timeout=10.0,
     )
     assert all(server.health.capabilities[stream].supported for stream in expected_streams)
-    assert server.health.thermal_state == 1
+    assert server.health.thermal_state == "nominal"
     assert server.health.battery_level == 1.0
     await node.close()
     await server.stop()
@@ -177,16 +204,16 @@ async def test_synthetic_capability_subset_never_emits_unadvertised_depth() -> N
         streams="video,pose,imu",
     )
     await node.start()
-    await wait_until(lambda: server.health.streams.get("imu/motion") is not None)
-    assert server.health.capabilities["depth/arkit"].supported is False
-    assert "depth/arkit" not in server.health.streams
-    assert "confidence/arkit" not in server.health.streams
-    before_imu: int = server.health.streams["imu/motion"].sample_count
-    await server.request_configuration({"imu/motion": True, "depth/arkit": True})
-    await wait_until(lambda: "depth/arkit" in server.health.applied_configuration)
-    await wait_until(lambda: server.health.streams["imu/motion"].sample_count > before_imu)
-    assert server.health.applied_configuration["depth/arkit"].enabled is False
-    assert server.health.applied_configuration["depth/arkit"].detail
+    await wait_until(lambda: server.health.streams.get(IMU_MOTION) is not None)
+    assert server.health.capabilities[DEPTH_ARKIT].supported is False
+    assert DEPTH_ARKIT not in server.health.streams
+    assert CONFIDENCE_ARKIT not in server.health.streams
+    before_imu: int = server.health.streams[IMU_MOTION].sample_count
+    await server.request_configuration({IMU_MOTION: True, DEPTH_ARKIT: True})
+    await wait_until(lambda: DEPTH_ARKIT in server.health.applied_configuration)
+    await wait_until(lambda: server.health.streams[IMU_MOTION].sample_count > before_imu)
+    assert server.health.applied_configuration[DEPTH_ARKIT].enabled is False
+    assert server.health.applied_configuration[DEPTH_ARKIT].detail
     await node.close()
     await server.stop()
 
@@ -229,8 +256,8 @@ async def test_synthetic_imu_advances_while_video_rpc_is_backpressured() -> None
     await node.start()
     await asyncio.wait_for(server.video_started.wait(), timeout=5.0)
     await wait_until(
-        lambda: server.health.streams.get("imu/motion") is not None
-        and server.health.streams["imu/motion"].sample_count >= 5,
+        lambda: server.health.streams.get(IMU_MOTION) is not None
+        and server.health.streams[IMU_MOTION].sample_count >= 5,
     )
     assert server.health.sample_count == 0
     server.release_video.set()

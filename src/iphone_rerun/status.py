@@ -120,3 +120,5 @@ class CoordinatorStatus:
     """Video orphans evicted from bounded verification state."""
     association_pose_evictions: int = 0
     """Pose orphans evicted from bounded verification state."""
+    logging_dropped_events: int = 0
+    """Disposable live-logging events dropped by the bounded worker queue."""

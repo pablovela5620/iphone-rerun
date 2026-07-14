@@ -10,6 +10,13 @@ import numpy as np
 import tyro
 
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT
+from iphone_rerun.streams import (
+    CONFIDENCE_ARKIT,
+    DEPTH_ARKIT,
+    IMU_MOTION,
+    POSE_ARKIT,
+    VIDEO_ULTRAWIDE,
+)
 from iphone_rerun.depth import encode_depth_meters
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples, generate_synthetic_depth
 from iphone_rerun.v1 import (
@@ -24,7 +31,6 @@ from iphone_rerun.v1 import (
 )
 
 NODE_ID: Final[str] = "synthetic-cam"
-STREAM_ID: Final[str] = "video/synthetic"
 ALL_STREAMS: Final[tuple[str, ...]] = ("video", "pose", "imu", "depth", "confidence")
 
 
@@ -338,23 +344,22 @@ class SyntheticNode:
     def _protocol_stream_id(stream: str) -> str:
         """Map a CLI stream name to its fixed protocol identifier."""
         return {
-            "video": STREAM_ID,
-            "pose": "pose/arkit",
-            "imu": "imu/motion",
-            "depth": "depth/arkit",
-            "confidence": "confidence/arkit",
+            "video": VIDEO_ULTRAWIDE,
+            "pose": POSE_ARKIT,
+            "imu": IMU_MOTION,
+            "depth": DEPTH_ARKIT,
+            "confidence": CONFIDENCE_ARKIT,
         }[stream]
 
     @staticmethod
     def _short_stream_name(stream_id: str) -> str:
         """Map a fixed protocol identifier to its CLI stream name."""
         return {
-            STREAM_ID: "video",
-            "video/arkit": "video",
-            "pose/arkit": "pose",
-            "imu/motion": "imu",
-            "depth/arkit": "depth",
-            "confidence/arkit": "confidence",
+            VIDEO_ULTRAWIDE: "video",
+            POSE_ARKIT: "pose",
+            IMU_MOTION: "imu",
+            DEPTH_ARKIT: "depth",
+            CONFIDENCE_ARKIT: "confidence",
         }.get(stream_id, stream_id)
 
     async def _stream_video(
@@ -368,35 +373,26 @@ class SyntheticNode:
         epoch: int = self.stream_epoch
 
         async def paced_samples() -> AsyncIterator[video_pb2.VideoSample]:
-            sequence: int = 0
-            started_at: float = time.monotonic()
-            for _loop_index in range(self.loop_count):
-                sample: SyntheticSample
-                for sample in self.samples:
-                    sequence += 1
-                    target: float = started_at + (sequence - 1) / self.fps
-                    delay: float = target - time.monotonic()
-                    if delay > 0.0:
-                        await asyncio.sleep(delay)
-                    source_timestamp_ns: int = time.monotonic_ns()
-                    send_timestamp_ns: int = time.monotonic_ns()
-                    self.sent_count = sequence
-                    yield video_pb2.VideoSample(
-                        identity=common_pb2.SampleIdentity(
-                            node_id=NODE_ID,
-                            stream_id=STREAM_ID,
-                            session_id=self.session_id,
-                            stream_epoch=epoch,
-                            sequence=sequence,
-                            capture_id=sequence,
-                            source_timestamp_ns=source_timestamp_ns,
-                            clock_domain_id="python_monotonic",
-                        ),
-                        keyframe=sample.keyframe,
-                        codec_config_id=1,
-                        send_timestamp_ns=send_timestamp_ns,
-                        payload=sample.data,
-                    )
+            async for sequence, sample in self._paced_sequence():
+                source_timestamp_ns: int = time.monotonic_ns()
+                send_timestamp_ns: int = time.monotonic_ns()
+                self.sent_count = sequence
+                yield video_pb2.VideoSample(
+                    identity=common_pb2.SampleIdentity(
+                        node_id=NODE_ID,
+                        stream_id=VIDEO_ULTRAWIDE,
+                        session_id=self.session_id,
+                        stream_epoch=epoch,
+                        sequence=sequence,
+                        capture_id=sequence,
+                        source_timestamp_ns=source_timestamp_ns,
+                        clock_domain_id="python_monotonic",
+                    ),
+                    keyframe=sample.keyframe,
+                    codec_config_id=1,
+                    send_timestamp_ns=send_timestamp_ns,
+                    payload=sample.data,
+                )
 
         try:
             await stub.StreamVideo(paced_samples())
@@ -419,7 +415,7 @@ class SyntheticNode:
                     sequence += 1
                     await self._pace(started_at, sequence, self.fps)
                     yield pose_pb2.PoseSample(
-                        identity=self._identity("pose/arkit", epoch, sequence),
+                        identity=self._identity(POSE_ARKIT, epoch, sequence),
                         pose=pose_pb2.CameraPose(
                             translation_x=sequence * 0.01,
                             quaternion_w=1.0,
@@ -444,7 +440,7 @@ class SyntheticNode:
                 await self._pace(started_at, sequence, self.imu_rate)
                 phase: float = sequence / self.imu_rate
                 yield imu_pb2.ImuSample(
-                    identity=self._identity("imu/motion", epoch, sequence),
+                    identity=self._identity(IMU_MOTION, epoch, sequence),
                     accel_x=phase,
                     accel_y=phase * 2.0,
                     accel_z=1.0,
@@ -460,23 +456,18 @@ class SyntheticNode:
         epoch: int = self.stream_epoch
 
         async def samples() -> AsyncIterator[depth_pb2.DepthSample]:
-            sequence: int = 0
-            started_at: float = time.monotonic()
-            for _loop_index in range(self.loop_count):
-                for _sample in self.samples:
-                    sequence += 1
-                    await self._pace(started_at, sequence, self.fps)
-                    depth_hw: np.ndarray = generate_synthetic_depth(16, 12, sequence)
-                    yield depth_pb2.DepthSample(
-                        identity=self._identity("depth/arkit", epoch, sequence),
-                        width=16,
-                        height=12,
-                        row_stride_bytes=32,
-                        encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
-                        unit_scale=0.001,
-                        invalid_value=0,
-                        data=encode_depth_meters(depth_hw),
-                    )
+            async for sequence, _sample in self._paced_sequence():
+                depth_hw: np.ndarray = generate_synthetic_depth(16, 12, sequence)
+                yield depth_pb2.DepthSample(
+                    identity=self._identity(DEPTH_ARKIT, epoch, sequence),
+                    width=16,
+                    height=12,
+                    row_stride_bytes=32,
+                    encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+                    unit_scale=0.001,
+                    invalid_value=0,
+                    data=encode_depth_meters(depth_hw),
+                )
 
         await stub.StreamDepth(samples())
 
@@ -488,20 +479,15 @@ class SyntheticNode:
         epoch: int = self.stream_epoch
 
         async def samples() -> AsyncIterator[depth_pb2.ConfidenceSample]:
-            sequence: int = 0
-            started_at: float = time.monotonic()
-            for _loop_index in range(self.loop_count):
-                for _sample in self.samples:
-                    sequence += 1
-                    await self._pace(started_at, sequence, self.fps)
-                    pattern: bytes = bytes((index + sequence) % 3 for index in range(16 * 12))
-                    yield depth_pb2.ConfidenceSample(
-                        identity=self._identity("confidence/arkit", epoch, sequence),
-                        width=16,
-                        height=12,
-                        row_stride_bytes=16,
-                        data=pattern,
-                    )
+            async for sequence, _sample in self._paced_sequence():
+                pattern: bytes = bytes((index + sequence) % 3 for index in range(16 * 12))
+                yield depth_pb2.ConfidenceSample(
+                    identity=self._identity(CONFIDENCE_ARKIT, epoch, sequence),
+                    width=16,
+                    height=12,
+                    row_stride_bytes=16,
+                    data=pattern,
+                )
 
         await stub.StreamConfidence(samples())
 
@@ -522,6 +508,17 @@ class SyntheticNode:
             source_timestamp_ns=time.monotonic_ns(),
             clock_domain_id="python_monotonic",
         )
+
+    async def _paced_sequence(self) -> AsyncIterator[tuple[int, SyntheticSample]]:
+        """Yield each repeated synthetic sample on the shared image cadence."""
+        sequence: int = 0
+        started_at: float = time.monotonic()
+        for _loop_index in range(self.loop_count):
+            sample: SyntheticSample
+            for sample in self.samples:
+                sequence += 1
+                await self._pace(started_at, sequence, self.fps)
+                yield sequence, sample
 
     @staticmethod
     async def _pace(started_at: float, sequence: int, rate_hz: int) -> None:

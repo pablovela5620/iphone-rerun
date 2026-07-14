@@ -93,6 +93,120 @@ private func sample(
     #expect(manifest.errors.contains { $0.kind == "interrupted_partial" })
 }
 
+@Test func interruptedPartialRecoveryIsPersistedDuringInitialization() async throws {
+    let root = try temporaryDirectory()
+    var first: RecorderActor? = try RecorderActor(
+        storageRoot: root, recordingID: "persisted-recovery", nodeID: "node", clockID: "clock"
+    )
+    try await first?.start()
+    await first?.record(sample(sequence: 1, time: 0, keyframe: true, bytes: 1_100_000))
+    first = nil
+
+    _ = try RecorderActor(
+        storageRoot: root, recordingID: "persisted-recovery", nodeID: "node", clockID: "clock"
+    )
+
+    let manifestURL = root.appendingPathComponent("persisted-recovery/manifest.json")
+    let persisted = try JSONDecoder().decode(
+        RecordingManifest.self, from: Data(contentsOf: manifestURL)
+    )
+    #expect(persisted.segments[0].state == .recoveryNeeded)
+    #expect(persisted.errors.contains { $0.kind == "interrupted_partial" })
+}
+
+@Test func initializationAdoptsSealedFileLeftBehindBeforeManifestUpdate() async throws {
+    let root = try temporaryDirectory()
+    let recordingDirectory = root.appendingPathComponent("sealed-orphan", isDirectory: true)
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: "sealed-orphan", nodeID: "node", clockID: "clock"
+    )
+    try await recorder.start()
+    await recorder.record(sample(sequence: 1, time: 0, keyframe: true))
+    await recorder.finish()
+    let manifestURL = recordingDirectory.appendingPathComponent("manifest.json")
+    var stale = try JSONDecoder().decode(
+        RecordingManifest.self, from: Data(contentsOf: manifestURL)
+    )
+    stale.segments[0].state = .open
+    stale.segments[0].byteSize = 0
+    stale.segments[0].sha256 = ""
+    try JSONEncoder().encode(stale).write(to: manifestURL)
+
+    let resumed = try RecorderActor(
+        storageRoot: root, recordingID: "sealed-orphan", nodeID: "node", clockID: "clock"
+    )
+
+    let adopted = await resumed.currentManifest().segments[0]
+    let sealed = recordingDirectory.appendingPathComponent("segment-000000.mcap")
+    let data = try Data(contentsOf: sealed)
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    #expect(adopted.state == .sealed)
+    #expect(adopted.byteSize == data.count)
+    #expect(adopted.sha256 == digest)
+}
+
+@Test func latchedWriterFailureAggregatesEveryLaterDroppedSampleAtFinish() async throws {
+    let root = try temporaryDirectory()
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: "post-failure", nodeID: "node", clockID: "clock",
+        configuration: RecorderConfiguration(targetDurationNs: 1, softSizeBytes: .max)
+    )
+    try await recorder.start()
+    await recorder.record(sample(sequence: 1, time: 0, keyframe: true))
+    await recorder.record(sample(sequence: 2, time: 2))
+    let collision = root.appendingPathComponent("post-failure/segment-000000.mcap")
+    try FileManager.default.createDirectory(at: collision, withIntermediateDirectories: false)
+    await recorder.record(sample(sequence: 3, time: 3, keyframe: true))
+    await recorder.record(sample(sequence: 4, time: 4))
+    await recorder.record(sample(sequence: 5, time: 5))
+    await recorder.finish()
+
+    let manifest = await recorder.currentManifest()
+    let error = try #require(manifest.errors.first { $0.kind == "post_failure_drop" })
+    #expect(error.gap?.firstSequence == 4)
+    #expect(error.gap?.lastSequence == 5)
+    #expect(error.gap?.count == 2)
+    #expect(!manifest.complete)
+}
+
+@Test func finalSealFailureLatchesAndCannotMarkManifestComplete() async throws {
+    let root = try temporaryDirectory()
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: "failed-finish", nodeID: "node", clockID: "clock"
+    )
+    try await recorder.start()
+    await recorder.record(sample(sequence: 1, time: 0, keyframe: true))
+    let collision = root.appendingPathComponent("failed-finish/segment-000000.mcap")
+    try FileManager.default.createDirectory(at: collision, withIntermediateDirectories: false)
+
+    await recorder.finish()
+
+    let manifest = await recorder.currentManifest()
+    #expect(!manifest.complete)
+    #expect(manifest.errors.contains { $0.kind == "writer_failure" })
+}
+
+@Test func recorderRejectsExhaustedSegmentIndexWithoutWrapping() async throws {
+    let root = try temporaryDirectory()
+    let recordingDirectory = root.appendingPathComponent("exhausted", isDirectory: true)
+    try FileManager.default.createDirectory(at: recordingDirectory, withIntermediateDirectories: true)
+    let manifest = """
+    {"manifest_schema_version":1,"recording_id":"exhausted","node_id":"node",
+    "sessions":[],"applied_configuration":"{}","capabilities":"{}","clock_id":"clock",
+    "time_basis":"recorder_monotonic_ns","segments":[{"index":4294967295,
+    "segment_id":"segment-4294967295","state":"sealed","byte_size":1,"sha256":"a",
+    "channels":[],"calibration_versions":[],"config_versions":[]}],"errors":[],"complete":false}
+    """
+    try Data(manifest.utf8).write(
+        to: recordingDirectory.appendingPathComponent("manifest.json")
+    )
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: "exhausted", nodeID: "node", clockID: "clock"
+    )
+
+    await #expect(throws: RecorderError.self) { try await recorder.start() }
+}
+
 @Test func ingressRecordsRapidMultiStreamSubmissionsInOrder() async throws {
     let root = try temporaryDirectory()
     let recorder = try RecorderActor(
@@ -146,12 +260,18 @@ private func sample(
 private actor MockTransfer: TransferTransport {
     var plan: IphoneRerun_V1_TransferPlan
     var acknowledgements: [IphoneRerun_V1_SegmentAck]
+    var restartOffset: UInt64?
     var reports = 0
     var uploads: [[IphoneRerun_V1_SegmentChunk]] = []
 
-    init(plan: IphoneRerun_V1_TransferPlan, acknowledgements: [IphoneRerun_V1_SegmentAck]) {
+    init(
+        plan: IphoneRerun_V1_TransferPlan,
+        acknowledgements: [IphoneRerun_V1_SegmentAck],
+        restartOffset: UInt64? = nil
+    ) {
         self.plan = plan
         self.acknowledgements = acknowledgements
+        self.restartOffset = restartOffset
     }
 
     func reportInventory(_ inventory: IphoneRerun_V1_TransferInventory) -> IphoneRerun_V1_TransferPlan {
@@ -163,7 +283,11 @@ private actor MockTransfer: TransferTransport {
         var chunks: [IphoneRerun_V1_SegmentChunk] = []
         while let chunk = try await source.next() { chunks.append(chunk) }
         uploads.append(chunks)
-        return acknowledgements.removeFirst()
+        let acknowledgement = acknowledgements.removeFirst()
+        if !acknowledgement.error.isEmpty, let restartOffset, !plan.segments.isEmpty {
+            plan.segments[0].nextOffset = restartOffset
+        }
+        return acknowledgement
     }
 
     func capturedUploads() -> [[IphoneRerun_V1_SegmentChunk]] { uploads }
@@ -224,14 +348,17 @@ private func transferFixture(
     accepted.segmentID = item.segmentID
     accepted.durableOffset = 1_000
     accepted.verified = true
-    let transport = MockTransfer(plan: plan, acknowledgements: [rejected, accepted])
+    let transport = MockTransfer(
+        plan: plan, acknowledgements: [rejected, accepted], restartOffset: 250
+    )
     let agent = try TransferAgent(
         nodeID: "node", stateURL: root.appendingPathComponent("state.json"),
         transport: transport, pace: .zero
     )
     try await agent.synchronize(recordingID: "recording", segments: [segment])
     let uploads = await transport.capturedUploads()
-    #expect(uploads.map { $0.first?.offset } == [500, 0])
+    #expect(uploads.map { $0.first?.offset } == [500, 250])
+    #expect(await transport.reports == 2)
 
     item.verified = true
     plan.segments = [item]

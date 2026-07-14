@@ -808,6 +808,15 @@ public actor NodeRuntime<Transport: ClientTransport> {
         case .start:
             let hadRecorder = recorder != nil
             await startRecorderIfNeeded()
+            if recordingStorageRoot != nil, recorder == nil {
+                let detail = metrics.withLock { $0.lastError }
+                transition(to: .ready)
+                sendAck(
+                    commandID: command.commandID, state: .ready,
+                    error: detail.isEmpty ? "recorder failed to start" : detail
+                )
+                return
+            }
             // The welcome-time transfer kick is a no-op on a fresh launch
             // (no recorder yet), so segments pending from a previous run
             // start uploading here, once the resumed recorder exists.
@@ -903,10 +912,21 @@ public actor NodeRuntime<Transport: ClientTransport> {
             await stopStreamingIfNeeded(countDiscardedAsDrops: true)
             await recorderIngress?.close()
             await recorder?.finish()
+            let activeTransfer = transferTask
+            activeTransfer?.cancel()
+            _ = await activeTransfer?.result
+            transferTask = nil
+            let finalManifest: RecordingManifest? = if let recorder {
+                await recorder.currentManifest()
+            } else {
+                nil
+            }
             if let recorder { try? await transfer(recorder: recorder, client: client) }
             recorder = nil
             recorderIngress = nil
-            recordingDefaults?.removeObject(forKey: recordingDefaultsKey)
+            if finalManifest?.complete == true {
+                recordingDefaults?.removeObject(forKey: recordingDefaultsKey)
+            }
             transition(to: .ready)
             sendAck(commandID: command.commandID, state: .ready)
         case .unspecified, .UNRECOGNIZED:
@@ -1109,7 +1129,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private func disconnected(_ error: Error) async {
-        transferTask?.cancel()
+        let activeTransfer = transferTask
+        activeTransfer?.cancel()
+        _ = await activeTransfer?.result
         transferTask = nil
         metrics.withLock { $0.lastError = String(describing: error) }
         if recorder != nil {
@@ -1302,14 +1324,50 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private func startTransfer(client: GRPCClient<Transport>) {
-        transferTask?.cancel()
+        let previous = transferTask
+        previous?.cancel()
         guard let recorder else { return }
-        transferTask = Task { try? await self.transfer(recorder: recorder, client: client) }
+        transferTask = Task {
+            _ = await previous?.result
+            try? await self.transfer(recorder: recorder, client: client)
+        }
     }
 
     private func transfer(recorder: RecorderActor, client: GRPCClient<Transport>) async throws {
-        let manifest = await recorder.currentManifest()
-        let recordingDirectory = await recorder.directory
+        let currentManifest = await recorder.currentManifest()
+        let currentDirectory = await recorder.directory
+        var recordings: [(RecordingManifest, URL)] = [(currentManifest, currentDirectory)]
+        if let root = recordingStorageRoot,
+           let directories = try? FileManager.default.contentsOfDirectory(
+               at: root, includingPropertiesForKeys: [.isDirectoryKey]
+           ) {
+            for directory in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where directory.standardizedFileURL != currentDirectory.standardizedFileURL {
+                let manifestURL = directory.appendingPathComponent("manifest.json")
+                guard let data = try? Data(contentsOf: manifestURL),
+                      let manifest = try? JSONDecoder().decode(RecordingManifest.self, from: data)
+                else { continue }
+                recordings.append((manifest, directory))
+            }
+        }
+        var firstError: (any Error)?
+        for (manifest, recordingDirectory) in recordings {
+            do {
+                try await synchronize(
+                    manifest: manifest, recordingDirectory: recordingDirectory, client: client
+                )
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func synchronize(
+        manifest: RecordingManifest,
+        recordingDirectory: URL,
+        client: GRPCClient<Transport>
+    ) async throws {
         let segments: [TransferSegment] = manifest.segments.compactMap { segment in
             let state: IphoneRerun_V1_SegmentState
             let filename: String

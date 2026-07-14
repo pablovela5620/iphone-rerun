@@ -10,6 +10,7 @@ import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
+from iphone_rerun.observations import ObservedIdentity, read_live_observations
 from iphone_rerun.server import AppliedStreamHealth, CoordinatorServer, StreamHealth
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
@@ -270,6 +271,44 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     assert coordinator.health.recording.recording_id == "recording-1"
     assert coordinator.health.recording.active is True
     assert coordinator.health.recording.segment_index == 7
+
+
+@pytest.mark.anyio
+async def test_recording_status_transition_persists_unique_observation_sidecars(
+    coordinator: CoordinatorServer,
+) -> None:
+    """Stopping or replacing a recording durably snapshots its live identities."""
+    first_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 1, 1, 1, 10)
+    second_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 2, 1, 1, 20)
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        recording=control_pb2.RecordingState(recording_id="recording-a", active=True),
+    ))
+    coordinator._observed_identities_by_recording["recording-a"] = {first_identity}
+
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_READY,
+        recording=control_pb2.RecordingState(recording_id="recording-a", active=False),
+    ))
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        recording=control_pb2.RecordingState(recording_id="recording-b", active=True),
+    ))
+    coordinator._observed_identities_by_recording["recording-b"] = {second_identity}
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        recording=control_pb2.RecordingState(recording_id="recording-c", active=True),
+    ))
+    coordinator._persist_live_observations("recording-a")
+
+    first = read_live_observations(
+        coordinator._observation_root / f"{coordinator.session_id}-recording-a.json"
+    )
+    second = read_live_observations(
+        coordinator._observation_root / f"{coordinator.session_id}-recording-b.json"
+    )
+    assert first is not None and first.identities == [first_identity]
+    assert second is not None and second.identities == [second_identity]
 
 
 @pytest.mark.anyio

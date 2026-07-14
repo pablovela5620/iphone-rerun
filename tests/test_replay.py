@@ -6,6 +6,7 @@ from typing import Any
 
 from mcap_protobuf.writer import Writer
 
+from iphone_rerun.mcap_events import accepted_segment_paths
 from iphone_rerun.replay import replay_recording
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
@@ -101,3 +102,19 @@ def test_replay_writes_master_data_to_the_output_rrd(tmp_path: Path) -> None:
     count: int = replay_recording(tmp_path, "recording", output_rrd)
     assert count == 1
     assert output_rrd.stat().st_size > len(payload) // 2
+
+
+def test_accepted_segments_sort_by_numeric_suffix_with_lexical_fallback(tmp_path: Path) -> None:
+    """Swift segment indexes retain numeric order across width expansion."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    for name in ("segment-1000000.mcap", "segment-999999.mcap"):
+        (accepted / name).touch()
+    assert [path.name for path in accepted_segment_paths(tmp_path, "recording")] == [
+        "segment-999999.mcap", "segment-1000000.mcap",
+    ]
+
+    (accepted / "custom.mcap").touch()
+    assert [path.name for path in accepted_segment_paths(tmp_path, "recording")] == [
+        "custom.mcap", "segment-1000000.mcap", "segment-999999.mcap",
+    ]

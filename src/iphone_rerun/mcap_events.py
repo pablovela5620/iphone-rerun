@@ -1,5 +1,6 @@
 """Decode authoritative protobuf MCAP messages into coordinator domain events."""
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -172,4 +173,16 @@ def iter_segment_events(
 
 def accepted_segment_paths(root: Path, recording_id: str) -> list[Path]:
     """Return accepted immutable segments in deterministic segment order."""
-    return sorted((root / "accepted" / recording_id).glob("*.mcap"))
+    paths: list[Path] = list((root / "accepted" / recording_id).glob("*.mcap"))
+    matches: list[re.Match[str] | None] = [
+        re.fullmatch(r"segment-(\d+)\.mcap", path.name) for path in paths
+    ]
+    if all(match is not None for match in matches):
+        return [
+            path for _index, path in sorted(
+                (int(match.group(1)), path)
+                for path, match in zip(paths, matches, strict=True)
+                if match is not None
+            )
+        ]
+    return sorted(paths)

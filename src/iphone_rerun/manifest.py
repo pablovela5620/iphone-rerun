@@ -1,7 +1,7 @@
 """Typed pyserde mirror of the device-owned V4 recording manifest."""
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 import serde
 
@@ -19,6 +19,17 @@ class ManifestRange:
     """First observed value."""
     last: int
     """Last observed value."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class ManifestTimeRange:
+    """Inclusive recorder-monotonic time range."""
+
+    start: int
+    """First recorder-monotonic timestamp."""
+    end: int
+    """Last recorder-monotonic timestamp."""
 
 
 @serde.serde
@@ -51,13 +62,13 @@ class ManifestSegment:
     """Current or sealed byte length."""
     sha256: str
     """Whole-file hash when sealed."""
-    time_range: ManifestRange
+    time_range: ManifestTimeRange | None = None
     """Recorder-monotonic log-time range."""
     channels: list[ManifestChannel] = field(default_factory=list)
     """Per-stream/epoch sequence summaries."""
     calibration_versions: list[str] = field(default_factory=list)
     """Calibration versions embedded in this segment."""
-    configuration_versions: list[str] = field(default_factory=list)
+    config_versions: list[str] = field(default_factory=list)
     """Configuration versions embedded in this segment."""
 
 
@@ -81,8 +92,12 @@ class ManifestGap:
     """Affected logical stream."""
     epoch: int
     """Affected stream epoch."""
-    sequence_range: ManifestRange
-    """Sequences not recorded."""
+    first_sequence: int
+    """First sequence not recorded."""
+    last_sequence: int
+    """Last sequence not recorded."""
+    count: int
+    """Number of dropped samples represented by the range."""
 
 
 @serde.serde
@@ -111,10 +126,10 @@ class RecordingManifest:
     """Stable source node identifier."""
     sessions: list[ManifestSession] = field(default_factory=list)
     """Coordinator sessions attached to this recording."""
-    applied_configuration: dict[str, Any] = field(default_factory=dict)
-    """Applied capture configuration snapshot."""
-    capabilities: dict[str, Any] = field(default_factory=dict)
-    """Runtime capability snapshot."""
+    applied_configuration: str = "{}"
+    """Applied capture configuration snapshot encoded as JSON text."""
+    capabilities: str = "{}"
+    """Runtime capability snapshot encoded as JSON text."""
     clock_id: str = ""
     """Authoritative native clock identifier."""
     time_basis: str = "recorder_monotonic_ns"
@@ -123,3 +138,5 @@ class RecordingManifest:
     """Ordered recording segments."""
     errors: list[ManifestError] = field(default_factory=list)
     """Truthful recording failures and exact gaps."""
+    complete: bool = False
+    """Whether recording finalization completed without a latched failure."""

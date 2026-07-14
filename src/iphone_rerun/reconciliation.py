@@ -106,6 +106,14 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
             time_range=ReconciliationRange(min(timestamps), max(timestamps)),
             sequence_range=ReconciliationRange(min(sequences), max(sequences)),
         ))
+    for stream_id, corrupt in sorted(corrupt_by_stream_id.items()):
+        reports.append(StreamReconciliation(
+            node_id="", stream_id=stream_id, epoch=0,
+            master=0, live_observed=0, missing_live=0, duplicates=0,
+            conflicts=0, corrupt=corrupt,
+            time_range=ReconciliationRange(0, 0),
+            sequence_range=ReconciliationRange(0, 0),
+        ))
     report: ReconciliationReport = ReconciliationReport(
         schema_version=1, recording_id=recording_id, streams=reports,
     )

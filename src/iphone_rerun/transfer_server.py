@@ -91,7 +91,7 @@ class TransferRegistry:
 
 def _safe_component(value: str, label: str) -> str:
     """Validate one path component received over the network."""
-    if not value or SAFE_COMPONENT.fullmatch(value) is None:
+    if not value or not value.strip(".") or SAFE_COMPONENT.fullmatch(value) is None:
         raise ValueError(f"invalid {label}")
     return value
 
@@ -107,6 +107,7 @@ def _sha256(path: Path) -> str:
 
 def _find_verified(
     registry: TransferRegistry,
+    node_id: str,
     recording_id: str,
     segment_id: str,
     byte_size: int,
@@ -117,7 +118,8 @@ def _find_verified(
     return next(
         (
             entry for entry in registry.segments
-            if entry.recording_id == recording_id
+            if entry.node_id == node_id
+            and entry.recording_id == recording_id
             and entry.segment_id == segment_id
             and entry.byte_size == byte_size
             and entry.sha256 == sha256
@@ -194,8 +196,19 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                 if descriptor.state == transfer_pb2.SEGMENT_STATE_RECOVERY_CANDIDATE
                 else "sealed"
             )
+            existing: VerifiedSegment | None = next(
+                (
+                    entry for entry in registry.segments
+                    if entry.recording_id == recording_id and entry.segment_id == segment_id
+                ),
+                None,
+            )
+            if existing is not None and (
+                existing.byte_size != descriptor.byte_size or existing.sha256 != descriptor.sha256
+            ):
+                continue
             verified: VerifiedSegment | None = _find_verified(
-                registry, recording_id, segment_id,
+                registry, request.node_id, recording_id, segment_id,
                 descriptor.byte_size, descriptor.sha256, expected_disposition,
             )
             if verified is not None:
@@ -248,6 +261,21 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     disposition=expected_disposition,
                 )
                 write_json_atomic(self._checkpoint_path(recording_id, segment_id), checkpoint, self._metadata_fsync)
+            elif checkpoint.durable_offset == checkpoint.total_size:
+                accepted: VerifiedSegment = self._complete(part, checkpoint)
+                remaining: list[VerifiedSegment] = [
+                    entry for entry in registry.segments
+                    if not (entry.recording_id == recording_id and entry.segment_id == segment_id)
+                ]
+                registry = TransferRegistry(segments=[*remaining, accepted])
+                self._save_registry(registry)
+                self._checkpoint_path(recording_id, segment_id).unlink(missing_ok=True)
+                plans.append(transfer_pb2.SegmentPlan(
+                    segment_id=segment_id,
+                    verified=True,
+                    next_offset=checkpoint.total_size,
+                ))
+                continue
             plans.append(transfer_pb2.SegmentPlan(segment_id=segment_id, next_offset=checkpoint.durable_offset))
         return transfer_pb2.TransferPlan(recording_id=recording_id, segments=plans)
 
@@ -274,7 +302,8 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                 if rpc_registry is None:
                     rpc_registry = self._load_registry()
                 already_verified: VerifiedSegment | None = _find_verified(
-                    rpc_registry, recording_id, segment_id, chunk.total_size, chunk.sha256,
+                    rpc_registry, chunk.node_id, recording_id, segment_id,
+                    chunk.total_size, chunk.sha256,
                 )
                 if already_verified is not None:
                     yield transfer_pb2.SegmentAck(
@@ -345,16 +374,28 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     verified=True,
                 )
             except (OSError, ValueError) as error:
-                if chunk.recording_id and segment_id:
-                    try:
-                        self._quarantine(chunk.recording_id, segment_id)
-                    except ValueError:
-                        pass
+                try:
+                    safe_recording_id: str = _safe_component(chunk.recording_id, "recording_id")
+                    safe_segment_id: str = _safe_component(segment_id, "segment_id")
+                except ValueError:
+                    pass
+                else:
+                    self._quarantine(safe_recording_id, safe_segment_id)
                 yield transfer_pb2.SegmentAck(segment_id=segment_id, error=str(error))
                 return
 
     def _complete(self, part: Path, checkpoint: SegmentCheckpoint) -> VerifiedSegment:
         """Verify and atomically promote a completed staged segment."""
+        existing: VerifiedSegment | None = next(
+            (
+                entry for entry in self._load_registry().segments
+                if entry.recording_id == checkpoint.recording_id
+                and entry.segment_id == checkpoint.segment_id
+            ),
+            None,
+        )
+        if existing is not None and existing.sha256 != checkpoint.sha256:
+            raise ValueError("immutable verified segment SHA-256 differs")
         if part.stat().st_size != checkpoint.total_size:
             raise ValueError("completed segment length mismatch")
         if _sha256(part) != checkpoint.sha256:
@@ -368,6 +409,7 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
             destination: Path = self.root / "accepted" / checkpoint.recording_id / f"{checkpoint.segment_id}.mcap"
             destination.parent.mkdir(parents=True, exist_ok=True)
             part.replace(destination)
+            self._fsync_directory(destination.parent)
             return VerifiedSegment(
                 node_id=checkpoint.node_id, recording_id=checkpoint.recording_id,
                 segment_id=checkpoint.segment_id, index=checkpoint.index,
@@ -377,7 +419,16 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
         original: Path = self.root / "recovery" / checkpoint.recording_id / f"{checkpoint.segment_id}.mcap"
         original.parent.mkdir(parents=True, exist_ok=True)
         part.replace(original)
+        self._fsync_directory(original.parent)
         return self._recover(original, checkpoint)
+
+    def _fsync_directory(self, directory: Path) -> None:
+        """Synchronize a directory after promoting a staged file into it."""
+        descriptor: int = os.open(directory, os.O_RDONLY)
+        try:
+            self._metadata_fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
     def _recover(self, original: Path, checkpoint: SegmentCheckpoint) -> VerifiedSegment:
         """Preserve a candidate and derive an official-CLI recovered MCAP."""

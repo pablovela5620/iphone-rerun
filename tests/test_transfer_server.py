@@ -1,6 +1,8 @@
 """Behavioral tests for durable V4 segment transfer."""
 
 import hashlib
+import os
+import stat
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -10,7 +12,12 @@ import pytest
 from mcap_protobuf.writer import Writer
 
 from iphone_rerun.server import CoordinatorServer
-from iphone_rerun.transfer_server import TransferServicer
+from iphone_rerun.transfer_server import (
+    SegmentCheckpoint,
+    TransferRegistry,
+    TransferServicer,
+    VerifiedSegment,
+)
 from iphone_rerun.v1 import common_pb2, transfer_pb2, transfer_pb2_grpc, video_pb2
 
 
@@ -77,6 +84,42 @@ async def test_upload_resumes_from_durable_offset_after_server_restart(tmp_path:
     await run_server(first=True)
     resumed: transfer_pb2.TransferPlan = await run_server(first=False)
     assert resumed.segments[0].next_offset == 64
+
+
+@pytest.mark.anyio
+async def test_inventory_completes_checkpoint_already_at_eof(tmp_path: Path) -> None:
+    """A crash after checkpointing the last byte completes during inventory."""
+    payload: bytes = _segment(tmp_path / "source.mcap")
+    digest: str = hashlib.sha256(payload).hexdigest()
+    root: Path = tmp_path / "store"
+    service: TransferServicer = TransferServicer(root)
+    inventory = transfer_pb2.TransferInventory(
+        node_id="phone", recording_id="recording",
+        segments=[transfer_pb2.SegmentDescriptor(
+            recording_id="recording", segment_id="segment-1", index=1,
+            byte_size=len(payload), sha256=digest,
+            state=transfer_pb2.SEGMENT_STATE_SEALED,
+        )],
+    )
+    await service.ReportInventory(inventory, object())
+
+    async def upload() -> AsyncIterator[transfer_pb2.SegmentChunk]:
+        yield transfer_pb2.SegmentChunk(
+            node_id="phone", recording_id="recording", segment_id="segment-1",
+            total_size=len(payload), sha256=digest, offset=0, data=payload,
+        )
+
+    original_complete = service._complete
+    service._complete = lambda _part, _checkpoint: (_ for _ in ()).throw(RuntimeError("crash"))  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="crash"):
+        [ack async for ack in service.UploadSegment(upload(), object())]
+    service._complete = original_complete  # type: ignore[method-assign]
+
+    plan = await service.ReportInventory(inventory, object())
+
+    assert plan.segments[0].verified
+    assert (root / "accepted" / "recording" / "segment-1.mcap").is_file()
+    assert not (root / "staging" / "recording" / "segment-1.checkpoint.json").exists()
 
 
 @pytest.mark.anyio
@@ -200,6 +243,126 @@ async def test_verified_reupload_is_idempotent(tmp_path: Path) -> None:
     assert plan.segments[0].verified
     repeated = [ack async for ack in service.UploadSegment(upload(), object())]
     assert repeated[-1].verified
+
+
+@pytest.mark.anyio
+async def test_verified_segment_cannot_be_overwritten_by_changed_tuple(tmp_path: Path) -> None:
+    """Inventory omits and completion refuses a changed immutable segment."""
+    root: Path = tmp_path / "store"
+    service: TransferServicer = TransferServicer(root)
+    accepted: Path = root / "accepted" / "recording" / "segment-1.mcap"
+    accepted.parent.mkdir(parents=True)
+    accepted.write_bytes(b"authoritative")
+    original: VerifiedSegment = VerifiedSegment(
+        node_id="phone", recording_id="recording", segment_id="segment-1", index=1,
+        byte_size=len(b"authoritative"), sha256=hashlib.sha256(b"authoritative").hexdigest(),
+        path="accepted/recording/segment-1.mcap", disposition="sealed",
+    )
+    service._save_registry(TransferRegistry(segments=[original]))
+    changed_payload: bytes = _segment(tmp_path / "changed.mcap")
+    changed_digest: str = hashlib.sha256(changed_payload).hexdigest()
+    inventory = transfer_pb2.TransferInventory(
+        node_id="phone", recording_id="recording",
+        segments=[transfer_pb2.SegmentDescriptor(
+            recording_id="recording", segment_id="segment-1", index=1,
+            byte_size=len(changed_payload), sha256=changed_digest,
+            state=transfer_pb2.SEGMENT_STATE_SEALED,
+        )],
+    )
+
+    plan = await service.ReportInventory(inventory, object())
+
+    assert list(plan.segments) == []
+    assert not (root / "staging" / "recording" / "segment-1.checkpoint.json").exists()
+    part: Path = root / "staging" / "recording" / "segment-1.part"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(changed_payload)
+    checkpoint = SegmentCheckpoint(
+        node_id="phone", recording_id="recording", segment_id="segment-1", index=1,
+        total_size=len(changed_payload), sha256=changed_digest,
+        durable_offset=len(changed_payload), prefix_sha256=changed_digest, disposition="sealed",
+    )
+    with pytest.raises(ValueError, match="immutable"):
+        service._complete(part, checkpoint)
+    assert accepted.read_bytes() == b"authoritative"
+
+
+@pytest.mark.anyio
+async def test_verified_lookup_requires_matching_node(tmp_path: Path) -> None:
+    """A second node cannot claim another node's verified tuple."""
+    payload: bytes = _segment(tmp_path / "source.mcap")
+    digest: str = hashlib.sha256(payload).hexdigest()
+    service: TransferServicer = TransferServicer(tmp_path / "store")
+    entry = VerifiedSegment(
+        node_id="phone-a", recording_id="recording", segment_id="segment-1", index=1,
+        byte_size=len(payload), sha256=digest,
+        path="accepted/recording/segment-1.mcap", disposition="sealed",
+    )
+    service._save_registry(TransferRegistry(segments=[entry]))
+    inventory = transfer_pb2.TransferInventory(
+        node_id="phone-b", recording_id="recording",
+        segments=[transfer_pb2.SegmentDescriptor(
+            recording_id="recording", segment_id="segment-1", index=1,
+            byte_size=len(payload), sha256=digest, state=transfer_pb2.SEGMENT_STATE_SEALED,
+        )],
+    )
+
+    plan = await service.ReportInventory(inventory, object())
+
+    assert not plan.segments[0].verified
+
+
+@pytest.mark.anyio
+async def test_path_components_and_error_quarantine_cannot_escape_root(tmp_path: Path) -> None:
+    """Pure-dot and absolute identifiers never reach quarantine path joins."""
+    service: TransferServicer = TransferServicer(tmp_path / "store")
+    for component in (".", "..", "..."):
+        inventory = transfer_pb2.TransferInventory(
+            node_id="phone", recording_id=component,
+            segments=[transfer_pb2.SegmentDescriptor(segment_id="segment-1")],
+        )
+        with pytest.raises(ValueError, match="recording_id"):
+            await service.ReportInventory(inventory, object())
+
+    victim: Path = tmp_path / "victim.part"
+    victim.write_bytes(b"keep")
+
+    async def invalid() -> AsyncIterator[transfer_pb2.SegmentChunk]:
+        yield transfer_pb2.SegmentChunk(
+            node_id="phone", recording_id="recording", segment_id=str(victim.with_suffix("")),
+            total_size=1, sha256="a" * 64, offset=0, data=b"x",
+        )
+
+    acknowledgements = [ack async for ack in service.UploadSegment(invalid(), object())]
+    assert acknowledgements[-1].error == "invalid segment_id"
+    assert victim.read_bytes() == b"keep"
+
+
+def test_completed_rename_fsyncs_destination_directory(tmp_path: Path) -> None:
+    """Promotion synchronizes the directory containing the accepted rename."""
+    synchronized_directories: list[int] = []
+
+    def metadata_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            synchronized_directories.append(fd)
+
+    payload: bytes = _segment(tmp_path / "source.mcap")
+    digest: str = hashlib.sha256(payload).hexdigest()
+    service: TransferServicer = TransferServicer(
+        tmp_path / "store", metadata_fsync=metadata_fsync,
+    )
+    part: Path = tmp_path / "store" / "staging" / "recording" / "segment-1.part"
+    part.parent.mkdir(parents=True)
+    part.write_bytes(payload)
+    checkpoint = SegmentCheckpoint(
+        node_id="phone", recording_id="recording", segment_id="segment-1", index=1,
+        total_size=len(payload), sha256=digest, durable_offset=len(payload),
+        prefix_sha256=digest, disposition="sealed",
+    )
+
+    service._complete(part, checkpoint)
+
+    assert synchronized_directories
 
 
 @pytest.mark.anyio

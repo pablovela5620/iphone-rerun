@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from mcap.writer import Writer as RawWriter
 from mcap_protobuf.writer import Writer
 
 from iphone_rerun.observations import LiveObservationSidecar, ObservedIdentity, write_live_observations
@@ -54,3 +55,29 @@ def test_reconciliation_reports_live_gap_duplicate_and_conflict(tmp_path: Path) 
     assert stream.sequence_range.first == 1
     assert stream.sequence_range.last == 3
     assert (tmp_path / "accepted" / "recording" / "reconciliation.json").is_file()
+
+
+def test_reconciliation_surfaces_stream_with_only_corrupt_payloads(tmp_path: Path) -> None:
+    """A stream remains visible when none of its protobuf payloads decode."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    with (accepted / "segment-000001.mcap").open("wb") as output:
+        writer = RawWriter(output, compression=None)
+        writer.start(profile="protobuf")
+        schema_id: int = writer.register_schema(
+            video_pb2.VideoSample.DESCRIPTOR.full_name, "protobuf", b"",
+        )
+        channel_id: int = writer.register_channel("/video", "protobuf", schema_id)
+        writer.add_message(channel_id, log_time=1, data=b"\x80", publish_time=1)
+        writer.finish()
+
+    report = reconcile_recording(tmp_path, "recording")
+
+    stream = report.streams[0]
+    assert stream.node_id == ""
+    assert stream.stream_id == "video/ultrawide"
+    assert stream.epoch == 0
+    assert stream.master == 0
+    assert stream.corrupt == 1
+    assert stream.time_range.first == stream.time_range.last == 0
+    assert stream.sequence_range.first == stream.sequence_range.last == 0

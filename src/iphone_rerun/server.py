@@ -17,6 +17,7 @@ from iphone_rerun.association import AssociationStats
 from iphone_rerun.observations import (
     LiveObservationSidecar,
     ObservedIdentity,
+    read_live_observations,
     write_live_observations,
 )
 from iphone_rerun.samples import (
@@ -673,8 +674,20 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             control_pb2.NODE_STATE_STREAMING: "streaming",
             control_pb2.NODE_STATE_ERROR: "error",
         }
+        recording_to_persist: str = ""
         with self._health_lock:
             previous_state: HealthState = self._health.state
+            previous_recording: RecordingHealth = self._health.recording
+            updated_recording: RecordingHealth = _recording_from_proto(status.recording)
+            if (
+                previous_recording.active
+                and previous_recording.recording_id
+                and (
+                    not updated_recording.active
+                    or updated_recording.recording_id != previous_recording.recording_id
+                )
+            ):
+                recording_to_persist = previous_recording.recording_id
             self._health.state = state_names.get(status.state, "connected")
             self._health.stream_epoch = status.stream_epoch
             self._health.last_sequence = status.last_sequence
@@ -686,7 +699,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 "unspecified",
             )
             self._health.battery_level = status.battery_level
-            self._health.recording = _recording_from_proto(status.recording)
+            self._health.recording = updated_recording
             self._health.applied_configuration = self._validated_applied_configuration(
                 status.applied_configuration.streams
             )
@@ -712,6 +725,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._streaming_since_monotonic = time.monotonic()
             elif self._health.state != "streaming":
                 self._streaming_since_monotonic = None
+        if recording_to_persist:
+            self._persist_live_observations(recording_to_persist)
 
     async def StreamVideo(
         self,
@@ -1067,15 +1082,19 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 recording_id = self._health.recording.recording_id
         if not recording_id:
             return
+        sidecar_path: Path = self._observation_root / f"{self.session_id}-{recording_id}.json"
+        identities: set[ObservedIdentity] = set(
+            self._observed_identities_by_recording.get(recording_id, set())
+        )
+        existing: LiveObservationSidecar | None = read_live_observations(sidecar_path)
+        if existing is not None and existing.recording_id == recording_id:
+            identities.update(existing.identities)
         sidecar: LiveObservationSidecar = LiveObservationSidecar(
             session_id=self.session_id,
             recording_id=recording_id,
-            identities=sorted(self._observed_identities_by_recording.get(recording_id, set())),
+            identities=sorted(identities),
         )
-        write_live_observations(
-            self._observation_root / f"{self.session_id}.json",
-            sidecar,
-        )
+        write_live_observations(sidecar_path, sidecar)
         # Persisted identities are never re-read in this process; dropping
         # them bounds memory across long-lived multi-recording coordinators.
         self._observed_identities_by_recording.pop(recording_id, None)

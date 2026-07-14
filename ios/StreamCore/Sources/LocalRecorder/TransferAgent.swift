@@ -149,7 +149,29 @@ public actor TransferAgent {
             durable.offsets[segment.descriptor.segmentID] = 0
             try persist()
             guard mayRestart else { throw TransferError.rejected(ack.error) }
-            try await upload(segment, recordingID: recordingID, startingAt: 0, mayRestart: false)
+            var inventory = IphoneRerun_V1_TransferInventory()
+            inventory.nodeID = nodeID
+            inventory.recordingID = recordingID
+            inventory.segments = [segment.descriptor]
+            let plan = try await transport.reportInventory(inventory)
+            guard plan.recordingID.isEmpty || plan.recordingID == recordingID else {
+                throw TransferError.identityMismatch
+            }
+            guard let restart = plan.segments.first(where: {
+                $0.segmentID == segment.descriptor.segmentID
+            }) else {
+                throw TransferError.rejected(ack.error)
+            }
+            if restart.verified {
+                durable.offsets[segment.descriptor.segmentID] = segment.descriptor.byteSize
+                try persist()
+                return
+            }
+            try await upload(
+                segment, recordingID: recordingID,
+                startingAt: min(segment.descriptor.byteSize, restart.nextOffset),
+                mayRestart: false
+            )
             return
         }
         durable.offsets[segment.descriptor.segmentID] = ack.durableOffset

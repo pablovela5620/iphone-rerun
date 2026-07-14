@@ -85,6 +85,7 @@ public actor RecorderActor {
     private var manifest: RecordingManifest
     private var open: OpenSegment?
     private var failureDetail = ""
+    private var postFailureGaps: [String: RecordingGap] = [:]
 
     public init(
         storageRoot: URL,
@@ -105,6 +106,7 @@ public actor RecorderActor {
         if FileManager.default.fileExists(atPath: manifestURL.path) {
             manifest = try Self.decodeManifest(at: manifestURL)
             try Self.freezeInterruptedPartials(directory: directory, manifest: &manifest)
+            try Self.adoptOrphanedSealedFiles(directory: directory, manifest: &manifest)
         } else {
             manifest = RecordingManifest(
                 recordingID: recordingID, nodeID: nodeID, sessions: [],
@@ -112,21 +114,49 @@ public actor RecorderActor {
                 clockID: clockID, segments: [], errors: [], complete: false
             )
         }
+        try Self.writeManifest(manifest, directory: directory)
     }
 
     public func start() async throws {
         guard open == nil else { return }
         manifest.complete = false
-        try await openSegment(index: (manifest.segments.map(\.index).max() ?? UInt32.max) &+ 1)
+        let index: UInt32
+        if let maximum = manifest.segments.map(\.index).max() {
+            guard maximum < UInt32.max else {
+                throw RecorderError.writer("segment index exhausted")
+            }
+            index = maximum + 1
+        } else {
+            index = 0
+        }
+        try await openSegment(index: index)
     }
 
     public func record(_ sample: RecordedSample) async {
-        guard failureDetail.isEmpty, open != nil else { return }
+        if !failureDetail.isEmpty {
+            let key = "\(sample.streamID)|\(sample.epoch)"
+            if var gap = postFailureGaps[key] {
+                gap.firstSequence = min(gap.firstSequence, sample.sequence)
+                gap.lastSequence = max(gap.lastSequence, sample.sequence)
+                gap.count += 1
+                postFailureGaps[key] = gap
+            } else {
+                postFailureGaps[key] = RecordingGap(
+                    streamID: sample.streamID, epoch: sample.epoch,
+                    firstSequence: sample.sequence, lastSequence: sample.sequence, count: 1
+                )
+            }
+            return
+        }
+        guard open != nil else { return }
         do {
             addSession(sample.sessionID, epoch: sample.epoch)
             if shouldRotate(before: sample) {
                 try await sealCurrent()
-                try await openSegment(index: (manifest.segments.map(\.index).max() ?? 0) + 1)
+                guard let maximum = manifest.segments.map(\.index).max(), maximum < UInt32.max else {
+                    throw RecorderError.writer("segment index exhausted")
+                }
+                try await openSegment(index: maximum + 1)
             }
             guard var segment = open else { throw RecorderError.inactive }
             if sample.isVideo && !segment.hasVideo && !sample.keyframe {
@@ -177,7 +207,21 @@ public actor RecorderActor {
     }
 
     public func finish() async {
-        if open != nil { try? await sealCurrent() }
+        if open != nil {
+            do {
+                try await sealCurrent()
+            } catch {
+                latchFailure(error, sample: nil)
+            }
+        }
+        for gap in postFailureGaps.values.sorted(by: {
+            ($0.streamID, $0.epoch) < ($1.streamID, $1.epoch)
+        }) {
+            manifest.errors.append(RecordingError(
+                kind: "post_failure_drop", detail: failureDetail, gap: gap
+            ))
+        }
+        postFailureGaps.removeAll()
         manifest.complete = failureDetail.isEmpty
         try? writeManifest()
     }
@@ -320,13 +364,40 @@ public actor RecorderActor {
     }
 
     private func writeManifest() throws {
+        try Self.writeManifest(manifest, directory: directory)
+    }
+
+    private static func writeManifest(_ manifest: RecordingManifest, directory: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(manifest)
         let destination = directory.appendingPathComponent("manifest.json")
         let temporary = directory.appendingPathComponent("manifest.json.tmp")
-        try data.write(to: temporary, options: [.atomic])
+        try? FileManager.default.removeItem(at: temporary)
+        guard FileManager.default.createFile(atPath: temporary.path, contents: nil) else {
+            throw RecorderError.writer("could not create manifest temporary file")
+        }
+        let handle = try FileHandle(forWritingTo: temporary)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            if fcntl(handle.fileDescriptor, F_FULLFSYNC) == -1 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
         if rename(temporary.path, destination.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let directoryDescriptor = Darwin.open(directory.path, O_RDONLY)
+        guard directoryDescriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { Darwin.close(directoryDescriptor) }
+        if fsync(directoryDescriptor) == -1 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
@@ -350,6 +421,19 @@ public actor RecorderActor {
             manifest.errors.append(RecordingError(
                 kind: "interrupted_partial", detail: frozen.lastPathComponent, gap: nil
             ))
+        }
+    }
+
+    private static func adoptOrphanedSealedFiles(
+        directory: URL, manifest: inout RecordingManifest
+    ) throws {
+        for index in manifest.segments.indices where manifest.segments[index].state == .open {
+            let sealed = directory.appendingPathComponent("\(manifest.segments[index].segmentID).mcap")
+            guard FileManager.default.fileExists(atPath: sealed.path) else { continue }
+            let contents = try Data(contentsOf: sealed, options: .mappedIfSafe)
+            manifest.segments[index].state = .sealed
+            manifest.segments[index].byteSize = UInt64(contents.count)
+            manifest.segments[index].sha256 = sha256Hex(contents)
         }
     }
 }

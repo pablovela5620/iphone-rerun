@@ -1,7 +1,6 @@
 """Gradio coordinator application with capture and viewer controls."""
 
 import asyncio
-import json
 import os
 import threading
 import time
@@ -14,6 +13,7 @@ from typing import Final
 
 import gradio as gr
 import gradio_rerun
+from serde.json import to_json
 
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
@@ -21,19 +21,22 @@ from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
+from iphone_rerun.status import CoordinatorStatus, StreamStatus
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
 STATUS_SCHEMA_VERSION: Final[int] = 2
 LATENCY_WINDOW: Final[int] = 120
+# Cross-language capture-mode contract with Swift CaptureMode.cameraName.
+ARKIT_CAMERA: Final[str] = "arkit-rgb"
 
 
-def status_payload(
+def build_status(
     health: NodeHealth,
     auto_start: bool,
     receive_to_viewer_ms: list[float],
     now_monotonic: float | None = None,
     written_at: float | None = None,
-) -> dict[str, object]:
+) -> CoordinatorStatus:
     """Build the complete automation status document.
 
     Args:
@@ -44,7 +47,7 @@ def status_payload(
         written_at: Override Unix write time for tests.
 
     Returns:
-        JSON-compatible schema-version-two status mapping.
+        Typed schema-version-two status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -53,27 +56,42 @@ def status_payload(
         else 0.0
     )
     receive_max: float = max(receive_to_viewer_ms, default=0.0)
-    return {
-        "schema_version": STATUS_SCHEMA_VERSION,
-        "state": health.state,
-        "session_id": health.session_id,
-        "node_id": health.node_id,
-        "stream_epoch": health.stream_epoch,
-        "last_sequence": health.last_sequence,
-        "sample_count": health.sample_count,
-        "keyframe_count": health.keyframe_count,
-        "last_frame_age_seconds": health.last_frame_age_seconds(now),
-        "approx_rate_hz": health.approx_rate_hz,
-        "local_drops": health.local_drops,
-        "observed_drops": health.observed_drops,
-        "capture_to_send_ms_mean": health.capture_to_send_ms_mean,
-        "capture_to_send_ms_max": health.capture_to_send_ms_max,
-        "receive_to_viewer_ms_mean": receive_mean,
-        "receive_to_viewer_ms_max": receive_max,
-        "last_error": health.last_error,
-        "auto_start": auto_start,
-        "written_at": time.time() if written_at is None else written_at,
+    streams: dict[str, StreamStatus] = {
+        stream_id: StreamStatus(
+            last_sequence=stream_health.last_sequence,
+            sample_count=stream_health.sample_count,
+            approx_rate_hz=stream_health.approx_rate_hz,
+            observed_drops=stream_health.observed_drops,
+            last_frame_age_seconds=(
+                None
+                if stream_health.last_sample_monotonic is None
+                else max(0.0, now - stream_health.last_sample_monotonic)
+            ),
+        )
+        for stream_id, stream_health in health.streams.items()
     }
+    return CoordinatorStatus(
+        schema_version=STATUS_SCHEMA_VERSION,
+        state=health.state,
+        session_id=health.session_id,
+        node_id=health.node_id,
+        stream_epoch=health.stream_epoch,
+        last_sequence=health.last_sequence,
+        sample_count=health.sample_count,
+        keyframe_count=health.keyframe_count,
+        last_frame_age_seconds=health.last_frame_age_seconds(now),
+        approx_rate_hz=health.approx_rate_hz,
+        local_drops=health.local_drops,
+        observed_drops=health.observed_drops,
+        capture_to_send_ms_mean=health.capture_to_send_ms_mean,
+        capture_to_send_ms_max=health.capture_to_send_ms_max,
+        receive_to_viewer_ms_mean=receive_mean,
+        receive_to_viewer_ms_max=receive_max,
+        last_error=health.last_error,
+        auto_start=auto_start,
+        written_at=time.time() if written_at is None else written_at,
+        streams=streams,
+    )
 
 
 class CoordinatorRuntime:
@@ -140,7 +158,7 @@ class CoordinatorRuntime:
 
     def _on_video(self, event: VideoSampleEvent) -> None:
         """Associate one accepted video according to the active capture mode."""
-        expects_pose: bool = self.server.health.camera == "arkit-rgb"
+        expects_pose: bool = self.server.camera == ARKIT_CAMERA
         self.associator.add_video(event, expects_pose=expects_pose)
 
     def _on_pose(self, event: PoseSampleEvent) -> None:
@@ -215,11 +233,11 @@ class CoordinatorRuntime:
             f"{health.capture_to_send_ms_max:.2f} ms · **Last error:** {health.last_error or '—'}"
         )
 
-    def current_status_payload(self) -> dict[str, object]:
-        """Return the latest schema-version-two status mapping."""
+    def current_status(self) -> CoordinatorStatus:
+        """Return the latest schema-version-two status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
-        return status_payload(
+        return build_status(
             health=self.server.health,
             auto_start=self.server.auto_start,
             receive_to_viewer_ms=receive_latencies,
@@ -228,7 +246,7 @@ class CoordinatorRuntime:
     def _write_status_forever(self) -> None:
         """Rewrite the machine-readable status file once per second."""
         while not self._stop_event.is_set():
-            STATUS_FILE.write_text(json.dumps(self.current_status_payload()))
+            STATUS_FILE.write_text(to_json(self.current_status()))
             self._stop_event.wait(1.0)
 
     def close(self) -> None:

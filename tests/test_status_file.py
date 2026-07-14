@@ -1,7 +1,12 @@
 """Tests for the coordinator automation status schema."""
 
-from iphone_rerun.app import STATUS_SCHEMA_VERSION, status_payload
-from iphone_rerun.server import NodeHealth
+import json
+
+from serde.json import from_json, to_json
+
+from iphone_rerun.app import STATUS_SCHEMA_VERSION, build_status
+from iphone_rerun.server import NodeHealth, StreamHealth
+from iphone_rerun.status import CoordinatorStatus
 
 
 def test_status_schema_two_contains_truthful_health_and_latency() -> None:
@@ -20,24 +25,47 @@ def test_status_schema_two_contains_truthful_health_and_latency() -> None:
         capture_to_send_ms_mean=3.5,
         capture_to_send_ms_max=7.0,
         last_error="",
+        streams={
+            "pose/arkit": StreamHealth(
+                last_sequence=41,
+                sample_count=39,
+                observed_drops=1,
+                last_sample_monotonic=9.0,
+                approx_rate_hz=29.0,
+            )
+        },
     )
-    payload: dict[str, object] = status_payload(
+    status: CoordinatorStatus = build_status(
         health,
         auto_start=True,
         receive_to_viewer_ms=[5.0, 15.0],
         now_monotonic=10.0,
         written_at=123.0,
     )
-    assert set(payload) == {
+    serialized: str = to_json(status)
+    serialized_keys: set[str] = set(json.loads(serialized))
+    assert serialized_keys == {
         "schema_version", "state", "session_id", "node_id", "stream_epoch",
         "last_sequence", "sample_count", "keyframe_count", "last_frame_age_seconds",
         "approx_rate_hz", "local_drops", "observed_drops", "capture_to_send_ms_mean",
         "capture_to_send_ms_max", "receive_to_viewer_ms_mean",
         "receive_to_viewer_ms_max", "last_error", "auto_start", "written_at",
+        "streams",
     }
-    assert payload["schema_version"] == STATUS_SCHEMA_VERSION
-    assert payload["state"] == "streaming"
-    assert payload["last_frame_age_seconds"] == 2.0
-    assert payload["receive_to_viewer_ms_mean"] == 10.0
-    assert payload["receive_to_viewer_ms_max"] == 15.0
-    assert payload["written_at"] == 123.0
+    assert status.schema_version == STATUS_SCHEMA_VERSION
+    assert status.state == "streaming"
+    assert status.last_frame_age_seconds == 2.0
+    assert status.receive_to_viewer_ms_mean == 10.0
+    assert status.receive_to_viewer_ms_max == 15.0
+    assert status.written_at == 123.0
+    assert set(json.loads(serialized)["streams"]["pose/arkit"]) == {
+        "last_sequence",
+        "sample_count",
+        "approx_rate_hz",
+        "observed_drops",
+        "last_frame_age_seconds",
+    }
+    assert status.streams["pose/arkit"].last_sequence == 41
+    assert status.streams["pose/arkit"].last_frame_age_seconds == 1.0
+    round_tripped: CoordinatorStatus = from_json(CoordinatorStatus, serialized)
+    assert round_tripped == status

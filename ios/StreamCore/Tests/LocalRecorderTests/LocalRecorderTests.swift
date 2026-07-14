@@ -169,13 +169,15 @@ private actor MockTransfer: TransferTransport {
     func capturedUploads() -> [[IphoneRerun_V1_SegmentChunk]] { uploads }
 }
 
-private func transferFixture(root: URL, bytes: Int = 700_000) throws -> TransferSegment {
+private func transferFixture(
+    root: URL, bytes: Int = 700_000, segmentID: String = "segment-000000"
+) throws -> TransferSegment {
     let data = Data(repeating: 7, count: bytes)
-    let url = root.appendingPathComponent("segment.mcap")
+    let url = root.appendingPathComponent("\(segmentID).mcap")
     try data.write(to: url)
     var descriptor = IphoneRerun_V1_SegmentDescriptor()
     descriptor.recordingID = "recording"
-    descriptor.segmentID = "segment-000000"
+    descriptor.segmentID = segmentID
     descriptor.byteSize = UInt64(bytes)
     descriptor.sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     descriptor.state = .sealed
@@ -236,6 +238,46 @@ private func transferFixture(root: URL, bytes: Int = 700_000) throws -> Transfer
     await transport.setPlan(plan)
     try await agent.synchronize(recordingID: "recording", segments: [segment])
     #expect(await transport.capturedUploads().count == 2)
+}
+
+// Regression: the stop-time synchronize used to abort on its first failure,
+// stranding every remaining sealed segment and recovery candidate. A
+// zero-byte candidate (app died before the writer's first flush) must be
+// skipped, and a rejected segment must not block the segments after it.
+@Test func transferSkipsEmptyCandidatesAndSurvivesPerSegmentFailures() async throws {
+    let root = try temporaryDirectory()
+    var empty = try transferFixture(root: root, bytes: 0, segmentID: "segment-000000")
+    empty.descriptor.state = .recoveryCandidate
+    let doomed = try transferFixture(root: root, bytes: 1_000, segmentID: "segment-000001")
+    let good = try transferFixture(root: root, bytes: 1_000, segmentID: "segment-000002")
+    var plan = IphoneRerun_V1_TransferPlan()
+    plan.recordingID = "recording"
+    plan.segments = [empty, doomed, good].map { segment in
+        var item = IphoneRerun_V1_SegmentPlan()
+        item.segmentID = segment.descriptor.segmentID
+        item.nextOffset = 0
+        return item
+    }
+    var rejected = IphoneRerun_V1_SegmentAck()
+    rejected.segmentID = doomed.descriptor.segmentID
+    rejected.error = "rejected"
+    var accepted = IphoneRerun_V1_SegmentAck()
+    accepted.segmentID = good.descriptor.segmentID
+    accepted.durableOffset = 1_000
+    accepted.verified = true
+    let transport = MockTransfer(plan: plan, acknowledgements: [rejected, rejected, accepted])
+    let agent = try TransferAgent(
+        nodeID: "node", stateURL: root.appendingPathComponent("state.json"),
+        transport: transport, pace: .zero
+    )
+    await #expect(throws: TransferError.self) {
+        try await agent.synchronize(recordingID: "recording", segments: [empty, doomed, good])
+    }
+    let uploads = await transport.capturedUploads()
+    #expect(uploads.count == 3)
+    #expect(uploads.compactMap { $0.first?.segmentID } == [
+        "segment-000001", "segment-000001", "segment-000002",
+    ])
 }
 
 private extension MockTransfer {

@@ -114,11 +114,22 @@ public actor TransferAgent {
             throw TransferError.identityMismatch
         }
         let byID = Dictionary(uniqueKeysWithValues: segments.map { ($0.descriptor.segmentID, $0) })
+        var firstError: (any Error)?
         for item in plan.segments {
             guard let segment = byID[item.segmentID], !item.verified else { continue }
+            // A zero-byte candidate cannot be chunked and has nothing to
+            // preserve; the manifest already records the interruption.
+            guard segment.descriptor.byteSize > 0 else { continue }
             let start = min(segment.descriptor.byteSize, item.nextOffset)
-            try await upload(segment, recordingID: recordingID, startingAt: start, mayRestart: true)
+            do {
+                try await upload(segment, recordingID: recordingID, startingAt: start, mayRestart: true)
+            } catch {
+                // One rejected or unreadable segment must not strand the
+                // sealed segments and candidates queued behind it.
+                if firstError == nil { firstError = error }
+            }
         }
+        if let firstError { throw firstError }
     }
 
     private func upload(

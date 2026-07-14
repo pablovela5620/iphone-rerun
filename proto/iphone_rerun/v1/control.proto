@@ -17,11 +17,14 @@ import "iphone_rerun/v1/capability.proto";
 // Version 2 added the StreamPoses RPC and pose association semantics.
 // Version 3 added capabilities, requested/applied configuration, IMU, and
 // optional depth/confidence streams.
+// Version 4 added device-local MCAP recording state and resumable segment
+// transfer.
 enum ProtocolVersion {
   PROTOCOL_VERSION_UNSPECIFIED = 0;
   PROTOCOL_VERSION_1 = 1;
   PROTOCOL_VERSION_2 = 2;
   PROTOCOL_VERSION_3 = 3;
+  PROTOCOL_VERSION_4 = 4;
 }
 
 // Node lifecycle states as reported by the node itself. The coordinator
@@ -49,6 +52,27 @@ message NodeHello {
   // Runtime-detected stream capabilities (V3+). Truthful hardware state,
   // never a hard-coded model list.
   NodeCapabilities capabilities = 5;
+  // Device-local recording state (V4+). recording_id is generated and
+  // persisted by the node, independent of coordinator sessions; a
+  // reconnect reports the ACTIVE recording so coordinator auto-Start
+  // attaches to the existing recorder instead of creating another.
+  RecordingState recording = 6;
+}
+
+// Node-owned local recording status, also refreshed inside NodeStatus.
+message RecordingState {
+  // Empty when the node has never recorded.
+  string recording_id = 1;
+  // True while a recorder is running (recording survives coordinator
+  // outages; only coordinator Stop or terminal failure ends it).
+  bool active = 2;
+  // Index of the currently open segment.
+  uint32 segment_index = 3;
+  // True when the recording was marked incomplete (disk pressure, writer
+  // failure, interrupted partial pending recovery).
+  bool incomplete = 4;
+  // Nonempty machine-readable detail for incomplete recordings.
+  string detail = 5;
 }
 
 // Coordinator's handshake reply accepting the node.
@@ -110,6 +134,8 @@ message NodeStatus {
   // Truthful post-application configuration (V3+), refreshed whenever it
   // changes.
   AppliedConfiguration applied_configuration = 10;
+  // Device-local recording status (V4+).
+  RecordingState recording = 11;
 }
 
 // Coordinator -> node stream configuration request (V3+). Idempotent; the

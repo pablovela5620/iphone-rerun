@@ -33,12 +33,15 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
 /// Version 2 added the StreamPoses RPC and pose association semantics.
 /// Version 3 added capabilities, requested/applied configuration, IMU, and
 /// optional depth/confidence streams.
+/// Version 4 added device-local MCAP recording state and resumable segment
+/// transfer.
 public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
   case protocolVersion1 // = 1
   case protocolVersion2 // = 2
   case protocolVersion3 // = 3
+  case protocolVersion4 // = 4
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -51,6 +54,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case 1: self = .protocolVersion1
     case 2: self = .protocolVersion2
     case 3: self = .protocolVersion3
+    case 4: self = .protocolVersion4
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -61,6 +65,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case .protocolVersion1: return 1
     case .protocolVersion2: return 2
     case .protocolVersion3: return 3
+    case .protocolVersion4: return 4
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -71,6 +76,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     .protocolVersion1,
     .protocolVersion2,
     .protocolVersion3,
+    .protocolVersion4,
   ]
 
 }
@@ -195,11 +201,53 @@ public nonisolated struct IphoneRerun_V1_NodeHello: Sendable {
   /// Clears the value of `capabilities`. Subsequent reads from it will return its default value.
   public mutating func clearCapabilities() {self._capabilities = nil}
 
+  /// Device-local recording state (V4+). recording_id is generated and
+  /// persisted by the node, independent of coordinator sessions; a
+  /// reconnect reports the ACTIVE recording so coordinator auto-Start
+  /// attaches to the existing recorder instead of creating another.
+  public var recording: IphoneRerun_V1_RecordingState {
+    get {_recording ?? IphoneRerun_V1_RecordingState()}
+    set {_recording = newValue}
+  }
+  /// Returns true if `recording` has been explicitly set.
+  public var hasRecording: Bool {self._recording != nil}
+  /// Clears the value of `recording`. Subsequent reads from it will return its default value.
+  public mutating func clearRecording() {self._recording = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _capabilities: IphoneRerun_V1_NodeCapabilities? = nil
+  fileprivate var _recording: IphoneRerun_V1_RecordingState? = nil
+}
+
+/// Node-owned local recording status, also refreshed inside NodeStatus.
+public nonisolated struct IphoneRerun_V1_RecordingState: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Empty when the node has never recorded.
+  public var recordingID: String = String()
+
+  /// True while a recorder is running (recording survives coordinator
+  /// outages; only coordinator Stop or terminal failure ends it).
+  public var active: Bool = false
+
+  /// Index of the currently open segment.
+  public var segmentIndex: UInt32 = 0
+
+  /// True when the recording was marked incomplete (disk pressure, writer
+  /// failure, interrupted partial pending recovery).
+  public var incomplete: Bool = false
+
+  /// Nonempty machine-readable detail for incomplete recordings.
+  public var detail: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// Coordinator's handshake reply accepting the node.
@@ -301,11 +349,22 @@ public nonisolated struct IphoneRerun_V1_NodeStatus: Sendable {
   /// Clears the value of `appliedConfiguration`. Subsequent reads from it will return its default value.
   public mutating func clearAppliedConfiguration() {self._appliedConfiguration = nil}
 
+  /// Device-local recording status (V4+).
+  public var recording: IphoneRerun_V1_RecordingState {
+    get {_recording ?? IphoneRerun_V1_RecordingState()}
+    set {_recording = newValue}
+  }
+  /// Returns true if `recording` has been explicitly set.
+  public var hasRecording: Bool {self._recording != nil}
+  /// Clears the value of `recording`. Subsequent reads from it will return its default value.
+  public mutating func clearRecording() {self._recording = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _appliedConfiguration: IphoneRerun_V1_AppliedConfiguration? = nil
+  fileprivate var _recording: IphoneRerun_V1_RecordingState? = nil
 }
 
 /// Coordinator -> node stream configuration request (V3+). Idempotent; the
@@ -457,7 +516,7 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
 nonisolated extension IphoneRerun_V1_ProtocolVersion: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0\u{1}PROTOCOL_VERSION_4\0")
 }
 
 nonisolated extension IphoneRerun_V1_NodeState: SwiftProtobuf._ProtoNameProviding {
@@ -470,7 +529,7 @@ nonisolated extension IphoneRerun_V1_CommandType: SwiftProtobuf._ProtoNameProvid
 
 nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NodeHello"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}protocol_version\0\u{3}node_id\0\u{1}model\0\u{1}camera\0\u{1}capabilities\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}protocol_version\0\u{3}node_id\0\u{1}model\0\u{1}camera\0\u{1}capabilities\0\u{1}recording\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -483,6 +542,7 @@ nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProt
       case 3: try { try decoder.decodeSingularStringField(value: &self.model) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.camera) }()
       case 5: try { try decoder.decodeSingularMessageField(value: &self._capabilities) }()
+      case 6: try { try decoder.decodeSingularMessageField(value: &self._recording) }()
       default: break
       }
     }
@@ -508,6 +568,9 @@ nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProt
     try { if let v = self._capabilities {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
     } }()
+    try { if let v = self._recording {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -517,6 +580,57 @@ nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProt
     if lhs.model != rhs.model {return false}
     if lhs.camera != rhs.camera {return false}
     if lhs._capabilities != rhs._capabilities {return false}
+    if lhs._recording != rhs._recording {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension IphoneRerun_V1_RecordingState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".RecordingState"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}recording_id\0\u{1}active\0\u{3}segment_index\0\u{1}incomplete\0\u{1}detail\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.recordingID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.active) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.segmentIndex) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.incomplete) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.detail) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.recordingID.isEmpty {
+      try visitor.visitSingularStringField(value: self.recordingID, fieldNumber: 1)
+    }
+    if self.active != false {
+      try visitor.visitSingularBoolField(value: self.active, fieldNumber: 2)
+    }
+    if self.segmentIndex != 0 {
+      try visitor.visitSingularUInt32Field(value: self.segmentIndex, fieldNumber: 3)
+    }
+    if self.incomplete != false {
+      try visitor.visitSingularBoolField(value: self.incomplete, fieldNumber: 4)
+    }
+    if !self.detail.isEmpty {
+      try visitor.visitSingularStringField(value: self.detail, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: IphoneRerun_V1_RecordingState, rhs: IphoneRerun_V1_RecordingState) -> Bool {
+    if lhs.recordingID != rhs.recordingID {return false}
+    if lhs.active != rhs.active {return false}
+    if lhs.segmentIndex != rhs.segmentIndex {return false}
+    if lhs.incomplete != rhs.incomplete {return false}
+    if lhs.detail != rhs.detail {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -634,7 +748,7 @@ nonisolated extension IphoneRerun_V1_CommandAck: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NodeStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{3}stream_epoch\0\u{3}last_sequence\0\u{3}local_drops\0\u{3}last_capture_to_send_ns\0\u{3}last_error\0\u{1}streams\0\u{3}thermal_state\0\u{3}battery_level\0\u{3}applied_configuration\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{3}stream_epoch\0\u{3}last_sequence\0\u{3}local_drops\0\u{3}last_capture_to_send_ns\0\u{3}last_error\0\u{1}streams\0\u{3}thermal_state\0\u{3}battery_level\0\u{3}applied_configuration\0\u{1}recording\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -652,6 +766,7 @@ nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftPro
       case 8: try { try decoder.decodeSingularEnumField(value: &self.thermalState) }()
       case 9: try { try decoder.decodeSingularFloatField(value: &self.batteryLevel) }()
       case 10: try { try decoder.decodeSingularMessageField(value: &self._appliedConfiguration) }()
+      case 11: try { try decoder.decodeSingularMessageField(value: &self._recording) }()
       default: break
       }
     }
@@ -692,6 +807,9 @@ nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftPro
     try { if let v = self._appliedConfiguration {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 10)
     } }()
+    try { if let v = self._recording {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 11)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -706,6 +824,7 @@ nonisolated extension IphoneRerun_V1_NodeStatus: SwiftProtobuf.Message, SwiftPro
     if lhs.thermalState != rhs.thermalState {return false}
     if lhs.batteryLevel != rhs.batteryLevel {return false}
     if lhs._appliedConfiguration != rhs._appliedConfiguration {return false}
+    if lhs._recording != rhs._recording {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

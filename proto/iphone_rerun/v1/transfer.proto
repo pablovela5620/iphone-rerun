@@ -1,0 +1,88 @@
+// Resumable transfer of sealed MCAP segments (V4). Runs on the node's
+// existing single channel, strictly below control/live priority. Only
+// immutable sealed segments upload in the normal path; interrupted
+// partials travel only as frozen recovery candidates after their
+// recording has ended.
+
+syntax = "proto3";
+
+package iphone_rerun.v1;
+
+enum SegmentState {
+  SEGMENT_STATE_UNSPECIFIED = 0;
+  // Sealed and immutable on the node, not yet fully uploaded.
+  SEGMENT_STATE_SEALED = 1;
+  // Frozen truncated partial preserved after an interrupted recording.
+  SEGMENT_STATE_RECOVERY_CANDIDATE = 2;
+}
+
+message SegmentDescriptor {
+  string recording_id = 1;
+  // Stable id, e.g. "segment-000002".
+  string segment_id = 2;
+  uint32 index = 3;
+  uint64 byte_size = 4;
+  // Lowercase hex SHA-256 of the full segment file.
+  string sha256 = 5;
+  SegmentState state = 6;
+}
+
+// Node -> coordinator: everything transferable for one recording.
+message TransferInventory {
+  string node_id = 1;
+  string recording_id = 2;
+  repeated SegmentDescriptor segments = 3;
+}
+
+// Coordinator -> node: durable per-segment resume state. Transfer state is
+// bound to the (segment_id, byte_size, sha256) tuple; a mismatch resets
+// that segment to offset zero after quarantining the stale staging data.
+message SegmentPlan {
+  string segment_id = 1;
+  // True when a segment with this exact tuple was already verified; the
+  // node must skip it entirely.
+  bool verified = 2;
+  // Next byte the coordinator has durably checkpointed. Bytes are only
+  // acknowledged after they are synchronized to disk.
+  uint64 next_offset = 3;
+}
+
+message TransferPlan {
+  string recording_id = 1;
+  repeated SegmentPlan segments = 2;
+}
+
+// One offset-addressed chunk of a segment upload.
+message SegmentChunk {
+  string node_id = 1;
+  string recording_id = 2;
+  string segment_id = 3;
+  // Full-file identity, repeated in every chunk for stateless validation.
+  uint64 total_size = 4;
+  string sha256 = 5;
+  uint64 offset = 6;
+  bytes data = 7;
+}
+
+// Coordinator's durable progress for one upload stream. Sent after chunks
+// are synchronized; the final response reports verification.
+message SegmentAck {
+  string segment_id = 1;
+  // Bytes durably persisted (next expected offset).
+  uint64 durable_offset = 2;
+  // Set once the completed file passed length, SHA-256, and MCAP
+  // structural verification and was atomically accepted.
+  bool verified = 3;
+  // Nonempty when the upload was rejected (identity mismatch, hash
+  // failure, malformed MCAP); the node restarts that segment.
+  string error = 4;
+}
+
+service TransferService {
+  // Report sealed segments; receive durable resume state. Idempotent.
+  rpc ReportInventory(TransferInventory) returns (TransferPlan);
+
+  // Stream chunks for exactly one segment; server acks durably persisted
+  // offsets and final verification. Idempotent per (segment, tuple).
+  rpc UploadSegment(stream SegmentChunk) returns (stream SegmentAck);
+}

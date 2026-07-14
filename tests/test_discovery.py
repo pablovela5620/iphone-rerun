@@ -157,6 +157,7 @@ def test_registration_command_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
     assert discovery.registration_command(50051) == [
         "dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", "50051"
     ]
+    assert discovery.registration_command(50051, "abc123")[-1] == "owner=abc123"
 
 
 def test_registration_command_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,9 +223,50 @@ def test_advertiser_refuses_discovered_other_before_registration(
         ServiceAdvertiser(port=59999).register()
 
 
+def test_post_advertise_election_withdraws_losing_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simultaneous empty browses converge after both owners advertise."""
+    class FakeProcess:
+        @classmethod
+        def __class_getitem__(cls, _item: object) -> type["FakeProcess"]:
+            return cls
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.returncode: int | None = None
+            self.terminated: bool = False
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = -15
+
+        def wait(self, timeout: float | None = None) -> int:
+            assert timeout == 5.0
+            return self.returncode or 0
+
+    browses: list[list[DiscoveredCoordinator]] = [
+        [],
+        [DiscoveredCoordinator(SERVICE_NAME, "studio.local", 50051, owner_id="a")],
+    ]
+    monkeypatch.delenv("IPHONE_RERUN_NO_ADVERTISE", raising=False)
+    monkeypatch.delenv("IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS", raising=False)
+    monkeypatch.setattr(discovery, "browse_coordinators", lambda: browses.pop(0))
+    monkeypatch.setattr(discovery, "registration_command", lambda _port, _owner="": ["fake-mdns"])
+    monkeypatch.setattr(discovery.subprocess, "Popen", FakeProcess)
+    advertiser = ServiceAdvertiser(port=59999, owner_id="b")
+
+    with pytest.raises(RuntimeError, match="convergence elected"):
+        advertiser.register()
+
+    assert advertiser._process is None
+
+
 def test_advertiser_respawns_after_unexpected_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("IPHONE_RERUN_NO_ADVERTISE", raising=False)
-    monkeypatch.setattr(discovery, "registration_command", lambda _port: ["sleep", "30"])
+    monkeypatch.setattr(discovery, "registration_command", lambda _port, _owner="": ["sleep", "30"])
     monkeypatch.setattr(discovery, "RESPAWN_DELAY_SECONDS", 0.01)
     advertiser: ServiceAdvertiser = ServiceAdvertiser(port=59999)
     advertiser.register()
@@ -284,7 +326,7 @@ def test_unregister_terminates_child_spawned_during_stop(
             self.exited.set()
 
     monkeypatch.delenv("IPHONE_RERUN_NO_ADVERTISE", raising=False)
-    monkeypatch.setattr(discovery, "registration_command", lambda _port: ["fake-mdns"])
+    monkeypatch.setattr(discovery, "registration_command", lambda _port, _owner="": ["fake-mdns"])
     monkeypatch.setattr(discovery, "RESPAWN_DELAY_SECONDS", 0.0)
     monkeypatch.setattr(discovery.subprocess, "Popen", FakeProcess)
     monkeypatch.setattr(discovery.subprocess, "run", lambda *_args, **_kwargs: None)

@@ -17,7 +17,7 @@ from iphone_rerun.status import CoordinatorStatus
 from iphone_rerun.streams import DEPTH_ARKIT, POSE_ARKIT, VIDEO_ULTRAWIDE, VIDEO_WIDE
 
 
-def test_status_schema_five_contains_calibration_recording_and_multimodal_health() -> None:
+def test_status_schema_six_contains_epoch_calibration_recording_and_multimodal_health() -> None:
     health: NodeHealth = NodeHealth(
         state="streaming",
         session_id="session",
@@ -44,7 +44,9 @@ def test_status_schema_five_contains_calibration_recording_and_multimodal_health
             DEPTH_ARKIT: CapabilityHealth(supported=False, detail="no LiDAR")
         },
         calibrations={
-            VIDEO_ULTRAWIDE: CalibrationHealth(
+                VIDEO_ULTRAWIDE: CalibrationHealth(
+                    session_id="session",
+                    stream_epoch=3,
                 intrinsics_fx_fy_cx_cy=(494.3, 494.0, 640.0, 360.0),
                 resolution_wh=(1280, 720),
                 parent_stream_id=VIDEO_WIDE,
@@ -125,6 +127,8 @@ def test_status_schema_five_contains_calibration_recording_and_multimodal_health
     assert status.recording.recording_id == "recording-1"
     assert status.recording.active is True
     assert status.calibrations[VIDEO_ULTRAWIDE].calibration_id == 7
+    assert status.calibrations[VIDEO_ULTRAWIDE].session_id == "session"
+    assert status.calibrations[VIDEO_ULTRAWIDE].stream_epoch == 3
     assert status.calibrations[VIDEO_ULTRAWIDE].width == 1280
     round_tripped: CoordinatorStatus = from_json(CoordinatorStatus, serialized)
     assert round_tripped == status

@@ -25,9 +25,21 @@ public final class UserDefaultsEpochStore: EpochStore, @unchecked Sendable {
     private let defaults: UserDefaults
     private let key: String
 
-    public init(defaults: UserDefaults = .standard, key: String = "StreamCore.lastUsedEpoch") {
+    public init(
+        defaults: UserDefaults = .standard,
+        key: String = "StreamCore.lastUsedEpoch",
+        migratingLegacyKeys: [String] = []
+    ) {
         self.defaults = defaults
         self.key = key
+        let current = (defaults.object(forKey: key) as? NSNumber)?.uint64Value ?? 0
+        let migrated = migratingLegacyKeys.reduce(current) { maximum, legacyKey in
+            max(maximum, (defaults.object(forKey: legacyKey) as? NSNumber)?.uint64Value ?? 0)
+        }
+        if migrated > current {
+            defaults.set(NSNumber(value: migrated), forKey: key)
+            defaults.synchronize()
+        }
     }
 
     public func load() -> UInt64 {

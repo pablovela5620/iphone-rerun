@@ -11,7 +11,7 @@ from collections.abc import Generator
 from concurrent.futures import Future
 from pathlib import Path
 from types import FrameType
-from typing import Final, NoReturn
+from typing import Final
 
 import gradio as gr
 import gradio_rerun
@@ -57,7 +57,7 @@ from iphone_rerun.status import (
 )
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 5
+STATUS_SCHEMA_VERSION: Final[int] = 6
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
@@ -94,7 +94,7 @@ def build_status(
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-five status snapshot.
+        Typed schema-version-six status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -174,6 +174,8 @@ def build_status(
         logging_dropped_events=health.logging_dropped_events,
         calibrations={
             stream_id: CalibrationStatus(
+                session_id=calibration.session_id,
+                stream_epoch=calibration.stream_epoch,
                 fx=calibration.intrinsics_fx_fy_cx_cy[0],
                 fy=calibration.intrinsics_fx_fy_cx_cy[1],
                 cx=calibration.intrinsics_fx_fy_cx_cy[2],
@@ -201,6 +203,9 @@ class CoordinatorRuntime:
         """Start the coordinator services and background workers."""
         self.logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun")
         self._stop_event: threading.Event = threading.Event()
+        self._close_condition: threading.Condition = threading.Condition()
+        self._closing: bool = False
+        self._closed: bool = False
         self._worker_threads: list[threading.Thread] = []
         self._latency_lock: LockType = threading.Lock()
         self._oldest_pending_receive_monotonic: float | None = None
@@ -483,7 +488,7 @@ class CoordinatorRuntime:
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-five status snapshot."""
+        """Return the latest schema-version-six status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(
@@ -504,23 +509,35 @@ class CoordinatorRuntime:
 
     def close(self) -> None:
         """Release discovery, gRPC, event-loop, and worker resources."""
-        if self._stop_event.is_set():
-            return
+        condition: threading.Condition = self._close_condition
+        with condition:
+            if self._closed:
+                return
+            if self._closing:
+                condition.wait_for(lambda: self._closed)
+                return
+            self._closing = True
         self._stop_event.set()
         try:
-            self.advertiser.unregister()
-        finally:
             try:
-                stop_future: Future[None] = asyncio.run_coroutine_threadsafe(
-                    self.server.stop(),
-                    self.loop,
-                )
-                stop_future.result(timeout=10.0)
+                self.advertiser.unregister()
             finally:
-                self.loop.call_soon_threadsafe(self.loop.stop)
-                self.thread.join(timeout=10.0)
-                for worker_thread in self._worker_threads:
-                    worker_thread.join(timeout=2.0)
+                try:
+                    stop_future: Future[None] = asyncio.run_coroutine_threadsafe(
+                        self.server.stop(),
+                        self.loop,
+                    )
+                    stop_future.result(timeout=10.0)
+                finally:
+                    self.loop.call_soon_threadsafe(self.loop.stop)
+                    self.thread.join(timeout=10.0)
+                    for worker_thread in self._worker_threads:
+                        worker_thread.join(timeout=2.0)
+        finally:
+            with condition:
+                self._closed = True
+                self._closing = False
+                condition.notify_all()
 
 
 def _set_capturing(active: bool) -> "tuple[gr.Button, gr.Button]":
@@ -594,25 +611,41 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     return blocks
 
 
-def _install_sigterm_handler(runtime: CoordinatorRuntime) -> None:
-    """Close the runtime before the default process-termination exit."""
-    def handle_sigterm(_signum: int, _frame: FrameType | None) -> NoReturn:
-        runtime.close()
-        raise SystemExit(0)
+class _ShutdownSignalState:
+    """SIGTERM state shared between startup and the installed handler."""
+
+    def __init__(self) -> None:
+        self.requested: bool = False
+        self.runtime_ready: bool = False
+
+
+def _install_sigterm_handler() -> _ShutdownSignalState:
+    """Request shutdown without running cleanup inside the signal callback."""
+    state = _ShutdownSignalState()
+
+    def handle_sigterm(_signum: int, _frame: FrameType | None) -> None:
+        state.requested = True
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if state.runtime_ready:
+            raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, handle_sigterm)
+    return state
 
 
 def main() -> None:
     """Start the process runtime and launch the web UI."""
     runtime: CoordinatorRuntime | None = None
+    shutdown: _ShutdownSignalState = _install_sigterm_handler()
     try:
         try:
             runtime = CoordinatorRuntime()
         except RuntimeError as error:
             print(str(error), flush=True)
             raise SystemExit(1) from None
-        _install_sigterm_handler(runtime)
+        shutdown.runtime_ready = True
+        if shutdown.requested:
+            raise SystemExit(0)
         app: gr.Blocks = build_app(runtime)
         server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
         app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)

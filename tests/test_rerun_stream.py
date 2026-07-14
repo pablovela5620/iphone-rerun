@@ -268,7 +268,7 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
         for path, archetype, static in recording.logs
         if path == "video/synthetic-cam/ultrawide"
     ]
-    assert any(isinstance(archetype, rr.Pinhole) and static for archetype, static in ultrawide_logs)
+    assert any(isinstance(archetype, rr.Pinhole) and not static for archetype, static in ultrawide_logs)
     rig_transform: rr.Transform3D = next(
         archetype for archetype, _static in ultrawide_logs if isinstance(archetype, rr.Transform3D)
     )

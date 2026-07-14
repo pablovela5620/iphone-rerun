@@ -363,6 +363,9 @@ def test_runtime_close_unregisters_and_stops_server_loop() -> None:
     runtime.server = FakeServer()  # type: ignore[assignment]
     runtime.loop = asyncio.new_event_loop()
     runtime._stop_event = threading.Event()
+    runtime._close_condition = threading.Condition()
+    runtime._closing = False
+    runtime._closed = False
     runtime._worker_threads = []
     runtime.thread = threading.Thread(target=runtime.loop.run_forever)
     runtime.thread.start()
@@ -374,6 +377,50 @@ def test_runtime_close_unregisters_and_stops_server_loop() -> None:
     assert runtime._stop_event.is_set()
     assert not runtime.loop.is_running()
     assert not runtime.thread.is_alive()
+    runtime.loop.close()
+
+
+def test_concurrent_runtime_close_waits_for_cleanup_completion() -> None:
+    """A second close cannot mistake cleanup-started for cleanup-finished."""
+    entered: threading.Event = threading.Event()
+    release: threading.Event = threading.Event()
+    server_stops: list[bool] = []
+
+    class BlockingAdvertiser:
+        def unregister(self) -> None:
+            entered.set()
+            assert release.wait(timeout=1.0)
+
+    class FakeServer:
+        async def stop(self) -> None:
+            server_stops.append(True)
+
+    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
+    runtime.advertiser = BlockingAdvertiser()  # type: ignore[assignment]
+    runtime.server = FakeServer()  # type: ignore[assignment]
+    runtime.loop = asyncio.new_event_loop()
+    runtime._stop_event = threading.Event()
+    runtime._close_condition = threading.Condition()
+    runtime._closing = False
+    runtime._closed = False
+    runtime._worker_threads = []
+    runtime.thread = threading.Thread(target=runtime.loop.run_forever)
+    runtime.thread.start()
+    first = threading.Thread(target=runtime.close)
+    second = threading.Thread(target=runtime.close)
+
+    first.start()
+    assert entered.wait(timeout=1.0)
+    second.start()
+    time.sleep(0.02)
+    assert second.is_alive()
+    release.set()
+    first.join(timeout=1.0)
+    second.join(timeout=1.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert server_stops == [True]
     runtime.loop.close()
 
 
@@ -446,10 +493,60 @@ def test_main_exits_cleanly_when_mdns_startup_fails(
     assert capsys.readouterr().out.strip() == message
 
 
-def test_main_sigterm_handler_closes_runtime_and_exits(
+def test_main_installs_sigterm_handler_before_runtime_startup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SIGTERM uses the coordinated cleanup path before exiting."""
+    """Startup children are never created before SIGTERM is handled."""
+    events: list[str] = []
+
+    class FailedRuntime:
+        def __init__(self) -> None:
+            events.append("runtime")
+            raise RuntimeError("startup failed")
+
+    def install(_signum: int, _handler: object) -> None:
+        events.append("signal")
+
+    monkeypatch.setattr(app_module.signal, "signal", install)
+    monkeypatch.setattr(app_module, "CoordinatorRuntime", FailedRuntime)
+
+    with pytest.raises(SystemExit):
+        app_module.main()
+
+    assert events == ["signal", "runtime"]
+
+
+def test_sigterm_during_runtime_construction_finishes_startup_then_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A startup SIGTERM cannot orphan resources created by the constructor."""
+    handlers: dict[int, Any] = {}
+    events: list[str] = []
+
+    class SignalledRuntime:
+        def __init__(self) -> None:
+            events.append("constructing")
+            handler = handlers[app_module.signal.SIGTERM]
+            handler(app_module.signal.SIGTERM, None)
+            events.append("constructed")
+
+        def close(self) -> None:
+            events.append("closed")
+
+    monkeypatch.setattr(app_module.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(app_module, "CoordinatorRuntime", SignalledRuntime)
+
+    with pytest.raises(SystemExit) as exit_info:
+        app_module.main()
+
+    assert exit_info.value.code == 0
+    assert events == ["constructing", "constructed", "closed"]
+
+
+def test_main_sigterm_handler_defers_cleanup_until_finally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM requests exit and coordinated cleanup runs outside the handler."""
     handlers: dict[int, Any] = {}
     closed: list[bool] = []
 

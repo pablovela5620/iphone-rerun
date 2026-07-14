@@ -63,6 +63,7 @@ MESSAGE_CLASSES: dict[str, type[Message]] = {
     depth_pb2.DepthSample.DESCRIPTOR.full_name: depth_pb2.DepthSample,
     depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: depth_pb2.ConfidenceSample,
     calibration_pb2.CameraCalibration.DESCRIPTOR.full_name: calibration_pb2.CameraCalibration,
+    calibration_pb2.CalibrationReport.DESCRIPTOR.full_name: calibration_pb2.CalibrationReport,
 }
 """Supported master payload bindings by protobuf full name."""
 
@@ -85,6 +86,15 @@ def domain_event(message: Message) -> MasterEvent | None:
         return None
     if isinstance(generated, calibration_pb2.CameraCalibration):
         return CalibrationEvent.from_camera_proto(generated)
+    if isinstance(generated, calibration_pb2.CalibrationReport):
+        if not generated.cameras:
+            return None
+        return CalibrationEvent.from_camera_proto(
+            generated.cameras[0],
+            node_id=generated.node_id,
+            session_id=generated.session_id,
+            stream_epoch=generated.stream_epoch,
+        )
     identity = generated.identity
     common: SampleCommon = {
         "node_id": identity.node_id,

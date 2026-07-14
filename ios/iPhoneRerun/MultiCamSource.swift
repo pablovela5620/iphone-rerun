@@ -98,6 +98,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var capturedCount = 0
     private var encodedCount = 0
     private var generation: UInt64 = 0
+    private let calibrationRevision = Mutex<UInt32>(0)
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -164,7 +165,11 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             if let wide = values.0, let ultraWide = values.1 {
                 return makeCalibrations(wide: wide, ultraWide: ultraWide, extrinsic: values.2)
             }
-            try? await Task.sleep(for: .milliseconds(100))
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+            } catch {
+                return []
+            }
         }
         appLog.error("multicam: calibration timed out waiting for first-frame intrinsics")
         return []
@@ -189,17 +194,22 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         ultraWide: FirstFrameIntrinsics,
         extrinsic: [Float]
     ) -> [IphoneRerun_V1_CameraCalibration] {
+        let revision = calibrationRevision.withLock { value in
+            precondition(value < UInt32.max, "calibration revision exhausted")
+            value += 1
+            return value
+        }
         var wideCalibration = IphoneRerun_V1_CameraCalibration()
         wideCalibration.streamID = NodeRuntimeStream.videoWide
         wideCalibration.intrinsics = wide.proto
-        wideCalibration.calibrationID = 1
+        wideCalibration.calibrationID = revision
 
         var ultraWideCalibration = IphoneRerun_V1_CameraCalibration()
         ultraWideCalibration.streamID = NodeRuntimeStream.videoUltraWide
         ultraWideCalibration.intrinsics = ultraWide.proto
         ultraWideCalibration.parentStreamID = NodeRuntimeStream.videoWide
         ultraWideCalibration.parentFromCamera = extrinsic
-        ultraWideCalibration.calibrationID = 1
+        ultraWideCalibration.calibrationID = revision
         return [wideCalibration, ultraWideCalibration]
     }
 
@@ -594,14 +604,17 @@ private final class FactoryCalibrationFetcher: NSObject,
     }
 
     private func finish(_ extrinsic: [Float]?) {
-        session?.stopRunning()
-        session = nil
         let continuation = state.withLock { state in
             let continuation = state.continuation
             state.continuation = nil
             return continuation
         }
-        continuation?.resume(returning: extrinsic)
+        guard let continuation else { return }
+        queue.async {
+            self.session?.stopRunning()
+            self.session = nil
+            continuation.resume(returning: extrinsic)
+        }
     }
 
     private static func parentFromCamera(_ matrix: matrix_float4x3) -> [Float] {

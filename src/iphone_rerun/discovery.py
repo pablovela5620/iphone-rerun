@@ -12,6 +12,7 @@ from _thread import LockType
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final
+from uuid import uuid4
 
 SERVICE_TYPE: Final[str] = "_iphone-rerun._tcp"
 SERVICE_NAME: Final[str] = "coordinator"
@@ -35,6 +36,8 @@ class DiscoveredCoordinator:
     """Resolved mDNS host name or address."""
     port: int
     """Resolved coordinator TCP port."""
+    owner_id: str = ""
+    """Unique process owner token advertised in DNS-SD TXT metadata."""
 
 
 class CoordinatorAlreadyAdvertisingError(RuntimeError):
@@ -57,7 +60,16 @@ def enforce_single_coordinator(
             override is not enabled.
     """
     other: DiscoveredCoordinator | None = next(
-        (coordinator for coordinator in discovered if coordinator != own),
+        (
+            coordinator
+            for coordinator in discovered
+            if not (
+                own.owner_id
+                and coordinator.owner_id
+                and coordinator.owner_id == own.owner_id
+            )
+            and not (not own.owner_id and coordinator == own)
+        ),
         None,
     )
     if other is None:
@@ -107,6 +119,7 @@ def _parse_avahi_browse(output: str) -> list[DiscoveredCoordinator]:
             service_name=service_name,
             host=host,
             port=port,
+            owner_id=_owner_from_txt(fields[9:]),
         )
         if coordinator not in discovered:
             discovered.append(coordinator)
@@ -117,7 +130,14 @@ def _parse_dns_sd_browse(output: str) -> list[DiscoveredCoordinator]:
     """Parse SRV records from ``dns-sd -Z`` zone output."""
     discovered: list[DiscoveredCoordinator] = []
     service_suffix: str = f".{SERVICE_TYPE}"
-    for line in output.splitlines():
+    lines: list[str] = output.splitlines()
+    owner_by_service: dict[str, str] = {}
+    for line in lines:
+        if " TXT " not in line:
+            continue
+        service_owner, _, txt = line.strip().partition(" TXT ")
+        owner_by_service[service_owner.removesuffix(".local.").rstrip(".")] = _owner_from_txt([txt])
+    for line in lines:
         match: re.Match[str] | None = _DNS_SD_SRV_PATTERN.match(line.strip())
         if match is None:
             continue
@@ -129,6 +149,7 @@ def _parse_dns_sd_browse(output: str) -> list[DiscoveredCoordinator]:
             service_name=service_name,
             host=_decode_dns_sd_label(match.group("host")).rstrip("."),
             port=int(match.group("port")),
+            owner_id=owner_by_service.get(owner, ""),
         )
         if coordinator not in discovered:
             discovered.append(coordinator)
@@ -217,7 +238,16 @@ def _mdns_environment() -> dict[str, str]:
     return environment
 
 
-def registration_command(port: int) -> list[str]:
+def _owner_from_txt(fields: Sequence[str]) -> str:
+    """Extract an owner token from platform-specific TXT rendering."""
+    for field in fields:
+        match: re.Match[str] | None = re.search(r"owner=([0-9a-fA-F-]+)", field)
+        if match is not None:
+            return match.group(1)
+    return ""
+
+
+def registration_command(port: int, owner_id: str = "") -> list[str]:
     """Build the platform mDNS registration command.
 
     Args:
@@ -230,7 +260,8 @@ def registration_command(port: int) -> list[str]:
         RuntimeError: If the platform or production discovery tool is unavailable.
     """
     if sys.platform == "darwin":
-        return ["dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", str(port)]
+        command: list[str] = ["dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", str(port)]
+        return command + ([f"owner={owner_id}"] if owner_id else [])
     if sys.platform.startswith("linux"):
         if shutil.which("avahi-publish") is None:
             raise RuntimeError(
@@ -239,7 +270,8 @@ def registration_command(port: int) -> list[str]:
                 "avahi-daemon is required either way; set "
                 "IPHONE_RERUN_NO_ADVERTISE=1 only for synthetic CI runs"
             )
-        return ["avahi-publish", "-s", SERVICE_NAME, SERVICE_TYPE, str(port)]
+        command = ["avahi-publish", "-s", SERVICE_NAME, SERVICE_TYPE, str(port)]
+        return command + ([f"owner={owner_id}"] if owner_id else [])
     raise RuntimeError(f"no supported mDNS registration tool for platform {sys.platform!r}")
 
 
@@ -249,6 +281,8 @@ class ServiceAdvertiser:
 
     port: int
     """Coordinator gRPC port."""
+    owner_id: str = field(default_factory=lambda: uuid4().hex)
+    """Unique process token used to distinguish our advertisement."""
     _process: subprocess.Popen[bytes] | None = field(default=None)
     """Active registration subprocess."""
     _stopped: bool = field(default=False)
@@ -275,17 +309,16 @@ class ServiceAdvertiser:
             print("mDNS advertising DISABLED (synthetic/CI mode)", flush=True)
             return local_ip_address()
         discovered: list[DiscoveredCoordinator] = browse_coordinators()
+        own = DiscoveredCoordinator(
+            service_name=SERVICE_NAME,
+            host=local_mdns_host(),
+            port=self.port,
+            owner_id=self.owner_id,
+        )
         enforce_single_coordinator(
             discovered,
-            own=DiscoveredCoordinator(
-                service_name=SERVICE_NAME,
-                host=local_mdns_host(),
-                port=self.port,
-            ),
+            own=own,
         )
-        command: list[str] = registration_command(self.port)
-        sweep_pattern: str = " ".join(command)
-        subprocess.run(["pkill", "-f", sweep_pattern], check=False, capture_output=True)
         with self._lock:
             self._stopped = False
             self._disabled = False
@@ -299,6 +332,25 @@ class ServiceAdvertiser:
                 if self._process is process:
                     self._process = None
             raise RuntimeError(f"mDNS registration exited immediately with code {exit_code}")
+        # mDNS is not mutual exclusion. This post-advertise convergence pass
+        # is only a best-effort double-check; strict exclusion needs a lease.
+        converged: list[DiscoveredCoordinator] = browse_coordinators()
+        contenders: list[DiscoveredCoordinator] = [
+            coordinator
+            for coordinator in converged
+            if coordinator.owner_id != self.owner_id
+        ]
+        if contenders and os.environ.get(ALLOW_MULTIPLE_COORDINATORS_ENV) != "1":
+            owners: list[str] = [self.owner_id] + [
+                coordinator.owner_id or f"legacy:{coordinator.host}:{coordinator.port}"
+                for coordinator in contenders
+            ]
+            if min(owners) != self.owner_id:
+                self.unregister()
+                other = min(contenders, key=lambda value: value.owner_id or "")
+                raise CoordinatorAlreadyAdvertisingError(
+                    f"mDNS convergence elected another coordinator at {other.host}:{other.port}"
+                )
         monitor: threading.Thread = threading.Thread(
             target=self._monitor_forever,
             name="iphone-rerun-mdns",
@@ -312,7 +364,7 @@ class ServiceAdvertiser:
     def _spawn(self) -> None:
         """Launch the platform registration child."""
         process: subprocess.Popen[bytes] = subprocess.Popen(
-            registration_command(self.port),
+            registration_command(self.port, self.owner_id),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=_mdns_environment(),

@@ -41,6 +41,12 @@ private func sample(
     await recorder.record(sample(
         sequence: 2, time: 3, streamID: "video/ultrawide"
     ))
+    let checkpointURL = root.appendingPathComponent("dual-keyframes/manifest.json")
+    let checkpoint = try JSONDecoder().decode(
+        RecordingManifest.self, from: Data(contentsOf: checkpointURL)
+    )
+    #expect(checkpoint.errors.map { $0.gap?.firstSequence } == [1, 2])
+    #expect(await recorder.state().incomplete)
     await recorder.record(sample(
         sequence: 3, time: 4, keyframe: true, streamID: "video/ultrawide"
     ))

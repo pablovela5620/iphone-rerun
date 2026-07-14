@@ -40,6 +40,8 @@ class StreamReconciliation:
     """Distinct strict identities admitted to the live path."""
     missing_live: int
     """Distinct authoritative identities absent from live observations."""
+    missing_master: int
+    """Distinct live identities absent from authoritative MCAP."""
     duplicates: int
     """Repeated identical authoritative identity tuples."""
     conflicts: int
@@ -78,11 +80,9 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
                 continue
             event: MasterEvent = record.event
             if isinstance(event, CalibrationEvent):
-                # CameraCalibration intentionally carries no sample identity.
-                # Live sidecars only observe sample RPCs, so calibration is a
-                # master-only channel with no missing-live requirement. Its
-                # channel topic and calibration revision remain countable.
-                calibration_by_stream[("", record.master_stream_id, 0)].append(event)
+                calibration_by_stream[
+                    (event.node_id, record.master_stream_id, event.stream_epoch)
+                ].append(event)
                 continue
             master_by_stream[(event.node_id, event.stream_id, event.stream_epoch)].append(
                 ObservedIdentity(
@@ -110,10 +110,24 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
             node_id=key[0], stream_id=key[1], epoch=key[2],
             master=len(identities), live_observed=len(live),
             missing_live=len(unique - live), duplicates=len(identities) - len(unique),
+            missing_master=len(live - unique),
             conflicts=sum(max(0, len(captures) - 1) for captures in sequence_captures.values()),
             corrupt=corrupt_by_stream_id.pop(key[1], 0),
             time_range=ReconciliationRange(min(timestamps), max(timestamps)),
             sequence_range=ReconciliationRange(min(sequences), max(sequences)),
+        ))
+    for key, live in sorted(live_by_stream.items()):
+        if key in master_by_stream or not live:
+            continue
+        live_sequences: list[int] = [identity.sequence for identity in live]
+        live_timestamps: list[int] = [identity.source_timestamp_ns for identity in live]
+        reports.append(StreamReconciliation(
+            node_id=key[0], stream_id=key[1], epoch=key[2],
+            master=0, live_observed=len(live), missing_live=0,
+            missing_master=len(live), duplicates=0, conflicts=0,
+            corrupt=corrupt_by_stream_id.pop(key[1], 0),
+            time_range=ReconciliationRange(min(live_timestamps), max(live_timestamps)),
+            sequence_range=ReconciliationRange(min(live_sequences), max(live_sequences)),
         ))
     for key, calibrations in sorted(calibration_by_stream.items()):
         calibration_ids: list[int] = [calibration.calibration_id for calibration in calibrations]
@@ -128,6 +142,7 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
             master=len(calibrations),
             live_observed=0,
             missing_live=0,
+            missing_master=0,
             duplicates=len(calibrations) - len(unique_calibrations),
             conflicts=sum(max(0, len(values) - 1) for values in ids_to_values.values()),
             corrupt=corrupt_by_stream_id.pop(key[1], 0),
@@ -137,13 +152,13 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
     for stream_id, corrupt in sorted(corrupt_by_stream_id.items()):
         reports.append(StreamReconciliation(
             node_id="", stream_id=stream_id, epoch=0,
-            master=0, live_observed=0, missing_live=0, duplicates=0,
+            master=0, live_observed=0, missing_live=0, missing_master=0, duplicates=0,
             conflicts=0, corrupt=corrupt,
             time_range=ReconciliationRange(0, 0),
             sequence_range=ReconciliationRange(0, 0),
         ))
     report: ReconciliationReport = ReconciliationReport(
-        schema_version=1, recording_id=recording_id, streams=reports,
+        schema_version=2, recording_id=recording_id, streams=reports,
     )
     write_json_atomic(root / "accepted" / recording_id / "reconciliation.json", report)
     return report

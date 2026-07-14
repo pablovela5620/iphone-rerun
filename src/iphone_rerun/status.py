@@ -79,6 +79,10 @@ class RecordingStatus:
 class CalibrationStatus:
     """Status-file form of one stream's latest camera calibration."""
 
+    session_id: str
+    """Coordinator session for which this calibration is valid."""
+    stream_epoch: int
+    """Capture epoch for which this calibration is valid."""
     fx: float
     """Horizontal focal length in pixels."""
     fy: float
@@ -102,7 +106,7 @@ class CalibrationStatus:
 @serde.serde
 @dataclass(frozen=True, slots=True)
 class CoordinatorStatus:
-    """Complete schema-version-five coordinator status-file document."""
+    """Complete schema-version-six coordinator status-file document."""
 
     schema_version: int
     """Version of the status-file schema."""

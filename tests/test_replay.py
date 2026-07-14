@@ -44,9 +44,15 @@ class CountingLogger:
         self.events.append(event)
 
 
-def _identity(stream: str, sequence: int) -> common_pb2.SampleIdentity:
+def _identity(
+    stream: str,
+    sequence: int,
+    *,
+    epoch: int = 1,
+    session: str = "session",
+) -> common_pb2.SampleIdentity:
     return common_pb2.SampleIdentity(
-        node_id="phone", stream_id=stream, session_id="session", stream_epoch=1,
+        node_id="phone", stream_id=stream, session_id=session, stream_epoch=epoch,
         sequence=sequence, capture_id=sequence, source_timestamp_ns=sequence,
         clock_domain_id="clock",
     )
@@ -101,14 +107,17 @@ def test_mcap_calibration_channel_decodes_and_replays_rig(tmp_path: Path) -> Non
     )
     with segment.open("wb") as output:
         writer: Writer = Writer(output, compression=None)
-        writer.write_message("calibration/ultrawide", calibration_pb2.CameraCalibration(
-            stream_id="video/ultrawide",
-            intrinsics=pose_pb2.CameraIntrinsics(
-                fx=494.3, fy=494.0, cx=640.0, cy=360.0, width=1280, height=720,
-            ),
-            parent_stream_id="video/wide",
-            parent_from_camera=transform,
-            calibration_id=7,
+        writer.write_message("calibration/ultrawide", calibration_pb2.CalibrationReport(
+            node_id="phone", session_id="session", stream_epoch=1,
+            cameras=[calibration_pb2.CameraCalibration(
+                stream_id="video/ultrawide",
+                intrinsics=pose_pb2.CameraIntrinsics(
+                    fx=494.3, fy=494.0, cx=640.0, cy=360.0, width=1280, height=720,
+                ),
+                parent_stream_id="video/wide",
+                parent_from_camera=transform,
+                calibration_id=7,
+            )],
         ), log_time=1)
         writer.write_message("video/ultrawide", video_pb2.VideoSample(
             identity=_identity("video/ultrawide", 1), keyframe=True, payload=b"frame",
@@ -172,6 +181,34 @@ def test_replay_routes_both_dual_video_streams_to_dual_mode(tmp_path: Path) -> N
         ("video/wide", "rear-dual"),
         ("video/ultrawide", "rear-dual"),
     ]
+
+
+def test_replay_classifies_camera_mode_per_session_epoch(tmp_path: Path) -> None:
+    """Topics from different epochs cannot synthesize a dual-camera epoch."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    with (accepted / "segment-000001.mcap").open("wb") as output:
+        writer: Writer = Writer(output, compression=None)
+        writer.write_message("video/wide", video_pb2.VideoSample(
+            identity=_identity("video/wide", 1, epoch=1), keyframe=True, payload=b"wide",
+        ), log_time=1)
+        writer.write_message("pose/arkit", pose_pb2.PoseSample(
+            identity=_identity("pose/arkit", 1, epoch=1),
+        ), log_time=2)
+        writer.write_message("video/ultrawide", video_pb2.VideoSample(
+            identity=_identity("video/ultrawide", 1, epoch=2), keyframe=True, payload=b"ultra",
+        ), log_time=3)
+        writer.finish()
+    logger: CountingLogger = CountingLogger()
+
+    replay_recording(tmp_path, "recording", tmp_path / "derived.rrd", logger=logger)
+
+    routed = [
+        (item[0].stream_epoch, item[1])
+        for item in logger.events
+        if isinstance(item, tuple) and isinstance(item[0], VideoSampleEvent)
+    ]
+    assert routed == [(1, "arkit-rgb"), (2, "rear-ultra-wide")]
 
 
 def test_accepted_segments_sort_by_numeric_suffix_with_lexical_fallback(tmp_path: Path) -> None:

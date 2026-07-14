@@ -16,6 +16,23 @@ private enum TestCaptureError: Error {
     case startFailed
 }
 
+@Test func nodeGlobalEpochStoreMigratesMaximumLegacyVideoEpoch() {
+    let suiteName = "epoch-migration-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    defaults.set(NSNumber(value: 8), forKey: "legacy.wide")
+    defaults.set(NSNumber(value: 5), forKey: "legacy.ultrawide")
+
+    let store = UserDefaultsEpochStore(
+        defaults: defaults,
+        key: "node.global",
+        migratingLegacyKeys: ["legacy.wide", "legacy.ultrawide"]
+    )
+
+    #expect(store.load() == 8)
+    #expect(store.next() == 9)
+}
+
 private func eventually(
     _ description: String,
     timeout: Duration = .seconds(2),
@@ -1436,6 +1453,103 @@ private actor InProcessClientFactory {
         }
     }
     #expect(observation.didObserveSenderEnd)
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+@Test func stopWaitsForInFlightCaptureStartThenTearsItDown() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator()
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let counts = CallbackCounts()
+    let continuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    let stopFinished = Mutex(false)
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "rear-dual"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoWide, supported: true),
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
+        ]),
+        epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(
+            onStartCapture: {
+                counts.started()
+                await withCheckedContinuation { pending in
+                    continuation.withLock { $0 = pending }
+                }
+            },
+            onStopCapture: { counts.stopped() }
+        ),
+        transportFactory: { transport.client }
+    )
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "slow-start")
+    try await eventually("capture start entered") { counts.starts == 1 }
+
+    let stopTask = Task {
+        await runtime.stop()
+        stopFinished.withLock { $0 = true }
+    }
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(!stopFinished.withLock { $0 })
+    continuation.withLock { pending in
+        pending?.resume()
+        pending = nil
+    }
+    _ = await stopTask.result
+
+    #expect(counts.stops == 1)
+    #expect(await runtime.snapshot().state != .streaming)
+    service.endControl()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+@Test func calibrationReportingRetriesUntilIntrinsicsBecomeAvailable() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator()
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let attempts = Mutex(0)
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "rear-dual"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoWide, supported: true),
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
+        ]),
+        epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(onProvideCalibration: {
+            let attempt = attempts.withLock { value in
+                value += 1
+                return value
+            }
+            guard attempt >= 2 else { return [] }
+            var camera = IphoneRerun_V1_CameraCalibration()
+            camera.streamID = NodeRuntimeStream.videoWide
+            camera.calibrationID = 2
+            return [camera]
+        }),
+        transportFactory: { transport.client }
+    )
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "start")
+
+    try await eventually("calibration retried", timeout: .seconds(3)) {
+        await service.messages().contains {
+            if case .calibration(let report)? = $0.msg {
+                report.cameras.first?.calibrationID == 2
+            } else {
+                false
+            }
+        }
+    }
+    #expect(attempts.withLock { $0 } >= 2)
 
     service.endControl()
     await runtime.stop()

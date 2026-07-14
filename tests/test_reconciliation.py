@@ -50,6 +50,7 @@ def test_reconciliation_reports_live_gap_duplicate_and_conflict(tmp_path: Path) 
     assert stream.master == 5
     assert stream.live_observed == 2
     assert stream.missing_live == 2
+    assert stream.missing_master == 0
     assert stream.duplicates == 1
     assert stream.conflicts == 1
     assert stream.sequence_range.first == 1
@@ -83,18 +84,21 @@ def test_reconciliation_surfaces_stream_with_only_corrupt_payloads(tmp_path: Pat
     assert stream.sequence_range.first == stream.sequence_range.last == 0
 
 
-def test_reconciliation_counts_calibration_as_master_only_stream(tmp_path: Path) -> None:
-    """Calibration has no live sidecar identity and therefore no missing-live debt."""
+def test_reconciliation_preserves_calibration_report_identity(tmp_path: Path) -> None:
+    """Calibration reconciliation retains its node and epoch envelope."""
     accepted: Path = tmp_path / "accepted" / "recording"
     accepted.mkdir(parents=True)
     with (accepted / "segment-000001.mcap").open("wb") as output:
         writer: Writer = Writer(output, compression=None)
-        writer.write_message("calibration/wide", calibration_pb2.CameraCalibration(
-            stream_id="video/wide",
-            intrinsics=pose_pb2.CameraIntrinsics(
-                fx=918.7, fy=918.0, cx=640.0, cy=360.0, width=1280, height=720,
-            ),
-            calibration_id=3,
+        writer.write_message("calibration/wide", calibration_pb2.CalibrationReport(
+            node_id="phone", session_id="session", stream_epoch=7,
+            cameras=[calibration_pb2.CameraCalibration(
+                stream_id="video/wide",
+                intrinsics=pose_pb2.CameraIntrinsics(
+                    fx=918.7, fy=918.0, cx=640.0, cy=360.0, width=1280, height=720,
+                ),
+                calibration_id=3,
+            )],
         ), log_time=1)
         writer.finish()
 
@@ -102,7 +106,29 @@ def test_reconciliation_counts_calibration_as_master_only_stream(tmp_path: Path)
 
     stream = report.streams[0]
     assert stream.stream_id == "calibration/wide"
+    assert stream.node_id == "phone"
+    assert stream.epoch == 7
     assert stream.master == 1
     assert stream.live_observed == 0
     assert stream.missing_live == 0
     assert stream.sequence_range.first == stream.sequence_range.last == 3
+
+
+def test_reconciliation_reports_live_samples_missing_from_master(tmp_path: Path) -> None:
+    """Keyframe-gated live samples absent from MCAP become missing-master debt."""
+    (tmp_path / "accepted" / "recording").mkdir(parents=True)
+    observations: Path = tmp_path / "observations" / "session.json"
+    write_live_observations(
+        observations,
+        LiveObservationSidecar(
+            session_id="session", recording_id="recording",
+            identities=[ObservedIdentity("phone", "video/ultrawide", 2, 4, 4, 40)],
+        ),
+    )
+
+    report = reconcile_recording(tmp_path, "recording")
+
+    stream = report.streams[0]
+    assert stream.master == 0
+    assert stream.live_observed == 1
+    assert stream.missing_master == 1

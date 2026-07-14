@@ -274,7 +274,7 @@ final class StreamModel {
             }
         }
         multiCamSource.onEncodedSample = {
-            [weak runtime, weak self] streamID, ptsNs, keyframe, config, data in
+            [weak runtime] streamID, ptsNs, keyframe, config, data in
             guard mode == .dual else { return }
             runtime?.submitVideoSample(
                 streamID: streamID,
@@ -283,10 +283,6 @@ final class StreamModel {
                 codecConfigId: config,
                 payload: data
             )
-            Task { @MainActor in
-                guard self?.transitionGeneration == generation else { return }
-                self?.samplesEncoded += 1
-            }
         }
         let onError: @Sendable (String) -> Void = { [weak self] message in
             Task { @MainActor in
@@ -347,6 +343,7 @@ final class StreamModel {
         previousState = snapshot.state
         clientState = .runtime(snapshot.state)
         samplesSent = snapshot.samplesSent
+        if mode == .dual { samplesEncoded = Int(snapshot.lastSequence) }
         epoch = snapshot.epoch
         drops = snapshot.drops
         sequence = snapshot.lastSequence

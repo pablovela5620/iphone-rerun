@@ -305,6 +305,10 @@ async def test_calibration_control_message_updates_health_and_sink(
         0.0, 0.0, 1.0, 0.0,
         -0.014, 0.0, 0.0, 1.0,
     )
+    await call.write(control_pb2.NodeMessage(status=control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        stream_epoch=3,
+    )))
     await call.write(control_pb2.NodeMessage(calibration=calibration_pb2.CalibrationReport(
         node_id="phone-1",
         session_id=coordinator.session_id,
@@ -328,6 +332,8 @@ async def test_calibration_control_message_updates_health_and_sink(
     assert calibration.parent_stream_id == VIDEO_WIDE
     assert calibration.parent_from_camera == pytest.approx(transform)
     assert calibration.calibration_id == 7
+    assert calibration.session_id == coordinator.session_id
+    assert calibration.stream_epoch == 3
     assert len(events) == 1
     event: CalibrationEvent = events[0]
     assert event.node_id == "phone-1"
@@ -339,6 +345,20 @@ async def test_calibration_control_message_updates_health_and_sink(
     assert event.parent_stream_id == VIDEO_WIDE
     assert event.parent_from_camera == pytest.approx(transform)
     assert event.calibration_id == 7
+    await call.write(control_pb2.NodeMessage(status=control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        stream_epoch=4,
+    )))
+    await asyncio.sleep(0.01)
+    assert coordinator.health.calibrations == {}
+    await call.write(control_pb2.NodeMessage(calibration=calibration_pb2.CalibrationReport(
+        node_id="phone-1",
+        session_id=coordinator.session_id,
+        stream_epoch=3,
+        cameras=[calibration_pb2.CameraCalibration(stream_id=VIDEO_ULTRAWIDE)],
+    )))
+    await asyncio.sleep(0.01)
+    assert coordinator.health.calibrations == {}
     await call.done_writing()
 
 

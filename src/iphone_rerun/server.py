@@ -158,6 +158,10 @@ class RecordingHealth:
 class CalibrationHealth:
     """Latest epoch calibration for one advertised video stream."""
 
+    session_id: str
+    """Coordinator session for which this calibration is valid."""
+    stream_epoch: int
+    """Capture epoch for which this calibration is valid."""
     intrinsics_fx_fy_cx_cy: tuple[float, float, float, float]
     """Focal lengths and principal point at streamed resolution."""
     resolution_wh: tuple[int, int]
@@ -664,11 +668,23 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     def _apply_calibration(self, report: calibration_pb2.CalibrationReport) -> None:
         """Validate and publish one epoch-scoped camera-rig report."""
         with self._health_lock:
-            if report.node_id != self._health.node_id or report.session_id != self.session_id:
+            if (
+                report.node_id != self._health.node_id
+                or report.session_id != self.session_id
+                or report.stream_epoch != self._health.stream_epoch
+            ):
                 self._health.observed_drops += len(report.cameras)
                 return
             events: list[CalibrationEvent] = []
             for camera in report.cameras:
+                capability: CapabilityHealth | None = self._health.capabilities.get(camera.stream_id)
+                if (
+                    not camera.stream_id.startswith("video/")
+                    or capability is None
+                    or not capability.supported
+                ):
+                    self._health.observed_drops += 1
+                    continue
                 event: CalibrationEvent = CalibrationEvent.from_camera_proto(
                     camera,
                     node_id=report.node_id,
@@ -676,6 +692,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     stream_epoch=report.stream_epoch,
                 )
                 self._health.calibrations[camera.stream_id] = CalibrationHealth(
+                    session_id=report.session_id,
+                    stream_epoch=report.stream_epoch,
                     intrinsics_fx_fy_cx_cy=event.intrinsics_fx_fy_cx_cy,
                     resolution_wh=event.resolution_wh,
                     parent_stream_id=event.parent_stream_id,
@@ -740,6 +758,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             ):
                 recording_to_persist = previous_recording.recording_id
             self._health.state = state_names.get(status.state, "connected")
+            if status.stream_epoch != self._health.stream_epoch:
+                self._health.calibrations = {}
             self._health.stream_epoch = status.stream_epoch
             self._health.last_sequence = status.last_sequence
             self._health.local_drops = status.local_drops
@@ -1193,6 +1213,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             stream_health.approx_rate_hz = stream_rate_hz
             self._health.observed_drops += gap
             if is_video:
+                if identity.stream_epoch != self._health.stream_epoch:
+                    self._health.calibrations = {}
                 self._health.stream_epoch = identity.stream_epoch
                 self._health.last_sequence = identity.sequence
                 self._health.sample_count += 1

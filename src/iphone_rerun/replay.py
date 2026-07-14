@@ -1,6 +1,5 @@
 """Derive a fresh Rerun recording from authoritative accepted MCAP."""
 
-from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from typing import Protocol, runtime_checkable
@@ -12,7 +11,6 @@ from iphone_rerun.mcap_events import (
     MasterEvent,
     accepted_segment_paths,
     iter_segment_events,
-    segment_topics,
 )
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
@@ -31,7 +29,7 @@ from iphone_rerun.streams import (
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
-from iphone_rerun.v1 import depth_pb2, pose_pb2
+from iphone_rerun.v1 import depth_pb2, pose_pb2, video_pb2
 
 
 class _NullBinarySink:
@@ -54,24 +52,29 @@ class ReplayLogger(Protocol):
     def on_calibration(self, event: CalibrationEvent) -> None: ...
 
 
-def _capture_key(event: SampleEventBase) -> tuple[str, int, int]:
+def _capture_key(event: SampleEventBase) -> tuple[str, str, int, int]:
     """Return the node/epoch/capture association identity used by live mapping."""
-    return event.node_id, event.stream_epoch, event.capture_id
+    return event.node_id, event.session_id, event.stream_epoch, event.capture_id
+
+
+def _epoch_key(event: SampleEventBase) -> tuple[str, str, int]:
+    """Return the capture-run identity used for mode inventory."""
+    return event.node_id, event.session_id, event.stream_epoch
 
 
 def _log_event(
     logger: ReplayLogger,
     event: MasterEvent,
-    pose_keys: set[tuple[str, int, int]],
-    depth_keys: set[tuple[str, int, int]],
-    dual_video: bool,
+    pose_keys: set[tuple[str, str, int, int]],
+    depth_keys: set[tuple[str, str, int, int]],
+    dual_epochs: set[tuple[str, str, int]],
 ) -> None:
     """Feed one master event through the same domain logger mapping as live."""
     if isinstance(event, VideoSampleEvent):
         camera: str = (
             ARKIT_CAMERA
             if _capture_key(event) in pose_keys
-            else DUAL_CAMERA if dual_video else ULTRAWIDE_CAMERA
+            else DUAL_CAMERA if _epoch_key(event) in dual_epochs else ULTRAWIDE_CAMERA
         )
         logger.log_video(event, camera=camera)
     elif isinstance(event, PoseSampleEvent):
@@ -123,59 +126,34 @@ def replay_recording(
     else:
         active_logger = logger
     segments: list[Path] = accepted_segment_paths(root, recording_id)
-    recording_topics: frozenset[str] = frozenset(
-        topic for segment in segments for topic in segment_topics(segment)
-    )
-    dual_video: bool = {VIDEO_WIDE, VIDEO_ULTRAWIDE}.issubset(recording_topics)
-    pose_keys: set[tuple[str, int, int]] = set()
-    depth_keys: set[tuple[str, int, int]] = set()
-    association_names: frozenset[str] = frozenset((
+    pose_keys: set[tuple[str, str, int, int]] = set()
+    depth_keys: set[tuple[str, str, int, int]] = set()
+    video_topics_by_epoch: dict[tuple[str, str, int], set[str]] = {}
+    inventory_names: frozenset[str] = frozenset((
         pose_pb2.PoseSample.DESCRIPTOR.full_name,
         depth_pb2.DepthSample.DESCRIPTOR.full_name,
+        video_pb2.VideoSample.DESCRIPTOR.full_name,
     ))
     for segment in segments:
         # Association pass: decode only pose/depth so video payloads are not
         # materialized twice per replay.
-        for event in iter_segment_events(segment, only=association_names):
+        for event in iter_segment_events(segment, only=inventory_names):
             if isinstance(event, PoseSampleEvent):
                 pose_keys.add(_capture_key(event))
             elif isinstance(event, DepthSampleEvent):
                 depth_keys.add(_capture_key(event))
+            elif isinstance(event, VideoSampleEvent):
+                video_topics_by_epoch.setdefault(_epoch_key(event), set()).add(event.stream_id)
+    dual_epochs: set[tuple[str, str, int]] = {
+        key
+        for key, topics in video_topics_by_epoch.items()
+        if {VIDEO_WIDE, VIDEO_ULTRAWIDE}.issubset(topics)
+    }
     count: int = 0
-    context_by_video_stream: dict[str, tuple[str, str, int]] = {}
-    pending_calibrations: dict[str, list[CalibrationEvent]] = {}
     for segment in segments:
         for event in iter_segment_events(segment):
-            if isinstance(event, CalibrationEvent):
-                context: tuple[str, str, int] | None = context_by_video_stream.get(event.stream_id)
-                if context is None:
-                    pending_calibrations.setdefault(event.stream_id, []).append(event)
-                else:
-                    active_logger.on_calibration(replace(
-                        event,
-                        node_id=context[0],
-                        session_id=context[1],
-                        stream_epoch=context[2],
-                    ))
-            else:
-                if isinstance(event, VideoSampleEvent):
-                    context_by_video_stream[event.stream_id] = (
-                        event.node_id,
-                        event.session_id,
-                        event.stream_epoch,
-                    )
-                    for calibration in pending_calibrations.pop(event.stream_id, []):
-                        active_logger.on_calibration(replace(
-                            calibration,
-                            node_id=event.node_id,
-                            session_id=event.session_id,
-                            stream_epoch=event.stream_epoch,
-                        ))
-                _log_event(active_logger, event, pose_keys, depth_keys, dual_video)
+            _log_event(active_logger, event, pose_keys, depth_keys, dual_epochs)
             count += 1
-    for calibrations in pending_calibrations.values():
-        for calibration in calibrations:
-            active_logger.on_calibration(calibration)
     if recording is not None:
         recording.flush()
     return count

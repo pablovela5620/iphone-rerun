@@ -243,7 +243,7 @@ public actor RecorderActor {
             recordingID: recordingID,
             active: open != nil && failureDetail.isEmpty,
             segmentIndex: open?.index ?? manifest.segments.last?.index ?? 0,
-            incomplete: !failureDetail.isEmpty || manifest.errors.contains { $0.kind == "interrupted_partial" },
+            incomplete: !failureDetail.isEmpty || manifest.errors.contains { $0.gap != nil },
             detail: failureDetail
         )
     }
@@ -359,6 +359,9 @@ public actor RecorderActor {
             gap: RecordingGap(streamID: sample.streamID, epoch: sample.epoch,
                               firstSequence: sample.sequence, lastSequence: sample.sequence, count: 1)
         ))
+        // Gate gaps are authoritative data loss. Persist each one before
+        // returning so a crash cannot erase the evidence.
+        try? writeManifest()
     }
 
     private func latchFailure(_ error: Error, sample: RecordedSample?) {

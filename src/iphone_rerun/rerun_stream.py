@@ -206,16 +206,20 @@ class VideoLogger:
     """Pose sample counts for trajectory log cadence per world."""
     _replay_by_node: dict[str, ReplaySnapshot] = field(default_factory=dict)
     """Complete current ARKit replay state, isolated by node."""
-    _mode_by_node: dict[str, tuple[int, str]] = field(default_factory=dict)
-    """Latest epoch and camera mode observed for each node."""
+    _mode_by_node: dict[str, tuple[str, int, str]] = field(default_factory=dict)
+    """Latest session, epoch, and camera mode observed for each node."""
     _blueprint_camera_by_node: dict[str, str] = field(default_factory=dict)
     """Camera mode whose layout blueprint was last sent for each node."""
     _latest_time_seconds_by_node: dict[str, float] = field(default_factory=dict)
     """Latest normalized logged time for each node."""
     _confidence_annotations_logged: set[str] = field(default_factory=set)
     """Confidence entity paths with static low/medium/high annotations."""
-    _calibrations_by_stream: dict[tuple[str, str], CalibrationEvent] = field(default_factory=dict)
-    """Latest static camera calibration for late-joining viewers."""
+    _calibrations_by_stream: dict[tuple[str, str, int, str], CalibrationEvent] = field(default_factory=dict)
+    """Epoch-scoped camera calibration for late-joining viewers."""
+    _logged_calibrations_by_stream: dict[
+        tuple[str, str, int, str], CalibrationEvent
+    ] = field(default_factory=dict)
+    """Last temporal calibration emitted for each exact epoch stream."""
 
     def __post_init__(self) -> None:
         """Initialize capacity-dependent trajectory storage."""
@@ -262,6 +266,16 @@ class VideoLogger:
         )
         with self._lock:
             relative_seconds: float = self._set_time(sample)
+            calibration_key: tuple[str, str, int, str] = (
+                sample.node_id, sample.session_id, sample.stream_epoch, sample.stream_id,
+            )
+            calibration: CalibrationEvent | None = self._calibrations_by_stream.get(calibration_key)
+            if (
+                calibration is not None
+                and self._logged_calibrations_by_stream.get(calibration_key) != calibration
+            ):
+                self._log_stream_calibration(calibration)
+                self._logged_calibrations_by_stream[calibration_key] = calibration
             self._record_mode(sample, camera)
             self._log_video(sample, entity_path)
             snapshot: ReplaySnapshot | None = self._replay_by_node.get(sample.node_id)
@@ -276,10 +290,23 @@ class VideoLogger:
                 )
 
     def on_calibration(self, calibration: CalibrationEvent) -> None:
-        """Log one static pinhole and optional fixed camera-rig transform."""
+        """Cache one epoch calibration and log it only in its active epoch."""
         with self._lock:
-            self._calibrations_by_stream[(calibration.node_id, calibration.stream_id)] = calibration
-            self._log_stream_calibration(calibration)
+            calibration_key: tuple[str, str, int, str] = (
+                calibration.node_id,
+                calibration.session_id,
+                calibration.stream_epoch,
+                calibration.stream_id,
+            )
+            self._calibrations_by_stream[calibration_key] = calibration
+            mode: tuple[str, int, str] | None = self._mode_by_node.get(calibration.node_id)
+            if (
+                mode is not None
+                and mode[:2] == (calibration.session_id, calibration.stream_epoch)
+                and self._logged_calibrations_by_stream.get(calibration_key) != calibration
+            ):
+                self._log_stream_calibration(calibration)
+                self._logged_calibrations_by_stream[calibration_key] = calibration
 
     def _log_stream_calibration(self, calibration: CalibrationEvent) -> None:
         """Map epoch calibration to one sibling video entity.
@@ -310,7 +337,6 @@ class VideoLogger:
                 camera_xyz=rr.ViewCoordinates.RUB,
                 image_plane_distance=0.3,
             ),
-            static=True,
         )
         if calibration.parent_stream_id and len(calibration.parent_from_camera) == 16:
             parent_camera: str = calibration.parent_stream_id.removeprefix("video/")
@@ -328,7 +354,6 @@ class VideoLogger:
                     parent_frame=parent_path,
                     child_frame=entity_path,
                 ),
-                static=True,
             )
 
     def log_pose(self, sample: PoseSampleEvent) -> None:
@@ -439,12 +464,12 @@ class VideoLogger:
         camera: str,
     ) -> None:
         """Track node mode and discard snapshots invalidated by transitions."""
-        previous: tuple[int, str] | None = self._mode_by_node.get(sample.node_id)
+        previous: tuple[str, int, str] | None = self._mode_by_node.get(sample.node_id)
         if camera != "arkit-rgb":
             self._replay_by_node.pop(sample.node_id, None)
-        elif previous is not None and previous[0] != sample.stream_epoch:
+        elif previous is not None and previous[:2] != (sample.session_id, sample.stream_epoch):
             self._replay_by_node.pop(sample.node_id, None)
-        self._mode_by_node[sample.node_id] = (sample.stream_epoch, camera)
+        self._mode_by_node[sample.node_id] = (sample.session_id, sample.stream_epoch, camera)
         if self._blueprint_camera_by_node.get(sample.node_id) != camera:
             self.recording.send_blueprint(make_node_blueprint(sample.node_id, camera))
             self._blueprint_camera_by_node[sample.node_id] = camera
@@ -592,7 +617,12 @@ class VideoLogger:
                 self._log_pinhole(prefix, fx, fy, cx, cy, width, height)
                 self._log_trajectory(prefix, snapshot.trajectory)
             for calibration in self._calibrations_by_stream.values():
-                self._log_stream_calibration(calibration)
+                mode: tuple[str, int, str] | None = self._mode_by_node.get(calibration.node_id)
+                if mode is not None and mode[:2] == (
+                    calibration.session_id,
+                    calibration.stream_epoch,
+                ):
+                    self._log_stream_calibration(calibration)
 
     def drain(self) -> bytes:
         """Read currently buffered RRD bytes without blocking.

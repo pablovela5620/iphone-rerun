@@ -24,6 +24,7 @@ SWIFT_OUT: Path = SWIFT_PACKAGE / "Sources" / "SensorProto" / "Generated"
 GENERATED_PATHS: tuple[str, ...] = (
     "src/iphone_rerun/v1",
     "ios/StreamCore/Sources/SensorProto/Generated",
+    "ios/StreamCore/Sources/SensorProto/Resources",
 )
 
 
@@ -52,12 +53,23 @@ def generate_python() -> None:
         f"--python_out={PYTHON_OUT}",
         f"--pyi_out={PYTHON_OUT}",
         f"--grpc_python_out={PYTHON_OUT}",
+        # FileDescriptorSet with imports: embedded as the MCAP schema record
+        # so any MCAP reader can reflect our messages (V4).
+        f"--descriptor_set_out={PYTHON_OUT / 'iphone_rerun' / 'v1' / 'descriptor_set.binpb'}",
+        "--include_imports",
         *proto_files(),
     ]
     subprocess.run(args, check=True, cwd=REPO_ROOT)
     package_marker: Path = PYTHON_OUT / "iphone_rerun" / "v1" / "__init__.py"
     package_marker.write_text(
         '"""Generated protocol bindings (pixi run codegen); do not edit."""\n'
+    )
+    descriptor_copy: Path = (
+        SWIFT_PACKAGE / "Sources" / "SensorProto" / "Resources" / "descriptor_set.binpb"
+    )
+    descriptor_copy.parent.mkdir(parents=True, exist_ok=True)
+    descriptor_copy.write_bytes(
+        (PYTHON_OUT / "iphone_rerun" / "v1" / "descriptor_set.binpb").read_bytes()
     )
 
 

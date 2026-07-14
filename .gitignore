@@ -16,3 +16,7 @@ __pycache__/
 
 # swiftpm build output
 ios/StreamCore/.build/
+
+# mcap CLI fetched by scripts/fetch_mcap_cli.py
+.tools/
+spike/.build/

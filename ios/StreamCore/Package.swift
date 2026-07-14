@@ -22,6 +22,10 @@ let package = Package(
                 .product(name: "GRPCCore", package: "grpc-swift-2"),
                 .product(name: "GRPCProtobuf", package: "grpc-swift-protobuf"),
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+            ],
+            resources: [
+                // FileDescriptorSet embedded as the MCAP schema record (V4).
+                .copy("Resources/descriptor_set.binpb")
             ]
         ),
         // Transport-independent node logic: Annex-B conversion, backoff,

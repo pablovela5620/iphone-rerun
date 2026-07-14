@@ -1,37 +1,64 @@
 # iphone-rerun
 
-One iPhone autonomously live-streams its rear ultra-wide camera as H264 into a
-[Rerun](https://rerun.io) viewer embedded in a Gradio coordinator. The phone
-discovers the coordinator over Bonjour, connects, and streams — no buttons, no
-host entry; it reconnects on its own through coordinator restarts and app
+One iPhone autonomously live-streams its rear ultra-wide camera as hardware
+H264 into a [Rerun](https://rerun.io) viewer embedded in a Gradio
+coordinator. The phone discovers the coordinator over Bonjour, connects one
+gRPC/HTTP2 channel, and streams under the coordinator's Start/Stop
+authority; it reconnects on its own through coordinator restarts and app
 relaunches.
 
 ```
-iPhone (Swift)                          Mac coordinator (Python)
-NWBrowser → NWConnection  ── TCP ──▶    asyncio ingest :9911
-AVCapture ultra-wide 720p30             └─ rr.VideoStream (H264)
-└─ VideoToolbox → Annex-B                  └─ binary tee → gradio-rerun viewer
+iPhone Sensor Node (Swift)                 Coordinator (Python)
+NWBrowser (discovery only)                 grpc.aio server :50051
+NodeRuntime ── one gRPC channel ──▶        ├─ Control (bidi): hello/welcome,
+├─ Control RPC: commands/acks/status       │    Start/Stop commands, acks, status
+└─ StreamVideo RPC: one Annex-B            └─ StreamVideo: identity checks,
+   access unit per message                      sequence-gap drop accounting
+AVCapture ultra-wide 720p30                     └─ rr.VideoStream (H264, no
+└─ VideoToolbox H264 → bounded                     decode) → bounded fan-out →
+   drop-oldest queue (60)                          gradio-rerun viewer :7860
 ```
+
+The wire contract is the authoritative proto tree in `proto/iphone_rerun/v1/`
+(one protocol version; mismatches fail the handshake loudly). Swift and
+Python bindings are generated from it and committed; `pixi run codegen`
+regenerates, CI rejects drift. Every video sample carries node, stream,
+coordinator session, stream epoch, per-epoch sequence, capture id, source
+monotonic timestamp, clock-domain id, keyframe flag, and codec config id;
+the coordinator records receive time separately. Live freshness comes from a
+fixed-capacity drop-oldest queue on the phone — capture never waits on the
+network, and drops surface as visible sequence gaps.
 
 ## Run
 
 ```sh
-pixi run app                 # coordinator + web UI on 0.0.0.0:7861 (run unsandboxed)
+pixi run app                 # coordinator + web UI on 0.0.0.0:7860 (run unsandboxed)
 pixi run ios-build           # xcodegen + xcodebuild for the dev phone
-pixi run ios-install         # devicectl install
+pixi run ios-install         # devicectl install (update-in-place)
 pixi run ios-launch          # devicectl launch with console attached
-pixi run test                # python protocol/ingest/discovery tests
-pixi run swift-test          # StreamCore framing/backoff/Annex-B tests
-pixi run synthetic-client    # phone-free H264 test stream
-pixi run python scripts/soak.py 6   # unattended restart/reconnect soak
+pixi run test                # python server/discovery/fanout/recovery tests
+pixi run swift-test          # StreamCore runtime/queue/Annex-B tests
+pixi run synthetic-client    # phone-free gRPC sensor node (full lifecycle)
+pixi run soak -- --cycles 6  # unattended restart/reconnect soak
+pixi run codegen             # regenerate protobuf/gRPC bindings (both languages)
 ```
 
-Wire protocol v1: `u32be header_len | JSON header | u32be payload_len | payload`
-with message types `hello` and `video_sample`. Live ingest state is mirrored to
-`/tmp/iphone-rerun-status.json` every second for automation.
+The dev phone is discovered automatically (`scripts/select_device.py`); set
+`IPHONE_RERUN_DEVICE_UDID` to pin one. Coordinator state is mirrored to
+`/tmp/iphone-rerun-status.json` once per second (schema 2: state, session,
+epoch, sequence, rate, local/observed drops, capture-to-send and
+receive-to-viewer latency components).
 
-Notable operational constraints (hard-won): ingest uses port 9911 because 9877
-is Rerun's own default; the dev phones are network-paired CoreDevice only, so
-phone diagnostics come from a stdout mirror via `devicectl launch --console`
-(libimobiledevice cannot see them); the coordinator must run unsandboxed or
-mDNS resolution and inbound TCP silently fail.
+Supported coordinator platforms: macOS ARM64, Linux x86_64, Linux ARM64
+(pixi-declared and exercised in CI). Linux discovery requires avahi-utils
+plus a running avahi-daemon; `IPHONE_RERUN_NO_ADVERTISE=1` is the explicit
+synthetic/CI opt-out — advertising is never silently disabled. The gated
+mDNS regression soak runs with `IPHONE_RERUN_MDNS_SOAK=1`.
+
+Notable operational constraints (hard-won): the dev phones are
+network-paired CoreDevice only, so phone diagnostics come from a stdout
+mirror via `devicectl launch --console` (libimobiledevice cannot see them);
+the coordinator must run unsandboxed or mDNS registration and inbound
+connections silently fail; mDNS registration goes through the OS daemon
+(`dns-sd`/`avahi-publish`, supervised) because python-zeroconf stopped
+answering queries after ~2 minutes.

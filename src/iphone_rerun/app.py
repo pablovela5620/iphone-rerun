@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import queue
 import threading
 import time
 from collections.abc import Generator
@@ -15,15 +14,13 @@ import gradio as gr
 import gradio_rerun
 
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
+from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.ingest import IngestServer, IngestState
 from iphone_rerun.protocol import DEFAULT_INGEST_PORT
 from iphone_rerun.rerun_stream import VideoLogger
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
 """Machine-readable ingest state, rewritten every second for automation."""
-
-VIEWER_QUEUE_MAX_CHUNKS: Final[int] = 256
-"""Bound on buffered viewer chunks (~25 s of drains); oldest are dropped."""
 
 
 class CoordinatorRuntime:
@@ -36,6 +33,7 @@ class CoordinatorRuntime:
             host="0.0.0.0",
             port=DEFAULT_INGEST_PORT,
             on_sample=self.logger.log_sample,
+            on_hello=lambda _hello: self.logger.begin_recording(),
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         self.thread: threading.Thread = threading.Thread(
@@ -52,8 +50,7 @@ class CoordinatorRuntime:
         advertised_address: str = self.advertiser.register()
         print(f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}", flush=True)
         self.logger.log_status("Waiting for an H.264 ingest client")
-        self._viewer_lock: threading.Lock = threading.Lock()
-        self._viewer_queue: queue.Queue[bytes] | None = None
+        self.fanout: ChunkFanout = ChunkFanout()
         threading.Thread(target=self._drain_forever, name="iphone-rerun-drain", daemon=True).start()
         threading.Thread(target=self._write_status_forever, name="iphone-rerun-status", daemon=True).start()
 
@@ -63,54 +60,31 @@ class CoordinatorRuntime:
         self.loop.run_forever()
 
     def _drain_forever(self) -> None:
-        """Continuously drain the Rerun binary stream.
+        """Continuously drain the Rerun binary stream into the fan-out.
 
         The BinaryStream buffers unboundedly unless read, so this runs even
-        with no browser attached (chunks are then discarded). The most recent
-        subscriber receives chunks through a bounded drop-oldest queue.
+        with no browser attached (chunks are then discarded by the fan-out).
         """
         while True:
             chunk: bytes = self.logger.drain()
             if not chunk:
                 time.sleep(0.05)
                 continue
-            with self._viewer_lock:
-                viewer_queue: queue.Queue[bytes] | None = self._viewer_queue
-            if viewer_queue is None:
-                continue
-            while True:
-                try:
-                    viewer_queue.put_nowait(chunk)
-                    break
-                except queue.Full:
-                    try:
-                        viewer_queue.get_nowait()
-                    except queue.Empty:
-                        pass
-
-    def subscribe_viewer(self) -> "queue.Queue[bytes]":
-        """Attach the newest browser session as the sole chunk consumer.
-
-        Returns:
-            Bounded queue receiving serialized RRD chunks.
-        """
-        viewer_queue: queue.Queue[bytes] = queue.Queue(maxsize=VIEWER_QUEUE_MAX_CHUNKS)
-        with self._viewer_lock:
-            self._viewer_queue = viewer_queue
-        return viewer_queue
+            self.fanout.publish(chunk)
 
     def stream_chunks(self) -> Generator[bytes, None, None]:
-        """Yield serialized RRD chunks for a streaming Gradio output.
+        """Yield serialized RRD chunks for one streaming Gradio session.
+
+        Must run with concurrency_limit=None: gradio's default of one
+        concurrent run per event listener would let a single never-ending
+        session block every later page load in the queue forever. Static
+        state (world coordinates, latest Pinhole) is re-logged on subscribe
+        so a session joining mid-stream can still render the posed camera.
 
         Yields:
             Non-empty serialized RRD chunks.
         """
-        viewer_queue: queue.Queue[bytes] = self.subscribe_viewer()
-        while True:
-            try:
-                yield viewer_queue.get(timeout=1.0)
-            except queue.Empty:
-                continue
+        yield from stream_from(self.fanout, on_subscribed=self.logger.replay_static_state)
 
     def status_markdown(self) -> str:
         """Render the latest ingest state as Markdown.
@@ -160,12 +134,26 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     with gr.Blocks(title="iPhone Rerun") as blocks:
         gr.Markdown("# iPhone Rerun")
         status: gr.Markdown = gr.Markdown(runtime.status_markdown())
+        with gr.Row():
+            start_button: gr.Button = gr.Button("Watch live", variant="primary")
+            stop_button: gr.Button = gr.Button("Stop watching", interactive=False)
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
-        blocks.load(
+        start_event = start_button.click(
+            fn=lambda: (gr.Button(interactive=False), gr.Button(interactive=True)),
+            outputs=[start_button, stop_button],
+            show_progress="hidden",
+        ).then(
             fn=runtime.stream_chunks,
             outputs=viewer,
             show_progress="hidden",
+            concurrency_limit=None,
+        )
+        stop_button.click(
+            fn=lambda: (gr.Button(interactive=True), gr.Button(interactive=False)),
+            outputs=[start_button, stop_button],
+            show_progress="hidden",
+            cancels=[start_event],
         )
         timer.tick(
             fn=runtime.status_markdown,
@@ -179,7 +167,7 @@ def main() -> None:
     """Start the coordinator runtime and launch the web UI."""
     runtime: CoordinatorRuntime = CoordinatorRuntime()
     app: gr.Blocks = build_app(runtime)
-    server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7861"))
+    server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
     app.launch(
         server_name="0.0.0.0",
         server_port=server_port,

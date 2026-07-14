@@ -7,7 +7,6 @@ enum ClientState: Equatable {
     case connecting(String)
     case streaming(String)
     case reconnecting(delay: Double)
-    case failed(String)
 
     var label: String {
         switch self {
@@ -15,7 +14,6 @@ enum ClientState: Equatable {
         case .connecting(let endpoint): "connecting to \(endpoint)"
         case .streaming(let endpoint): "streaming to \(endpoint)"
         case .reconnecting(let delay): String(format: "reconnecting in %.1fs", delay)
-        case .failed(let message): "failed: \(message)"
         }
     }
 }
@@ -54,11 +52,12 @@ final class CoordinatorClient: @unchecked Sendable {
         queue.async { self.startBrowser() }
     }
 
-    func sendVideoSample(ptsNs: Int64, keyframe: Bool, payload: Data) {
+    func sendVideoSample(ptsNs: Int64, keyframe: Bool, payload: Data, arkit: ArkitPoseHeader? = nil) {
         queue.async {
             guard let connection = self.connection, connection.state == .ready else { return }
             let frame = MessageFraming.encodeVideoSample(
-                deviceID: self.deviceID, ptsNs: ptsNs, keyframe: keyframe, payload: payload
+                deviceID: self.deviceID, ptsNs: ptsNs, keyframe: keyframe, payload: payload,
+                arkit: arkit
             )
             let generation = self.generation
             connection.send(content: frame, completion: .contentProcessed { [weak self] error in
@@ -84,12 +83,12 @@ final class CoordinatorClient: @unchecked Sendable {
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
         let browser = NWBrowser(
-            for: .bonjour(type: "_iphone-rerun._tcp", domain: nil),
+            for: .bonjour(type: MessageFraming.bonjourServiceType, domain: nil),
             using: parameters
         )
         self.browser = browser
         onStateChange?(.discovering)
-        appLog.info("client: browsing for _iphone-rerun._tcp")
+        appLog.info("client: browsing for \(MessageFraming.bonjourServiceType)")
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
             self.queue.async {

@@ -49,6 +49,7 @@ class IngestServer:
         host: str,
         port: int,
         on_sample: Callable[[VideoSample], None],
+        on_hello: Callable[[Hello], None] | None = None,
     ) -> None:
         """Configure an ingest server.
 
@@ -56,10 +57,13 @@ class IngestServer:
             host: Interface on which to listen.
             port: TCP port, or zero to request an ephemeral port.
             on_sample: Synchronous callback invoked for every accepted sample.
+            on_hello: Synchronous callback invoked when a client becomes the
+                active stream, i.e. at the start of every capture session.
         """
         self._host: str = host
         self._requested_port: int = port
         self._on_sample: Callable[[VideoSample], None] = on_sample
+        self._on_hello: Callable[[Hello], None] | None = on_hello
         self._state: IngestState = IngestState()
         self._server: asyncio.Server | None = None
         self._active_writer: asyncio.StreamWriter | None = None
@@ -155,6 +159,10 @@ class IngestServer:
                 data = await reader.read(64 * 1024)
         except ProtocolError as error:
             self._state.last_error = str(error)
+        except (ConnectionError, OSError):
+            # Abrupt client death (app terminated, network drop) is a normal
+            # disconnect, not an error worth surfacing.
+            pass
         finally:
             self._writers.discard(writer)
             if writer is self._active_writer:
@@ -182,3 +190,5 @@ class IngestServer:
             device_id=hello.device_id,
             hello=hello,
         )
+        if self._on_hello is not None:
+            self._on_hello(hello)

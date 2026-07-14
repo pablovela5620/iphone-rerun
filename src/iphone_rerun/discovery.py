@@ -1,13 +1,26 @@
-"""Bonjour advertisement so the iPhone can discover the coordinator."""
+"""Bonjour/mDNS advertisement so the iPhone can discover the coordinator.
+
+Registration goes through the host OS's own mDNS daemon via a supervised
+subprocess (`dns-sd -R` on macOS, `avahi-publish -s` on Linux) rather than a
+Python mDNS responder: python-zeroconf stopped answering SRV/A queries once
+its announcement TTLs expired — likely from contending with mDNSResponder on
+UDP 5353 — wedging phone reconnects, while the OS daemon serves records for
+as long as the registration process lives.
+"""
 
 import socket
+import subprocess
+import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Final
 
-from zeroconf import ServiceInfo, Zeroconf
+SERVICE_TYPE: Final[str] = "_iphone-rerun._tcp"
+SERVICE_NAME: Final[str] = "coordinator"
 
-SERVICE_TYPE: Final[str] = "_iphone-rerun._tcp.local."
-SERVICE_NAME: Final[str] = f"coordinator.{SERVICE_TYPE}"
+RESPAWN_DELAY_SECONDS: Final[float] = 1.0
+"""Pause before re-registering after an unexpected registration exit."""
 
 
 def local_ip_address() -> str:
@@ -27,48 +40,118 @@ def local_ip_address() -> str:
     return address
 
 
-def build_service_info(port: int, address: str) -> ServiceInfo:
-    """Describe the ingest service for mDNS registration.
+def registration_command(port: int) -> list[str]:
+    """Build the platform's mDNS registration command.
 
     Args:
         port: TCP port the ingest server listens on.
-        address: IPv4 address to advertise.
 
     Returns:
-        Zeroconf service descriptor for the coordinator.
+        Invocation that advertises the coordinator service for as long as
+        the process runs (mDNSResponder on macOS, Avahi on Linux).
+
+    Raises:
+        RuntimeError: On platforms without a supported mDNS daemon.
     """
-    return ServiceInfo(
-        type_=SERVICE_TYPE,
-        name=SERVICE_NAME,
-        addresses=[socket.inet_aton(address)],
-        port=port,
-        properties={"protocol": "1"},
-    )
+    if sys.platform == "darwin":
+        return ["dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", str(port)]
+    if sys.platform.startswith("linux"):
+        return ["avahi-publish", "-s", SERVICE_NAME, SERVICE_TYPE, str(port)]
+    raise RuntimeError(f"no supported mDNS registration tool for platform {sys.platform!r}")
 
 
 @dataclass(slots=True)
 class ServiceAdvertiser:
-    """Registers the coordinator's ingest endpoint over Bonjour."""
+    """Registers the coordinator's ingest endpoint over mDNS.
+
+    The registration child is supervised for the advertiser's whole
+    lifetime: an unexpected exit (mDNS daemon restart, external kill) is
+    logged and the registration is respawned, so the advertisement cannot
+    silently vanish.
+    """
 
     port: int
     """TCP port the ingest server listens on."""
-    zeroconf: Zeroconf | None = field(default=None)
-    """Active zeroconf instance while registered."""
+    _process: subprocess.Popen[bytes] | None = field(default=None)
+    """Running registration child, alive while advertised."""
+    _stopped: bool = field(default=False)
+    """Set by unregister so the monitor does not respawn an intended stop."""
+    _monitor: threading.Thread | None = field(default=None)
+    """Thread waiting on the child and respawning it after failures."""
 
     def register(self) -> str:
-        """Start advertising the service.
+        """Start advertising the service and supervise the registration.
 
         Returns:
-            The advertised IPv4 address.
+            The host's LAN IPv4 address, for operator logs.
+
+        Raises:
+            RuntimeError: If the registration process dies immediately.
         """
-        address: str = local_ip_address()
-        self.zeroconf = Zeroconf()
-        self.zeroconf.register_service(build_service_info(self.port, address))
-        return address
+        # A killed coordinator orphans its registration child; without this
+        # sweep every restart would add another stale registration. The
+        # pattern is the command minus its trailing port, on any platform.
+        sweep_pattern: str = " ".join(registration_command(self.port)[:-1])
+        subprocess.run(
+            ["pkill", "-f", sweep_pattern],
+            check=False,
+            capture_output=True,
+        )
+        self._stopped = False
+        self._spawn()
+        # The registration tool exits immediately on bad arguments or a dead
+        # mDNS daemon; without this check the advertisement would vanish
+        # silently.
+        time.sleep(0.2)
+        process: subprocess.Popen[bytes] | None = self._process
+        if process is not None and process.poll() is not None:
+            exit_code: int = process.returncode
+            self._process = None
+            raise RuntimeError(f"dns-sd registration exited immediately with code {exit_code}")
+        self._monitor = threading.Thread(
+            target=self._monitor_forever,
+            name="iphone-rerun-dnssd",
+            daemon=True,
+        )
+        self._monitor.start()
+        return local_ip_address()
+
+    def _spawn(self) -> None:
+        """Launch the dns-sd registration child."""
+        self._process = subprocess.Popen(
+            registration_command(self.port),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _monitor_forever(self) -> None:
+        """Wait on the child and respawn it after unexpected exits."""
+        while True:
+            process: subprocess.Popen[bytes] | None = self._process
+            if process is None or self._stopped:
+                return
+            exit_code: int = process.wait()
+            if self._stopped:
+                return
+            print(
+                f"mDNS registration exited with code {exit_code}; re-registering",
+                flush=True,
+            )
+            time.sleep(RESPAWN_DELAY_SECONDS)
+            if self._stopped:
+                return
+            try:
+                self._spawn()
+            except OSError as error:
+                # Tool temporarily unavailable: the dead process makes the
+                # next wait() return immediately, so this loop keeps retrying
+                # on the respawn pace.
+                print(f"mDNS re-registration failed: {error}", flush=True)
 
     def unregister(self) -> None:
-        """Stop advertising and release mDNS resources."""
-        if self.zeroconf is not None:
-            self.zeroconf.unregister_all_services()
-            self.zeroconf.close()
-            self.zeroconf = None
+        """Stop advertising and release the registration."""
+        self._stopped = True
+        if self._process is not None:
+            self._process.terminate()
+            self._process.wait(timeout=5.0)
+            self._process = None

@@ -49,6 +49,36 @@ private func decodeFrame(_ data: Data) throws -> DecodedFrame {
     #expect(decoded.consumed == frame.count)
 }
 
+@Test func videoSampleWithArkitPoseRoundTrip() throws {
+    let pose = ArkitPoseHeader(
+        translation: SIMD3(0.1, 1.5, -0.25),
+        quaternionXYZW: SIMD4(0.0, 0.7071, 0.0, 0.7071),
+        intrinsics: SIMD4(1500.0, 1500.0, 960.0, 540.0),
+        resolutionWH: SIMD2(1920, 1080)
+    )
+    let frame = MessageFraming.encodeVideoSample(
+        deviceID: "dev-1", ptsNs: 42, keyframe: true, payload: Data([0x65]), arkit: pose
+    )
+    let decoded = try decodeFrame(frame)
+    let arkit = try #require(decoded.header["arkit"] as? [String: Any])
+    let translation = try #require(arkit["t"] as? [Double])
+    let quaternion = try #require(arkit["q"] as? [Double])
+    let intrinsics = try #require(arkit["k"] as? [Double])
+    let resolution = try #require(arkit["res"] as? [Int])
+    #expect(abs(translation[1] - 1.5) < 1e-6)
+    #expect(abs(quaternion[3] - 0.7071) < 1e-4)
+    #expect(intrinsics == [1500.0, 1500.0, 960.0, 540.0])
+    #expect(resolution == [1920, 1080])
+}
+
+@Test func videoSampleWithoutArkitOmitsField() throws {
+    let frame = MessageFraming.encodeVideoSample(
+        deviceID: "dev-1", ptsNs: 1, keyframe: false, payload: Data([0x41])
+    )
+    let decoded = try decodeFrame(frame)
+    #expect(decoded.header["arkit"] == nil)
+}
+
 @Test func consecutiveFramesConcatenate() throws {
     let first = MessageFraming.encodeHello(deviceID: "dev-1")
     let second = MessageFraming.encodeVideoSample(

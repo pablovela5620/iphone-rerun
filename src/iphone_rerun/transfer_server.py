@@ -13,8 +13,9 @@ from typing import Final, Literal, TypeAlias
 import serde
 from mcap.reader import make_reader
 from mcap.exceptions import McapError
-from serde.json import from_json, to_json
+from serde.json import from_json
 
+from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.v1 import transfer_pb2, transfer_pb2_grpc
 
 SegmentDisposition: TypeAlias = Literal["sealed", "recovery_candidate"]
@@ -104,23 +105,26 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _atomic_json(path: Path, value: object, fsync: Callable[[int], None]) -> None:
-    """Serialize a pyserde value with file fsync followed by atomic rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        with temporary.open("w", encoding="utf-8") as output:
-            output.write(to_json(value))
-            output.flush()
-            fsync(output.fileno())
-        temporary.replace(path)
-        directory_fd: int = os.open(path.parent, os.O_RDONLY)
-        try:
-            fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        temporary.unlink(missing_ok=True)
+def _find_verified(
+    registry: TransferRegistry,
+    recording_id: str,
+    segment_id: str,
+    byte_size: int,
+    sha256: str,
+    disposition: SegmentDisposition | None = None,
+) -> VerifiedSegment | None:
+    """Return the registry entry matching one immutable segment tuple."""
+    return next(
+        (
+            entry for entry in registry.segments
+            if entry.recording_id == recording_id
+            and entry.segment_id == segment_id
+            and entry.byte_size == byte_size
+            and entry.sha256 == sha256
+            and (disposition is None or entry.disposition == disposition)
+        ),
+        None,
+    )
 
 
 class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
@@ -160,7 +164,7 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
             return TransferRegistry()
 
     def _save_registry(self, registry: TransferRegistry) -> None:
-        _atomic_json(self.root / "registry.json", registry, self._metadata_fsync)
+        write_json_atomic(self.root / "registry.json", registry, self._metadata_fsync)
 
     def _quarantine(self, recording_id: str, segment_id: str) -> None:
         timestamp: int = time.time_ns()
@@ -190,16 +194,9 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                 if descriptor.state == transfer_pb2.SEGMENT_STATE_RECOVERY_CANDIDATE
                 else "sealed"
             )
-            verified: VerifiedSegment | None = next(
-                (
-                    entry for entry in registry.segments
-                    if entry.recording_id == recording_id
-                    and entry.segment_id == segment_id
-                    and entry.byte_size == descriptor.byte_size
-                    and entry.sha256 == descriptor.sha256
-                    and entry.disposition == expected_disposition
-                ),
-                None,
+            verified: VerifiedSegment | None = _find_verified(
+                registry, recording_id, segment_id,
+                descriptor.byte_size, descriptor.sha256, expected_disposition,
             )
             if verified is not None:
                 plans.append(transfer_pb2.SegmentPlan(segment_id=segment_id, verified=True, next_offset=descriptor.byte_size))
@@ -250,7 +247,7 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     prefix_sha256=hashlib.sha256(b"").hexdigest(),
                     disposition=expected_disposition,
                 )
-                _atomic_json(self._checkpoint_path(recording_id, segment_id), checkpoint, self._metadata_fsync)
+                write_json_atomic(self._checkpoint_path(recording_id, segment_id), checkpoint, self._metadata_fsync)
             plans.append(transfer_pb2.SegmentPlan(segment_id=segment_id, next_offset=checkpoint.durable_offset))
         return transfer_pb2.TransferPlan(recording_id=recording_id, segments=plans)
 
@@ -266,21 +263,18 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
         # widens the crash window between data fsync and checkpoint write.
         prefix_digest: hashlib._Hash | None = None
         hashed_offset: int = 0
+        # One segment per RPC and only this RPC can verify it, so the
+        # registry cannot change what already_verified returns mid-stream.
+        rpc_registry: TransferRegistry | None = None
         async for chunk in request_iterator:
             segment_id: str = chunk.segment_id
             try:
                 recording_id: str = _safe_component(chunk.recording_id, "recording_id")
                 _safe_component(segment_id, "segment_id")
-                registry: TransferRegistry = self._load_registry()
-                already_verified: VerifiedSegment | None = next(
-                    (
-                        entry for entry in registry.segments
-                        if entry.recording_id == recording_id
-                        and entry.segment_id == segment_id
-                        and entry.byte_size == chunk.total_size
-                        and entry.sha256 == chunk.sha256
-                    ),
-                    None,
+                if rpc_registry is None:
+                    rpc_registry = self._load_registry()
+                already_verified: VerifiedSegment | None = _find_verified(
+                    rpc_registry, recording_id, segment_id, chunk.total_size, chunk.sha256,
                 )
                 if already_verified is not None:
                     yield transfer_pb2.SegmentAck(
@@ -333,7 +327,7 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     prefix_sha256=prefix_digest.hexdigest(),
                     disposition=checkpoint.disposition,
                 )
-                _atomic_json(self._checkpoint_path(recording_id, segment_id), advanced, self._metadata_fsync)
+                write_json_atomic(self._checkpoint_path(recording_id, segment_id), advanced, self._metadata_fsync)
                 if advanced.durable_offset < advanced.total_size:
                     yield transfer_pb2.SegmentAck(segment_id=segment_id, durable_offset=advanced.durable_offset)
                     continue

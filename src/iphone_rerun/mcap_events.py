@@ -39,18 +39,32 @@ class DecodedRecord:
     """Expected stream for malformed bytes, or None for a decoded event."""
 
 
+MESSAGE_CLASSES: dict[str, type[Message]] = {
+    video_pb2.VideoSample.DESCRIPTOR.full_name: video_pb2.VideoSample,
+    pose_pb2.PoseSample.DESCRIPTOR.full_name: pose_pb2.PoseSample,
+    imu_pb2.ImuSample.DESCRIPTOR.full_name: imu_pb2.ImuSample,
+    depth_pb2.DepthSample.DESCRIPTOR.full_name: depth_pb2.DepthSample,
+    depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: depth_pb2.ConfidenceSample,
+}
+"""Supported master payload bindings by protobuf full name."""
+
+STREAM_IDS: dict[str, str] = {
+    video_pb2.VideoSample.DESCRIPTOR.full_name: VIDEO_ULTRAWIDE,
+    pose_pb2.PoseSample.DESCRIPTOR.full_name: POSE_ARKIT,
+    imu_pb2.ImuSample.DESCRIPTOR.full_name: IMU_MOTION,
+    depth_pb2.DepthSample.DESCRIPTOR.full_name: DEPTH_ARKIT,
+    depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: CONFIDENCE_ARKIT,
+}
+"""Stream attribution for corrupt payloads by protobuf full name."""
+
+
 def _generated_message(message: Message) -> Message | None:
-    """Convert a dynamically decoded protobuf into this package's binding."""
-    classes: dict[str, type[Message]] = {
-        video_pb2.VideoSample.DESCRIPTOR.full_name: video_pb2.VideoSample,
-        pose_pb2.PoseSample.DESCRIPTOR.full_name: pose_pb2.PoseSample,
-        imu_pb2.ImuSample.DESCRIPTOR.full_name: imu_pb2.ImuSample,
-        depth_pb2.DepthSample.DESCRIPTOR.full_name: depth_pb2.DepthSample,
-        depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: depth_pb2.ConfidenceSample,
-    }
-    message_class: type[Message] | None = classes.get(message.DESCRIPTOR.full_name)
+    """Return this package's binding for a supported message, reparsing only foreign types."""
+    message_class: type[Message] | None = MESSAGE_CLASSES.get(message.DESCRIPTOR.full_name)
     if message_class is None:
         return None
+    if isinstance(message, message_class):
+        return message
     generated: Message = message_class()
     generated.ParseFromString(message.SerializeToString())
     return generated
@@ -115,43 +129,43 @@ def domain_event(message: Message) -> MasterEvent | None:
     return None
 
 
-def iter_segment_records(path: Path) -> Iterator[DecodedRecord]:
-    """Yield supported events and attributable malformed protobuf records."""
-    classes: dict[str, type[Message]] = {
-        video_pb2.VideoSample.DESCRIPTOR.full_name: video_pb2.VideoSample,
-        pose_pb2.PoseSample.DESCRIPTOR.full_name: pose_pb2.PoseSample,
-        imu_pb2.ImuSample.DESCRIPTOR.full_name: imu_pb2.ImuSample,
-        depth_pb2.DepthSample.DESCRIPTOR.full_name: depth_pb2.DepthSample,
-        depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: depth_pb2.ConfidenceSample,
-    }
-    stream_ids: dict[str, str] = {
-        video_pb2.VideoSample.DESCRIPTOR.full_name: VIDEO_ULTRAWIDE,
-        pose_pb2.PoseSample.DESCRIPTOR.full_name: POSE_ARKIT,
-        imu_pb2.ImuSample.DESCRIPTOR.full_name: IMU_MOTION,
-        depth_pb2.DepthSample.DESCRIPTOR.full_name: DEPTH_ARKIT,
-        depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: CONFIDENCE_ARKIT,
-    }
+def iter_segment_records(
+    path: Path,
+    *,
+    only: frozenset[str] | None = None,
+) -> Iterator[DecodedRecord]:
+    """Yield supported events and attributable malformed protobuf records.
+
+    Args:
+        path: MCAP segment to decode.
+        only: When given, protobuf full names to decode; other payloads are
+            skipped before parsing (video payload copies dominate the cost).
+    """
     with path.open("rb") as source:
         for schema, _channel, message in make_reader(source).iter_messages(log_time_order=True):
-            if schema is None:
+            if schema is None or (only is not None and schema.name not in only):
                 continue
-            message_class: type[Message] | None = classes.get(schema.name)
+            message_class: type[Message] | None = MESSAGE_CLASSES.get(schema.name)
             if message_class is None:
                 continue
             protobuf: Message = message_class()
             try:
                 protobuf.ParseFromString(message.data)
             except DecodeError:
-                yield DecodedRecord(event=None, corrupt_stream_id=stream_ids[schema.name])
+                yield DecodedRecord(event=None, corrupt_stream_id=STREAM_IDS[schema.name])
                 continue
             event: MasterEvent | None = domain_event(protobuf)
             if event is not None:
                 yield DecodedRecord(event=event, corrupt_stream_id=None)
 
 
-def iter_segment_events(path: Path) -> Iterator[MasterEvent]:
+def iter_segment_events(
+    path: Path,
+    *,
+    only: frozenset[str] | None = None,
+) -> Iterator[MasterEvent]:
     """Yield valid supported domain events from one MCAP segment."""
-    for record in iter_segment_records(path):
+    for record in iter_segment_records(path, only=only):
         if record.event is not None:
             yield record.event
 

@@ -1076,6 +1076,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._observation_root / f"{self.session_id}.json",
             sidecar,
         )
+        # Persisted identities are never re-read in this process; dropping
+        # them bounds memory across long-lived multi-recording coordinators.
+        self._observed_identities_by_recording.pop(recording_id, None)
 
     def _record_accepted_sample(
         self,

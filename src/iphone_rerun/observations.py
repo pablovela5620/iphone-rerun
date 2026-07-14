@@ -1,11 +1,12 @@
 """Typed durable live-observation sidecars used by reconciliation."""
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import serde
-from serde.json import from_json, to_json
+from serde.json import from_json
+
+from iphone_rerun.atomic_json import write_json_atomic
 
 
 @serde.serde
@@ -44,13 +45,7 @@ class LiveObservationSidecar:
 
 def write_live_observations(path: Path, sidecar: LiveObservationSidecar) -> None:
     """Atomically write and synchronize a pyserde observation sidecar."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as output:
-        output.write(to_json(sidecar))
-        output.flush()
-        os.fsync(output.fileno())
-    temporary.replace(path)
+    write_json_atomic(path, sidecar)
 
 
 def read_live_observations(path: Path) -> LiveObservationSidecar | None:

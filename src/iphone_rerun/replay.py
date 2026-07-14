@@ -9,6 +9,7 @@ import rerun as rr
 
 from iphone_rerun.mcap_events import MasterEvent, accepted_segment_paths, iter_segment_events
 from iphone_rerun.rerun_stream import VideoLogger
+from iphone_rerun.v1 import depth_pb2, pose_pb2
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
     DepthSampleEvent,
@@ -101,8 +102,14 @@ def replay_recording(
     segments: list[Path] = accepted_segment_paths(root, recording_id)
     pose_keys: set[tuple[str, int, int]] = set()
     depth_keys: set[tuple[str, int, int]] = set()
+    association_names: frozenset[str] = frozenset((
+        pose_pb2.PoseSample.DESCRIPTOR.full_name,
+        depth_pb2.DepthSample.DESCRIPTOR.full_name,
+    ))
     for segment in segments:
-        for event in iter_segment_events(segment):
+        # Association pass: decode only pose/depth so video payloads are not
+        # materialized twice per replay.
+        for event in iter_segment_events(segment, only=association_names):
             if isinstance(event, PoseSampleEvent):
                 pose_keys.add(_capture_key(event))
             elif isinstance(event, DepthSampleEvent):

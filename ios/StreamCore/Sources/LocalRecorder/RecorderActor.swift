@@ -58,6 +58,10 @@ private struct OpenSegment {
     var hardKeyframeRequested = false
 }
 
+func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
 public enum RecorderError: Error, CustomStringConvertible {
     case inactive
     case writer(String)
@@ -130,7 +134,8 @@ public actor RecorderActor {
                 configuration.requestKeyframe()
                 return
             }
-            let channel = try await channel(for: sample, in: &segment)
+            let channelKey = "\(sample.streamID)|\(sample.epoch)"
+            let channel = try await channel(for: sample, key: channelKey, in: &segment)
             await segment.writer.addMessage(Message(
                 channelID: channel,
                 sequence: UInt32(truncatingIfNeeded: sample.sequence),
@@ -139,7 +144,7 @@ public actor RecorderActor {
                 data: sample.data
             ))
             try checkSink(segment.sink)
-            updateStats(sample, segment: &segment)
+            updateStats(sample, key: channelKey, segment: &segment)
             open = segment
             if rotationTrigger(segment), !segment.rotationRequested {
                 open?.rotationRequested = true
@@ -215,8 +220,9 @@ public actor RecorderActor {
         try writeManifest()
     }
 
-    private func channel(for sample: RecordedSample, in segment: inout OpenSegment) async throws -> ChannelID {
-        let key = "\(sample.streamID)|\(sample.epoch)"
+    private func channel(
+        for sample: RecordedSample, key: String, in segment: inout OpenSegment
+    ) async throws -> ChannelID {
         if let existing = segment.channels[key] { return existing }
         let schema = await segment.writer.addSchema(name: sample.protoName, encoding: "protobuf", data: descriptor)
         let channel = await segment.writer.addChannel(
@@ -228,8 +234,7 @@ public actor RecorderActor {
         return channel
     }
 
-    private func updateStats(_ sample: RecordedSample, segment: inout OpenSegment) {
-        let key = "\(sample.streamID)|\(sample.epoch)"
+    private func updateStats(_ sample: RecordedSample, key: String, segment: inout OpenSegment) {
         if var stats = segment.channelStats[key] {
             stats.sequenceRange.last = sample.sequence
             stats.count += 1
@@ -269,7 +274,7 @@ public actor RecorderActor {
         guard data.starts(with: mcapMagic), data.suffix(mcapMagic.count) == mcapMagic else {
             throw RecorderError.invalidMCAP
         }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let digest = sha256Hex(data)
         let sealedURL = directory.appendingPathComponent(String(format: "segment-%06d.mcap", segment.index))
         try FileManager.default.moveItem(at: segment.partialURL, to: sealedURL)
         guard let position = manifest.segments.firstIndex(where: { $0.index == segment.index }) else { return }
@@ -340,9 +345,7 @@ public actor RecorderActor {
                 let contents = try Data(contentsOf: frozen)
                 manifest.segments[index].state = .recoveryNeeded
                 manifest.segments[index].byteSize = UInt64(contents.count)
-                manifest.segments[index].sha256 = SHA256.hash(data: contents)
-                    .map { String(format: "%02x", $0) }
-                    .joined()
+                manifest.segments[index].sha256 = sha256Hex(contents)
             }
             manifest.errors.append(RecordingError(
                 kind: "interrupted_partial", detail: frozen.lastPathComponent, gap: nil

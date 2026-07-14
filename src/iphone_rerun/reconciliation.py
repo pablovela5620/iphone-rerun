@@ -1,13 +1,12 @@
 """Reconcile authoritative accepted MCAP with disposable live observations."""
 
-import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import serde
-from serde.json import to_json
 
+from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.mcap_events import MasterEvent, accepted_segment_paths, iter_segment_records
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
 
@@ -110,11 +109,5 @@ def reconcile_recording(root: Path, recording_id: str) -> ReconciliationReport:
     report: ReconciliationReport = ReconciliationReport(
         schema_version=1, recording_id=recording_id, streams=reports,
     )
-    path: Path = root / "accepted" / recording_id / "reconciliation.json"
-    temporary: Path = path.with_suffix(".json.tmp")
-    with temporary.open("w", encoding="utf-8") as output:
-        output.write(to_json(report))
-        output.flush()
-        os.fsync(output.fileno())
-    temporary.replace(path)
+    write_json_atomic(root / "accepted" / recording_id / "reconciliation.json", report)
     return report

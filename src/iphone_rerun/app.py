@@ -133,13 +133,26 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     with gr.Blocks(title="iPhone Rerun") as blocks:
         gr.Markdown("# iPhone Rerun")
         status: gr.Markdown = gr.Markdown(runtime.status_markdown())
+        with gr.Row():
+            start_button: gr.Button = gr.Button("Start viewing", variant="primary")
+            stop_button: gr.Button = gr.Button("Stop viewing", interactive=False)
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
-        blocks.load(
+        start_event = start_button.click(
+            fn=lambda: (gr.Button(interactive=False), gr.Button(interactive=True)),
+            outputs=[start_button, stop_button],
+            show_progress="hidden",
+        ).then(
             fn=runtime.stream_chunks,
             outputs=viewer,
             show_progress="hidden",
             concurrency_limit=None,
+        )
+        stop_button.click(
+            fn=lambda: (gr.Button(interactive=True), gr.Button(interactive=False)),
+            outputs=[start_button, stop_button],
+            show_progress="hidden",
+            cancels=[start_event],
         )
         timer.tick(
             fn=runtime.status_markdown,

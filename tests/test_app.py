@@ -1,6 +1,7 @@
 """Lifecycle tests for the coordinator application runtime."""
 
 import asyncio
+import subprocess
 import threading
 import time
 from collections import OrderedDict
@@ -339,16 +340,26 @@ def test_runtime_close_unregisters_and_stops_server_loop() -> None:
     """Closing the runtime releases discovery, gRPC, and its loop thread."""
     calls: list[str] = []
 
-    class FakeAdvertiser:
-        def unregister(self) -> None:
+    class FakeChildProcess(subprocess.Popen[bytes]):
+        def __init__(self) -> None:
+            self.terminated: bool = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            assert timeout == 5.0
             calls.append("unregister")
+            return -15
 
     class FakeServer:
         async def stop(self) -> None:
             calls.append("server-stop")
 
     runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
-    runtime.advertiser = FakeAdvertiser()  # type: ignore[assignment]
+    child: FakeChildProcess = FakeChildProcess()
+    runtime.advertiser = app_module.ServiceAdvertiser(port=59999)
+    runtime.advertiser._process = child  # type: ignore[assignment]
     runtime.server = FakeServer()  # type: ignore[assignment]
     runtime.loop = asyncio.new_event_loop()
     runtime._stop_event = threading.Event()
@@ -359,6 +370,7 @@ def test_runtime_close_unregisters_and_stops_server_loop() -> None:
     runtime.close()
 
     assert calls == ["unregister", "server-stop"]
+    assert child.terminated
     assert runtime._stop_event.is_set()
     assert not runtime.loop.is_running()
     assert not runtime.thread.is_alive()
@@ -371,7 +383,10 @@ def test_main_closes_runtime_on_keyboard_interrupt(
     """Interactive shutdown always invokes the coordinated cleanup path."""
     closed: list[bool] = []
 
-    class FakeRuntime:
+    class FakeRuntime(CoordinatorRuntime):
+        def __init__(self) -> None:
+            pass
+
         def close(self) -> None:
             closed.append(True)
 
@@ -390,6 +405,7 @@ def test_main_closes_runtime_on_keyboard_interrupt(
 
 def test_main_exits_cleanly_when_coordinator_advertisement_is_refused(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A single-coordinator refusal exits with its message and no traceback."""
     message: str = (
@@ -406,4 +422,57 @@ def test_main_exits_cleanly_when_coordinator_advertisement_is_refused(
     with pytest.raises(SystemExit) as exit_info:
         app_module.main()
 
-    assert str(exit_info.value) == message
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().out.strip() == message
+
+
+def test_main_exits_cleanly_when_mdns_startup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A missing browse tool reaches the operator without a traceback."""
+    message: str = "avahi-browse not found; run the coordinator through pixi"
+
+    class FailedRuntime:
+        def __init__(self) -> None:
+            raise RuntimeError(message)
+
+    monkeypatch.setattr(app_module, "CoordinatorRuntime", FailedRuntime)
+
+    with pytest.raises(SystemExit) as exit_info:
+        app_module.main()
+
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().out.strip() == message
+
+
+def test_main_sigterm_handler_closes_runtime_and_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM uses the coordinated cleanup path before exiting."""
+    handlers: dict[int, Any] = {}
+    closed: list[bool] = []
+
+    class FakeRuntime(CoordinatorRuntime):
+        def __init__(self) -> None:
+            pass
+
+        def close(self) -> None:
+            if not closed:
+                closed.append(True)
+
+    class FakeApp(app_module.gr.Blocks):
+        def launch(self, **_kwargs: object) -> None:
+            handler = handlers[app_module.signal.SIGTERM]
+            handler(app_module.signal.SIGTERM, None)
+
+    monkeypatch.setattr(app_module, "CoordinatorRuntime", FakeRuntime)
+    monkeypatch.setattr(app_module.signal, "signal", handlers.__setitem__)
+    fake_app: FakeApp = object.__new__(FakeApp)
+    monkeypatch.setattr(app_module, "build_app", lambda _runtime: fake_app)
+
+    with pytest.raises(SystemExit) as exit_info:
+        app_module.main()
+
+    assert exit_info.value.code == 0
+    assert closed == [True]

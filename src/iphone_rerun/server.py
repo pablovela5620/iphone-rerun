@@ -669,22 +669,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 return
             events: list[CalibrationEvent] = []
             for camera in report.cameras:
-                intrinsics: pose_pb2.CameraIntrinsics = camera.intrinsics
-                event: CalibrationEvent = CalibrationEvent(
+                event: CalibrationEvent = CalibrationEvent.from_camera_proto(
+                    camera,
                     node_id=report.node_id,
                     session_id=report.session_id,
                     stream_epoch=report.stream_epoch,
-                    stream_id=camera.stream_id,
-                    intrinsics_fx_fy_cx_cy=(
-                        intrinsics.fx,
-                        intrinsics.fy,
-                        intrinsics.cx,
-                        intrinsics.cy,
-                    ),
-                    resolution_wh=(intrinsics.width, intrinsics.height),
-                    parent_stream_id=camera.parent_stream_id,
-                    parent_from_camera=tuple(camera.parent_from_camera),
-                    calibration_id=camera.calibration_id,
                 )
                 self._health.calibrations[camera.stream_id] = CalibrationHealth(
                     intrinsics_fx_fy_cx_cy=event.intrinsics_fx_fy_cx_cy,

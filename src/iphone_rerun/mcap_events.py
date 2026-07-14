@@ -84,23 +84,7 @@ def domain_event(message: Message) -> MasterEvent | None:
     if generated is None:
         return None
     if isinstance(generated, calibration_pb2.CameraCalibration):
-        intrinsics: pose_pb2.CameraIntrinsics = generated.intrinsics
-        return CalibrationEvent(
-            node_id="",
-            session_id="",
-            stream_epoch=0,
-            stream_id=generated.stream_id,
-            intrinsics_fx_fy_cx_cy=(
-                intrinsics.fx,
-                intrinsics.fy,
-                intrinsics.cx,
-                intrinsics.cy,
-            ),
-            resolution_wh=(intrinsics.width, intrinsics.height),
-            parent_stream_id=generated.parent_stream_id,
-            parent_from_camera=tuple(generated.parent_from_camera),
-            calibration_id=generated.calibration_id,
-        )
+        return CalibrationEvent.from_camera_proto(generated)
     identity = generated.identity
     common: SampleCommon = {
         "node_id": identity.node_id,

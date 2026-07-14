@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from iphone_rerun.v1 import calibration_pb2
+
 
 @dataclass(slots=True, frozen=True)
 class CalibrationEvent:
@@ -25,6 +27,33 @@ class CalibrationEvent:
     """Column-major 4x4 camera-to-parent transform, or empty when absent."""
     calibration_id: int
     """Node-owned calibration revision within the session."""
+
+    @classmethod
+    def from_camera_proto(
+        cls,
+        camera: calibration_pb2.CameraCalibration,
+        *,
+        node_id: str = "",
+        session_id: str = "",
+        stream_epoch: int = 0,
+    ) -> "CalibrationEvent":
+        """Build a domain calibration from one camera protobuf."""
+        return cls(
+            node_id=node_id,
+            session_id=session_id,
+            stream_epoch=stream_epoch,
+            stream_id=camera.stream_id,
+            intrinsics_fx_fy_cx_cy=(
+                camera.intrinsics.fx,
+                camera.intrinsics.fy,
+                camera.intrinsics.cx,
+                camera.intrinsics.cy,
+            ),
+            resolution_wh=(camera.intrinsics.width, camera.intrinsics.height),
+            parent_stream_id=camera.parent_stream_id,
+            parent_from_camera=tuple(camera.parent_from_camera),
+            calibration_id=camera.calibration_id,
+        )
 
 
 @dataclass(slots=True, frozen=True)

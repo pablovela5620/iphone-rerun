@@ -9,6 +9,8 @@ cursor-centered axes, side panels collapsed.
 import rerun as rr
 import rerun.blueprint as rrb
 
+from iphone_rerun.streams import DUAL_CAMERA
+
 IMU_WINDOW_SECONDS: float = 5.0
 """Half-width of the cursor-centered IMU plot window."""
 
@@ -37,7 +39,7 @@ def _camera_views(node_id: str, camera: str) -> rrb.ContainerLike:
             ),
             column_shares=[2.0, 1.6, 1.0],
         )
-    if camera == "rear-dual":
+    if camera == DUAL_CAMERA:
         return rrb.Horizontal(
             rrb.Spatial2DView(name="wide", origin=f"video/{node_id}/wide"),
             rrb.Spatial2DView(name="ultrawide", origin=f"video/{node_id}/ultrawide"),

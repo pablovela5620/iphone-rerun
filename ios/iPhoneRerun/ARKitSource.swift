@@ -175,12 +175,8 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         if encoder == nil {
             do {
                 let codecConfigID = codecConfigIDs.allocate()
-                let width = CVPixelBufferGetWidth(pixelBuffer)
-                let height = CVPixelBufferGetHeight(pixelBuffer)
-                encoder = try H264Encoder(
-                    width: Int32(width),
-                    height: Int32(height),
-                    averageBitRate: Int(Double(width * height) * 30 * 0.15),
+                encoder = try H264Encoder.forImageBuffer(
+                    pixelBuffer,
                     generation: generation,
                     codecConfigID: codecConfigID,
                     callbackQueue: queue

@@ -53,6 +53,8 @@ network, and drops surface as visible sequence gaps.
 ```sh
 pixi run app                 # coordinator + web UI on 0.0.0.0:7860 (run unsandboxed)
 pixi run ios-build           # xcodegen + xcodebuild for the dev phone
+# macOS prerequisite: XcodeGen generates the .xcodeproj and is the one
+# tool pixi cannot deliver on macOS today: `brew install xcodegen`.
 pixi run ios-install         # devicectl install (update-in-place)
 pixi run ios-launch          # devicectl launch with console attached
 pixi run ios-launch-arkit    # launch in ARKit mode (pose+intrinsics streams)

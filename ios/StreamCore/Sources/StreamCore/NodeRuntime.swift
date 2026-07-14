@@ -1024,12 +1024,10 @@ public actor NodeRuntime<Transport: ClientTransport> {
         controlContinuation?.yield(message)
 
         for camera in cameras {
-            guard camera.streamID.hasPrefix("video/"),
-                  let data = try? camera.serializedData()
-            else { continue }
-            let suffix = camera.streamID.dropFirst("video/".count)
+            guard camera.streamID.hasPrefix(NodeRuntimeStream.videoPrefix),
+                  let data = try? camera.serializedData() else { continue }
             recorderIngress?.submit(RecordedSample(
-                streamID: "calibration/\(suffix)",
+                streamID: NodeRuntimeStream.calibrationStreamID(forVideo: camera.streamID),
                 protoName: IphoneRerun_V1_CameraCalibration.protoMessageName,
                 sessionID: calibrationSessionID,
                 epoch: calibrationEpoch,

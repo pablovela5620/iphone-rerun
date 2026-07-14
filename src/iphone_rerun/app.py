@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import signal
 import threading
 import time
 from _thread import LockType
@@ -9,7 +10,8 @@ from collections import OrderedDict, deque
 from collections.abc import Generator
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Final
+from types import FrameType
+from typing import Final, NoReturn
 
 import gradio as gr
 import gradio_rerun
@@ -38,7 +40,13 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
-from iphone_rerun.streams import CONFIDENCE_ARKIT, DEPTH_ARKIT, IMU_MOTION, POSE_ARKIT
+from iphone_rerun.streams import (
+    ARKIT_CAMERA,
+    CONFIDENCE_ARKIT,
+    DEPTH_ARKIT,
+    IMU_MOTION,
+    POSE_ARKIT,
+)
 from iphone_rerun.status import (
     AppliedStreamStatus,
     CalibrationStatus,
@@ -52,8 +60,6 @@ STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
 STATUS_SCHEMA_VERSION: Final[int] = 5
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
-# Cross-language capture-mode contract with Swift CaptureMode.cameraName.
-ARKIT_CAMERA: Final[str] = "arkit-rgb"
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
 
 
@@ -588,18 +594,30 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     return blocks
 
 
+def _install_sigterm_handler(runtime: CoordinatorRuntime) -> None:
+    """Close the runtime before the default process-termination exit."""
+    def handle_sigterm(_signum: int, _frame: FrameType | None) -> NoReturn:
+        runtime.close()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+
+
 def main() -> None:
     """Start the process runtime and launch the web UI."""
     runtime: CoordinatorRuntime | None = None
     try:
-        runtime = CoordinatorRuntime()
+        try:
+            runtime = CoordinatorRuntime()
+        except RuntimeError as error:
+            print(str(error), flush=True)
+            raise SystemExit(1) from None
+        _install_sigterm_handler(runtime)
         app: gr.Blocks = build_app(runtime)
         server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
         app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)
     except KeyboardInterrupt:
         pass
-    except CoordinatorAlreadyAdvertisingError as error:
-        raise SystemExit(str(error)) from None
     finally:
         if runtime is not None:
             runtime.close()

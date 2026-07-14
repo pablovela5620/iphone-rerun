@@ -128,7 +128,7 @@ def test_mcap_calibration_channel_decodes_and_replays_rig(tmp_path: Path) -> Non
     assert isinstance(replayed, CalibrationEvent)
     assert replayed.node_id == "phone"
     assert replayed.stream_epoch == 1
-    assert logger.events[1][1] == "rear-dual"
+    assert logger.events[1][1] == "rear-ultra-wide"
 
 
 def test_replay_writes_master_data_to_the_output_rrd(tmp_path: Path) -> None:

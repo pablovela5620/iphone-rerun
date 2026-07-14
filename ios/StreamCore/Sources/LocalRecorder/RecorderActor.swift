@@ -171,7 +171,6 @@ public actor RecorderActor {
                     open = segment
                     recordGap(
                         for: sample,
-                        kind: "awaiting_keyframe",
                         detail: "dependent video frame arrived before this channel's first keyframe"
                     )
                     configuration.requestKeyframe()
@@ -354,9 +353,9 @@ public actor RecorderActor {
         }
     }
 
-    private func recordGap(for sample: RecordedSample, kind: String, detail: String) {
+    private func recordGap(for sample: RecordedSample, detail: String) {
         manifest.errors.append(RecordingError(
-            kind: kind, detail: detail,
+            kind: "awaiting_keyframe", detail: detail,
             gap: RecordingGap(streamID: sample.streamID, epoch: sample.epoch,
                               firstSequence: sample.sequence, lastSequence: sample.sequence, count: 1)
         ))

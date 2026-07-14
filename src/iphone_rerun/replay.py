@@ -24,6 +24,13 @@ from iphone_rerun.samples import (
     SampleEventBase,
     VideoSampleEvent,
 )
+from iphone_rerun.streams import (
+    ARKIT_CAMERA,
+    DUAL_CAMERA,
+    ULTRAWIDE_CAMERA,
+    VIDEO_ULTRAWIDE,
+    VIDEO_WIDE,
+)
 from iphone_rerun.v1 import depth_pb2, pose_pb2
 
 
@@ -62,9 +69,9 @@ def _log_event(
     """Feed one master event through the same domain logger mapping as live."""
     if isinstance(event, VideoSampleEvent):
         camera: str = (
-            "arkit-rgb"
+            ARKIT_CAMERA
             if _capture_key(event) in pose_keys
-            else "rear-dual" if dual_video else "ultrawide"
+            else DUAL_CAMERA if dual_video else ULTRAWIDE_CAMERA
         )
         logger.log_video(event, camera=camera)
     elif isinstance(event, PoseSampleEvent):
@@ -119,7 +126,7 @@ def replay_recording(
     recording_topics: frozenset[str] = frozenset(
         topic for segment in segments for topic in segment_topics(segment)
     )
-    dual_video: bool = {"video/wide", "video/ultrawide"}.issubset(recording_topics)
+    dual_video: bool = {VIDEO_WIDE, VIDEO_ULTRAWIDE}.issubset(recording_topics)
     pose_keys: set[tuple[str, int, int]] = set()
     depth_keys: set[tuple[str, int, int]] = set()
     association_names: frozenset[str] = frozenset((
@@ -140,8 +147,6 @@ def replay_recording(
     for segment in segments:
         for event in iter_segment_events(segment):
             if isinstance(event, CalibrationEvent):
-                if event.parent_stream_id:
-                    dual_video = True
                 context: tuple[str, str, int] | None = context_by_video_stream.get(event.stream_id)
                 if context is None:
                     pending_calibrations.setdefault(event.stream_id, []).append(event)

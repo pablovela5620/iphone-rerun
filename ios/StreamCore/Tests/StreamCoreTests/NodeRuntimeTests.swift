@@ -290,6 +290,15 @@ private actor InProcessClientFactory {
     }
 }
 
+@Test func runtimeStreamMapsVideoIDsToCalibrationIDs() {
+    #expect(NodeRuntimeStream.videoPrefix == "video/")
+    #expect(NodeRuntimeStream.calibrationStreamID(forVideo: "video/wide") == "calibration/wide")
+    #expect(
+        NodeRuntimeStream.calibrationStreamID(forVideo: "video/ultrawide")
+            == "calibration/ultrawide"
+    )
+}
+
 @Test func helloCapabilitiesAndUnsupportedConfigurationAreTruthfulAndIdempotent() async throws {
     let transport = InProcessTransport()
     let service = MockCoordinator()

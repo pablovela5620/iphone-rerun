@@ -98,13 +98,7 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard session.canAddInput(input) else { throw CaptureEncoderError.cannotAddInput }
         session.addInput(input)
 
-        let output = AVCaptureVideoDataOutput()
-        output.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String:
-                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        ]
-        output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: queue)
+        let output = CaptureSupport.videoDataOutput(delegate: self, queue: queue)
         guard session.canAddOutput(output) else { throw CaptureEncoderError.cannotAddOutput }
         session.addOutput(output)
 

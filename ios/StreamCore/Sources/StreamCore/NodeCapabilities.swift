@@ -27,7 +27,8 @@ public struct NodeCapabilities: Sendable, Equatable {
     /// primary stream used by capture modes that associate video with ARKit.
     public var videoStreamIDs: [String] {
         streams.compactMap { capability in
-            capability.streamID.hasPrefix("video/") ? capability.streamID : nil
+            capability.streamID.hasPrefix(NodeRuntimeStream.videoPrefix)
+                ? capability.streamID : nil
         }
     }
 
@@ -60,10 +61,16 @@ public struct NodeCapabilities: Sendable, Equatable {
 }
 
 public enum NodeRuntimeStream {
+    public static let videoPrefix = "video/"
     public static let videoUltraWide = "video/ultrawide"
     public static let videoWide = "video/wide"
     public static let pose = "pose/arkit"
     public static let imu = "imu/motion"
     public static let depth = "depth/arkit"
     public static let confidence = "confidence/arkit"
+
+    public static func calibrationStreamID(forVideo id: String) -> String {
+        precondition(id.hasPrefix(videoPrefix))
+        return "calibration/" + id.dropFirst(videoPrefix.count)
+    }
 }

@@ -256,13 +256,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         session.addInputWithNoConnections(input)
 
-        let output = AVCaptureVideoDataOutput()
-        output.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String:
-                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        ]
-        output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: queue)
+        let output = CaptureSupport.videoDataOutput(delegate: self, queue: queue)
         guard session.canAddOutput(output) else {
             throw MultiCamSourceError.cannotAdd("\(kind.name) output")
         }
@@ -403,12 +397,8 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             if let ultraWideEncoder { return ultraWideEncoder }
         }
 
-        let width = CVPixelBufferGetWidth(imageBuffer)
-        let height = CVPixelBufferGetHeight(imageBuffer)
-        let encoder = try H264Encoder(
-            width: Int32(width),
-            height: Int32(height),
-            averageBitRate: Int(Double(width * height) * 30 * 0.15),
+        let encoder = try H264Encoder.forImageBuffer(
+            imageBuffer,
             generation: generation,
             codecConfigID: codecConfigIDs.allocate(),
             callbackQueue: queue

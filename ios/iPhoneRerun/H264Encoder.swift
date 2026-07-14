@@ -64,6 +64,24 @@ final class H264Encoder: @unchecked Sendable {
         }
     }
 
+    static func forImageBuffer(
+        _ buffer: CVImageBuffer,
+        generation: UInt64,
+        codecConfigID: UInt32,
+        callbackQueue: DispatchQueue
+    ) throws -> H264Encoder {
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        return try H264Encoder(
+            width: Int32(width),
+            height: Int32(height),
+            averageBitRate: Int(Double(width * height) * 30 * 0.15),
+            generation: generation,
+            codecConfigID: codecConfigID,
+            callbackQueue: callbackQueue
+        )
+    }
+
     func encode(
         imageBuffer: CVImageBuffer,
         presentationTimeStamp: CMTime,

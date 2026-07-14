@@ -22,6 +22,9 @@ struct StreamView: View {
             row("Frames captured", "\(model.framesCaptured)")
             row("Samples encoded", "\(model.samplesEncoded)")
             row("Samples sent", "\(model.samplesSent)")
+            row("Epoch", "\(model.epoch)")
+            row("Queue drops", "\(model.drops)")
+            row("Last sequence", "\(model.sequence)")
             row("Reconnects", "\(model.reconnectCount)")
             if let error = model.lastError {
                 Text(error)
@@ -29,7 +32,7 @@ struct StreamView: View {
                     .foregroundStyle(.red)
             }
             Spacer()
-            if case .streaming = model.clientState {
+            if model.clientState.isStreaming {
                 Text("STREAMING")
                     .font(.title.bold())
                     .foregroundStyle(.green)

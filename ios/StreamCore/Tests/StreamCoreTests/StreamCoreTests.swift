@@ -2,63 +2,50 @@ import Foundation
 import Testing
 @testable import StreamCore
 
-// MARK: - Framing
+// MARK: - Bounded queue
 
-private struct DecodedFrame {
-    let header: [String: Any]
-    let payload: Data
-    let consumed: Int
+@Test func boundedQueuePreservesFIFOOrder() async {
+    let queue = BoundedSampleQueue<Int>(capacity: 3)
+    queue.enqueue(1)
+    queue.enqueue(2)
+    #expect(await queue.next() == 1)
+    #expect(await queue.next() == 2)
+    #expect(queue.count == 0)
 }
 
-/// Reference decoder mirroring the Python coordinator's parser.
-private func decodeFrame(_ data: Data) throws -> DecodedFrame {
-    let headerLength = Int(UInt32(bigEndian: data.prefix(4).withUnsafeBytes { $0.load(as: UInt32.self) }))
-    let headerBytes = data.subdata(in: 4..<(4 + headerLength))
-    let header = try JSONSerialization.jsonObject(with: headerBytes) as! [String: Any]
-    let payloadLengthOffset = 4 + headerLength
-    let payloadLength = Int(UInt32(bigEndian: data.subdata(in: payloadLengthOffset..<(payloadLengthOffset + 4)).withUnsafeBytes { $0.load(as: UInt32.self) }))
-    let payloadStart = payloadLengthOffset + 4
-    let payload = data.subdata(in: payloadStart..<(payloadStart + payloadLength))
-    return DecodedFrame(header: header, payload: payload, consumed: payloadStart + payloadLength)
+@Test func boundedQueueEvictsOldestAndCountsDrops() async {
+    let queue = BoundedSampleQueue<Int>(capacity: 2)
+    queue.enqueue(1)
+    queue.enqueue(2)
+    queue.enqueue(3)
+    #expect(queue.count == 2)
+    #expect(queue.dropCount == 1)
+    #expect(await queue.next() == 2)
+    #expect(await queue.next() == 3)
 }
 
-@Test func helloRoundTrip() throws {
-    let frame = MessageFraming.encodeHello(deviceID: "dev-1", model: "iPhone13,1", camera: "ultra-wide")
-    let decoded = try decodeFrame(frame)
-    #expect(decoded.header["version"] as? Int == 1)
-    #expect(decoded.header["type"] as? String == "hello")
-    #expect(decoded.header["device_id"] as? String == "dev-1")
-    #expect(decoded.header["model"] as? String == "iPhone13,1")
-    #expect(decoded.header["camera"] as? String == "ultra-wide")
-    #expect(decoded.header["payload_size"] as? Int == 0)
-    #expect(decoded.payload.isEmpty)
-    #expect(decoded.consumed == frame.count)
+@Test func boundedQueueDiscardAllReturnsCount() {
+    let queue = BoundedSampleQueue<Int>(capacity: 3)
+    queue.enqueue(1)
+    queue.enqueue(2)
+    #expect(queue.discardAll() == 2)
+    #expect(queue.count == 0)
+    #expect(queue.dropCount == 0)
 }
 
-@Test func videoSampleRoundTrip() throws {
-    let payload = Data([0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB])
-    let frame = MessageFraming.encodeVideoSample(
-        deviceID: "dev-1", ptsNs: 123_456_789_000, keyframe: true, payload: payload
-    )
-    let decoded = try decodeFrame(frame)
-    #expect(decoded.header["type"] as? String == "video_sample")
-    #expect(decoded.header["pts_ns"] as? Int64 == 123_456_789_000)
-    #expect(decoded.header["keyframe"] as? Bool == true)
-    #expect(decoded.header["payload_size"] as? Int == payload.count)
-    #expect(decoded.payload == payload)
-    #expect(decoded.consumed == frame.count)
+@Test func boundedQueueWakesSuspendedConsumer() async {
+    let queue = BoundedSampleQueue<Int>(capacity: 1)
+    let consumer = Task { await queue.next() }
+    await Task.yield()
+    queue.enqueue(42)
+    #expect(await consumer.value == 42)
 }
 
-@Test func consecutiveFramesConcatenate() throws {
-    let first = MessageFraming.encodeHello(deviceID: "dev-1")
-    let second = MessageFraming.encodeVideoSample(
-        deviceID: "dev-1", ptsNs: 1, keyframe: false, payload: Data([0x01])
-    )
-    let stream = first + second
-    let decodedFirst = try decodeFrame(stream)
-    #expect(decodedFirst.consumed == first.count)
-    let decodedSecond = try decodeFrame(stream.subdata(in: first.count..<stream.count))
-    #expect(decodedSecond.header["type"] as? String == "video_sample")
+@Test func nodeClockUsesMachAbsoluteDomain() {
+    let before = NodeClock.nowNanoseconds()
+    let after = NodeClock.nowNanoseconds()
+    #expect(NodeClock.clockDomainID == "mach_absolute")
+    #expect(after >= before)
 }
 
 // MARK: - Backoff

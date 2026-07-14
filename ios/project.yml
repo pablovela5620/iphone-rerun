@@ -2,7 +2,7 @@ name: iPhoneRerun
 options:
   bundleIdPrefix: com.emve
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "18.0"
   createIntermediateGroups: true
 packages:
   StreamCore:
@@ -11,7 +11,7 @@ settings:
   base:
     DEVELOPMENT_TEAM: GSY8JB6N39
     CODE_SIGN_STYLE: Automatic
-    SWIFT_VERSION: "5.9"
+    SWIFT_VERSION: "6.0"
 targets:
   iPhoneRerun:
     type: application
@@ -19,6 +19,9 @@ targets:
     sources: [iPhoneRerun]
     dependencies:
       - package: StreamCore
+        product: StreamCore
+      - package: StreamCore
+        product: SensorProto
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.iPhoneRerun

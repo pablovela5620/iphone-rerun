@@ -20,8 +20,9 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var compressionSession: VTCompressionSession?
     private var capturedCount = 0
     private var encodedCount = 0
+    private var codecConfigID: UInt32 = 0
 
-    var onEncodedSample: (@Sendable (_ ptsNs: Int64, _ keyframe: Bool, _ data: Data) -> Void)?
+    var onEncodedSample: (@Sendable (_ ptsNs: Int64, _ keyframe: Bool, _ codecConfigID: UInt32, _ data: Data) -> Void)?
     var onCounters: (@Sendable (_ captured: Int) -> Void)?
     var onError: (@Sendable (String) -> Void)?
 
@@ -88,6 +89,8 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard status == noErr, let compression else {
             throw CaptureEncoderError.compressionSessionCreation(status)
         }
+        codecConfigID &+= 1
+        if codecConfigID == 0 { codecConfigID = 1 }
         VTSessionSetProperty(compression, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(compression, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
         VTSessionSetProperty(compression, key: kVTCompressionPropertyKey_AverageBitRate, value: 4_000_000 as CFNumber)
@@ -196,10 +199,12 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 parameterSets: parameterSets,
                 isKeyframe: keyframe
             )
+            // AVFoundation PTS uses the mach absolute/uptime timebase, the
+            // same domain as NodeClock.nowNanoseconds().
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             let ptsNs = Int64(pts.seconds * 1_000_000_000)
             encodedCount += 1
-            onEncodedSample?(ptsNs, keyframe, accessUnit)
+            onEncodedSample?(ptsNs, keyframe, codecConfigID, accessUnit)
         } catch {
             appLog.error("encoder: Annex-B conversion failed: \(error)")
         }

@@ -1,11 +1,30 @@
 import AVFoundation
 import Foundation
 import Observation
+import StreamCore
 import UIKit
 
-/// Wires discovery/connection to capture/encoding and exposes read-only
-/// diagnostics to the UI. The whole lifecycle is automatic; there are no
-/// operational controls anywhere.
+enum ClientState: Equatable {
+    case discovering
+    case runtime(NodeRuntimeState)
+
+    var label: String {
+        switch self {
+        case .discovering: "discovering"
+        case .runtime(.connecting): "connecting"
+        case .runtime(.ready): "ready"
+        case .runtime(.streaming): "streaming"
+        case .runtime(.reconnecting(let delay)): String(format: "reconnecting in %.1fs", delay)
+        case .runtime(.error(let message)): "error: \(message)"
+        }
+    }
+
+    var isStreaming: Bool {
+        self == .runtime(.streaming)
+    }
+}
+
+/// Wires Bonjour discovery to the gRPC runtime and capture pipeline.
 @Observable
 @MainActor
 final class StreamModel {
@@ -13,15 +32,21 @@ final class StreamModel {
     private(set) var cameraGranted: Bool?
     private(set) var framesCaptured = 0
     private(set) var samplesEncoded = 0
-    private(set) var samplesSent = 0
+    private(set) var samplesSent: UInt64 = 0
     private(set) var reconnectCount = 0
+    private(set) var epoch: UInt64 = 0
+    private(set) var drops: UInt64 = 0
+    private(set) var sequence: UInt64 = 0
     private(set) var lastError: String?
 
-    private var client: CoordinatorClient?
+    private var discovery: DiscoveryClient?
+    private var runtime: NetworkNodeRuntime?
+    private var currentTarget: NodeTarget?
     private let encoder = CaptureEncoder()
+    private var previousState: NodeRuntimeState?
 
     func start() async {
-        guard client == nil else { return }
+        guard discovery == nil else { return }
         let granted = await AVCaptureDevice.requestAccess(for: .video)
         cameraGranted = granted
         guard granted else {
@@ -30,33 +55,6 @@ final class StreamModel {
             return
         }
 
-        let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
-        let client = CoordinatorClient(
-            deviceID: deviceID,
-            model: UIDevice.current.model,
-            camera: "rear-ultra-wide"
-        )
-        self.client = client
-
-        client.onStateChange = { [weak self] state in
-            Task { @MainActor in self?.clientState = state }
-        }
-        client.onStreamingStarted = { [weak self] in
-            self?.encoder.start()
-        }
-        client.onStreamingStopped = { [weak self] in
-            self?.encoder.stop()
-        }
-        client.onReconnect = { [weak self] in
-            Task { @MainActor in self?.reconnectCount += 1 }
-        }
-        client.onSampleSent = { [weak self] count in
-            Task { @MainActor in self?.samplesSent = count }
-        }
-        encoder.onEncodedSample = { [weak client, weak self] ptsNs, keyframe, data in
-            client?.sendVideoSample(ptsNs: ptsNs, keyframe: keyframe, payload: data)
-            Task { @MainActor in self?.samplesEncoded += 1 }
-        }
         encoder.onCounters = { [weak self] captured in
             Task { @MainActor in self?.framesCaptured = captured }
         }
@@ -64,7 +62,70 @@ final class StreamModel {
             Task { @MainActor in self?.lastError = message }
         }
 
-        appLog.info("model: starting client, device=\(deviceID)")
-        client.start()
+        let discovery = DiscoveryClient()
+        self.discovery = discovery
+        discovery.onResolved = { [weak self] host, port in
+            Task { @MainActor in await self?.connect(host: host, port: port) }
+        }
+        discovery.onLost = { [weak self] in
+            Task { @MainActor in await self?.coordinatorLost() }
+        }
+        discovery.start()
+    }
+
+    private func connect(host: String, port: Int) async {
+        let target = NodeTarget(host: host, port: port)
+        guard target != currentTarget else { return }
+        if let runtime { await runtime.stop() }
+        currentTarget = target
+
+        let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
+        let runtime = NetworkNodeRuntime(
+            target: target,
+            identity: NodeIdentity(
+                nodeID: deviceID,
+                model: UIDevice.current.model,
+                camera: "rear-ultra-wide"
+            ),
+            callbacks: NodeRuntimeCallbacks(
+                onStartCapture: { [weak encoder] in encoder?.start() },
+                onStopCapture: { [weak encoder] in encoder?.stop() },
+                onStateChange: { [weak self] snapshot in
+                    Task { @MainActor in self?.apply(snapshot) }
+                }
+            )
+        )
+        self.runtime = runtime
+        encoder.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, codecConfigID, data in
+            runtime?.submitVideoSample(
+                sourceTimestampNs: ptsNs,
+                keyframe: keyframe,
+                codecConfigId: codecConfigID,
+                payload: data
+            )
+            Task { @MainActor in self?.samplesEncoded += 1 }
+        }
+        appLog.info("model: starting gRPC runtime at \(host):\(port), device=\(deviceID)")
+        await runtime.start()
+    }
+
+    private func coordinatorLost() async {
+        currentTarget = nil
+        if let runtime { await runtime.stop() }
+        runtime = nil
+        clientState = .discovering
+    }
+
+    private func apply(_ snapshot: NodeRuntimeSnapshot) {
+        if case .reconnecting = snapshot.state, previousState != snapshot.state {
+            reconnectCount += 1
+        }
+        previousState = snapshot.state
+        clientState = .runtime(snapshot.state)
+        samplesSent = snapshot.samplesSent
+        epoch = snapshot.epoch
+        drops = snapshot.drops
+        sequence = snapshot.lastSequence
+        if case .error(let message) = snapshot.state { lastError = message }
     }
 }

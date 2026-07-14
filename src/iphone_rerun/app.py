@@ -432,12 +432,20 @@ class CoordinatorRuntime:
         health: NodeHealth = self.server.health
         age_seconds: float | None = health.last_frame_age_seconds(time.monotonic())
         age_text: str = "—" if age_seconds is None else f"{age_seconds:.1f} s"
+        recording_text: str = "inactive"
+        if health.recording.active:
+            recording_text = (
+                f"{health.recording.recording_id or '—'} · segment "
+                f"{health.recording.segment_index}"
+                f"{' · incomplete' if health.recording.incomplete else ''}"
+            )
         return (
             f"**State:** {health.state} · **Session:** {health.session_id or '—'} · "
             f"**Node:** {health.node_id or '—'} ({health.model or '—'}, {health.camera or '—'})  \n"
             f"**Epoch:** {health.stream_epoch} · **Sequence:** {health.last_sequence} · "
             f"**Rate:** {health.approx_rate_hz:.1f} Hz · **Samples/keyframes:** "
             f"{health.sample_count}/{health.keyframe_count} · **Age:** {age_text}  \n"
+            f"**Recording:** {recording_text}  \n"
             f"**Drops local/observed:** {health.local_drops}/{health.observed_drops} · "
             f"**Capture→send mean/max:** {health.capture_to_send_ms_mean:.2f}/"
             f"{health.capture_to_send_ms_max:.2f} ms · **Last error:** {health.last_error or '—'}"

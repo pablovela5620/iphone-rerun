@@ -521,10 +521,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
             return
         hello: control_pb2.NodeHello = first_message.hello
-        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_4:
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_5:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_4}",
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_5}",
             )
             return
 
@@ -574,7 +574,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_5,
                     session_id=self.session_id,
                 )
             )

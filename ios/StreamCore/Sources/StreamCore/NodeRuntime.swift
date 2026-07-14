@@ -604,7 +604,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let pair = AsyncStream<IphoneRerun_V1_NodeMessage>.makeStream()
         controlContinuation = pair.continuation
         var hello = IphoneRerun_V1_NodeHello()
-        hello.protocolVersion = .protocolVersion4
+        hello.protocolVersion = .protocolVersion5
         hello.nodeID = identity.nodeID
         hello.model = identity.model
         hello.camera = identity.camera
@@ -652,7 +652,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         switch message.msg {
         case .welcome(let welcome):
             guard !welcomed else { return }
-            guard welcome.protocolVersion == .protocolVersion4 else {
+            guard welcome.protocolVersion == .protocolVersion5 else {
                 throw NodeRuntimeError.versionMismatch(
                     "protocol version mismatch: node=4 coordinator=\(welcome.protocolVersion.rawValue)"
                 )

@@ -61,7 +61,7 @@ async def live_control(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -249,7 +249,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -266,7 +266,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
-    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_4
+    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_5
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.node_id == "phone-1"
@@ -334,7 +334,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_5,
                     node_id=node_id,
                 )
             )
@@ -412,7 +412,7 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id=node_id,
             )
         )
@@ -449,7 +449,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
             )
         )
@@ -480,7 +480,7 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "99" in raised.value.details()
-    assert str(control_pb2.PROTOCOL_VERSION_4) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_5) in raised.value.details()
 
 
 @pytest.mark.anyio
@@ -869,7 +869,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
@@ -945,7 +945,7 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="new-phone",
                 camera="ultrawide",
                 capabilities=capability_pb2.NodeCapabilities(

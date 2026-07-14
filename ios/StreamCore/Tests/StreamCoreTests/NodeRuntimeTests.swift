@@ -53,7 +53,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
 
     init(
         sessionID: String = "session-1",
-        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion4,
+        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion5,
         failVideoRPC: Bool = false,
         failPoseRPC: Bool = false,
         blockVideoRPC: Bool = false,
@@ -119,7 +119,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
         }
         try await eventually("hello received") { await self.hellos() > 0 }
 
-        guard protocolVersion == .protocolVersion4 else {
+        guard protocolVersion == .protocolVersion5 else {
             reader.cancel()
             throw RPCError(code: .failedPrecondition, message: "protocol version mismatch")
         }
@@ -580,7 +580,7 @@ private actor InProcessClientFactory {
     let hello = await service.messages().compactMap { message -> IphoneRerun_V1_NodeHello? in
         if case .hello(let hello)? = message.msg { hello } else { nil }
     }.first
-    #expect(hello?.protocolVersion == .protocolVersion4)
+    #expect(hello?.protocolVersion == .protocolVersion5)
     #expect(hello?.nodeID == "node-1")
 
     service.send(.start, id: "start-1")

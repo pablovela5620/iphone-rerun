@@ -16,6 +16,7 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
         case arkitThenUltrawide = "arkit-then-ultrawide"
         case ultrawideThenArkit = "ultrawide-then-arkit"
         case multicam
+        case calibration
     }
 
     private struct Counts {
@@ -37,6 +38,7 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
     private var arSession: ARSession?
     private var captureSession: AVCaptureSession?
     private var multiCamSession: AVCaptureMultiCamSession?
+    private var calibrationPhotoDelegate: CalibrationPhotoDelegate?
 
     static func launchMode() -> Mode? {
         let arguments = ProcessInfo.processInfo.arguments
@@ -59,6 +61,8 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
             await runArkitPlusUltrawide(arkitFirst: false)
         case .multicam:
             await runMultiCam()
+        case .calibration:
+            await runCalibration()
         }
         appLog.info("probe: done mode=\(mode.rawValue)")
     }
@@ -254,6 +258,92 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
         return output
     }
 
+    // MARK: - Virtual-device calibration
+
+    private func runCalibration() async {
+        enum ProbeError: Error { case noDualWide, cannotAdd }
+        do {
+            guard let device = AVCaptureDevice.default(
+                .builtInDualWideCamera, for: .video, position: .back
+            ) else { throw ProbeError.noDualWide }
+
+            let session = AVCaptureSession()
+            let output = AVCapturePhotoOutput()
+            logCalibrationSupport(output, stage: "before-configuration")
+
+            if device.isGeometricDistortionCorrectionSupported {
+                try device.lockForConfiguration()
+                device.isGeometricDistortionCorrectionEnabled = false
+                device.unlockForConfiguration()
+                appLog.info(
+                    "probe: calibration isGeometricDistortionCorrectionEnabled=false"
+                )
+            } else {
+                appLog.info(
+                    "probe: calibration isGeometricDistortionCorrectionSupported=false"
+                )
+            }
+            output.isContentAwareDistortionCorrectionEnabled = false
+            appLog.info(
+                "probe: calibration isContentAwareDistortionCorrectionEnabled=false"
+            )
+
+            let input = try AVCaptureDeviceInput(device: device)
+            session.beginConfiguration()
+            session.sessionPreset = .photo
+            guard session.canAddInput(input) else { throw ProbeError.cannotAdd }
+            session.addInput(input)
+            guard session.canAddOutput(output) else { throw ProbeError.cannotAdd }
+            session.addOutput(output)
+            session.commitConfiguration()
+
+            if output.isVirtualDeviceConstituentPhotoDeliverySupported {
+                output.isVirtualDeviceConstituentPhotoDeliveryEnabled = true
+            }
+            captureSession = session
+            await withCheckedContinuation { continuation in
+                queue.async { [self] in
+                    captureSession?.startRunning()
+                    continuation.resume()
+                }
+            }
+            if output.isVirtualDeviceConstituentPhotoDeliverySupported,
+               !output.isVirtualDeviceConstituentPhotoDeliveryEnabled {
+                output.isVirtualDeviceConstituentPhotoDeliveryEnabled = true
+            }
+            logCalibrationSupport(output, stage: "after-startRunning")
+
+            let settings = AVCapturePhotoSettings()
+            settings.virtualDeviceConstituentPhotoDeliveryEnabledDevices =
+                device.constituentDevices
+            if output.isCameraCalibrationDataDeliverySupported {
+                settings.isCameraCalibrationDataDeliveryEnabled = true
+            }
+            await withCheckedContinuation { continuation in
+                let delegate = CalibrationPhotoDelegate(
+                    expectedCount: device.constituentDevices.count,
+                    continuation: continuation
+                )
+                calibrationPhotoDelegate = delegate
+                output.capturePhoto(with: settings, delegate: delegate)
+                Task {
+                    try? await Task.sleep(for: .seconds(10))
+                    delegate.timeout()
+                }
+            }
+            session.stopRunning()
+            calibrationPhotoDelegate = nil
+        } catch {
+            appLog.error("probe: calibration setup failed: \(error)")
+        }
+    }
+
+    private func logCalibrationSupport(_ output: AVCapturePhotoOutput, stage: String) {
+        appLog.info(
+            "probe: calibration \(stage) isVirtualDeviceConstituentPhotoDeliverySupported=\(output.isVirtualDeviceConstituentPhotoDeliverySupported) isCameraCalibrationDataDeliverySupported=\(output.isCameraCalibrationDataDeliverySupported)"
+        )
+    }
+
     // MARK: - Delivery observation
 
     /// Waits until a source has produced 10 frames, or 5 seconds pass.
@@ -361,6 +451,94 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
             appLog.info(
                 "probe: intrinsics kind=\(String(describing: kind)) fx=\(matrix.columns.0.x) fy=\(matrix.columns.1.y) cx=\(matrix.columns.2.x) cy=\(matrix.columns.2.y)"
             )
+        }
+    }
+
+    private final class CalibrationPhotoDelegate: NSObject,
+        AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+        private struct State {
+            let expectedCount: Int
+            var receivedCount = 0
+            var continuation: CheckedContinuation<Void, Never>?
+        }
+
+        private let state: Mutex<State>
+
+        init(
+            expectedCount: Int,
+            continuation: CheckedContinuation<Void, Never>
+        ) {
+            state = Mutex(State(
+                expectedCount: expectedCount,
+                continuation: continuation
+            ))
+        }
+
+        func photoOutput(
+            _ output: AVCapturePhotoOutput,
+            didFinishProcessingPhoto photo: AVCapturePhoto,
+            error: Error?
+        ) {
+            let source = photo.sourceDeviceType?.rawValue ?? "nil"
+            if let error {
+                appLog.error("probe: calibration photo source=\(source) error=\(error)")
+            }
+            if let calibration = photo.cameraCalibrationData {
+                let intrinsic = calibration.intrinsicMatrix
+                let dimensions = calibration.intrinsicMatrixReferenceDimensions
+                let center = calibration.lensDistortionCenter
+                let extrinsic = calibration.extrinsicMatrix
+                appLog.info(
+                    "probe: calibration photo source=\(source) intrinsics fx=\(intrinsic.columns.0.x) fy=\(intrinsic.columns.1.y) cx=\(intrinsic.columns.2.x) cy=\(intrinsic.columns.2.y)"
+                )
+                appLog.info(
+                    "probe: calibration photo source=\(source) intrinsic-reference-dimensions width=\(dimensions.width) height=\(dimensions.height) pixel-size=\(calibration.pixelSize) lens-distortion-center x=\(center.x) y=\(center.y) lens-distortion-lookup-table-count=\(calibration.lensDistortionLookupTable?.count ?? 0)"
+                )
+                appLog.info(
+                    "probe: calibration photo source=\(source) extrinsic-row-0 \(extrinsic.columns.0.x) \(extrinsic.columns.1.x) \(extrinsic.columns.2.x) \(extrinsic.columns.3.x)"
+                )
+                appLog.info(
+                    "probe: calibration photo source=\(source) extrinsic-row-1 \(extrinsic.columns.0.y) \(extrinsic.columns.1.y) \(extrinsic.columns.2.y) \(extrinsic.columns.3.y)"
+                )
+                appLog.info(
+                    "probe: calibration photo source=\(source) extrinsic-row-2 \(extrinsic.columns.0.z) \(extrinsic.columns.1.z) \(extrinsic.columns.2.z) \(extrinsic.columns.3.z)"
+                )
+            } else {
+                appLog.info("probe: calibration photo source=\(source) calibration-data-nil")
+            }
+            finishOnePhoto()
+        }
+
+        func timeout() {
+            let result = state.withLock { state -> (
+                CheckedContinuation<Void, Never>?, Int, Int
+            ) in
+                let continuation = state.continuation
+                state.continuation = nil
+                return (continuation, state.receivedCount, state.expectedCount)
+            }
+            guard let continuation = result.0 else { return }
+            appLog.error(
+                "probe: calibration timeout received=\(result.1) expected=\(result.2)"
+            )
+            continuation.resume()
+        }
+
+        private func finishOnePhoto() {
+            let result = state.withLock { state -> (
+                CheckedContinuation<Void, Never>?, Int
+            ) in
+                state.receivedCount += 1
+                guard state.receivedCount >= state.expectedCount else {
+                    return (nil, state.receivedCount)
+                }
+                let continuation = state.continuation
+                state.continuation = nil
+                return (continuation, state.receivedCount)
+            }
+            guard let continuation = result.0 else { return }
+            appLog.info("probe: calibration received constituent photos=\(result.1)")
+            continuation.resume()
         }
     }
 }

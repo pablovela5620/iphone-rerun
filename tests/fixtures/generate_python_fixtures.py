@@ -12,7 +12,7 @@ StreamCoreTests/CrossLanguageTests.swift.
 
 from pathlib import Path
 
-from iphone_rerun.v1 import common_pb2, control_pb2, video_pb2
+from iphone_rerun.v1 import common_pb2, control_pb2, pose_pb2, video_pb2
 
 FIXTURE_DIR: Path = Path(__file__).parent / "v1"
 
@@ -60,14 +60,55 @@ def canonical_node_hello() -> control_pb2.NodeMessage:
     )
 
 
+def canonical_pose_sample() -> pose_pb2.PoseSample:
+    """Build the shared canonical PoseSample.
+
+    Returns:
+        Fully populated ARKit pose and native-resolution intrinsics sample.
+    """
+    half_sqrt_two: float = 2**-0.5
+    return pose_pb2.PoseSample(
+        identity=common_pb2.SampleIdentity(
+            node_id="node-α",
+            stream_id="pose/arkit",
+            session_id="sess-0123456789abcdef",
+            stream_epoch=3,
+            sequence=UINT64_MAX,
+            capture_id=42,
+            source_timestamp_ns=-123_456_789,
+            clock_domain_id="mach_absolute",
+        ),
+        pose=pose_pb2.CameraPose(
+            translation_x=1.0,
+            translation_y=2.0,
+            translation_z=3.0,
+            quaternion_x=0.0,
+            quaternion_y=half_sqrt_two,
+            quaternion_z=0.0,
+            quaternion_w=half_sqrt_two,
+        ),
+        intrinsics=pose_pb2.CameraIntrinsics(
+            fx=1500.0,
+            fy=1500.0,
+            cx=960.0,
+            cy=540.0,
+            width=1920,
+            height=1080,
+        ),
+    )
+
+
 def main() -> None:
-    """Serialize both canonical messages into committed fixtures."""
+    """Serialize all canonical messages into committed fixtures."""
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
     (FIXTURE_DIR / "video_sample.python.binpb").write_bytes(
         canonical_video_sample().SerializeToString()
     )
     (FIXTURE_DIR / "node_hello.python.binpb").write_bytes(
         canonical_node_hello().SerializeToString()
+    )
+    (FIXTURE_DIR / "pose_sample.python.binpb").write_bytes(
+        canonical_pose_sample().SerializeToString()
     )
     print(f"wrote fixtures to {FIXTURE_DIR}")
 

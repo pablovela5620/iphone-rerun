@@ -10,8 +10,14 @@ import grpc
 import pytest
 
 from iphone_rerun.server import CoordinatorServer
-from iphone_rerun.samples import VideoSampleEvent
-from iphone_rerun.v1 import common_pb2, control_pb2, service_pb2_grpc, video_pb2
+from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.v1 import (
+    common_pb2,
+    control_pb2,
+    pose_pb2,
+    service_pb2_grpc,
+    video_pb2,
+)
 
 
 class PeerContext:
@@ -78,6 +84,41 @@ def video_sample(
     )
 
 
+def pose_sample(
+    session_id: str,
+    sequence: int = 1,
+    epoch: int = 1,
+) -> pose_pb2.PoseSample:
+    """Build one complete ARKit pose sample for transport tests."""
+    return pose_pb2.PoseSample(
+        identity=common_pb2.SampleIdentity(
+            node_id="phone-1",
+            stream_id="pose/arkit",
+            session_id=session_id,
+            stream_epoch=epoch,
+            sequence=sequence,
+            capture_id=sequence,
+            source_timestamp_ns=1_000_000_000 + sequence,
+            clock_domain_id="test-clock",
+        ),
+        pose=pose_pb2.CameraPose(
+            translation_x=1.0,
+            translation_y=2.0,
+            translation_z=3.0,
+            quaternion_y=2**-0.5,
+            quaternion_w=2**-0.5,
+        ),
+        intrinsics=pose_pb2.CameraIntrinsics(
+            fx=1500.0,
+            fy=1500.0,
+            cx=960.0,
+            cy=540.0,
+            width=1920,
+            height=1080,
+        ),
+    )
+
+
 @pytest.mark.anyio
 async def test_video_without_live_control_is_rejected(
     coordinator: CoordinatorServer,
@@ -90,6 +131,21 @@ async def test_video_without_live_control_is_rejected(
 
     with pytest.raises(grpc.aio.AioRpcError) as raised:
         await coordinator_stub.StreamVideo(samples())
+    assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+
+@pytest.mark.anyio
+async def test_pose_without_live_control_is_rejected(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Pose cannot be ingested before its channel owns Control."""
+
+    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id)
+
+    with pytest.raises(grpc.aio.AioRpcError) as raised:
+        await coordinator_stub.StreamPoses(samples())
     assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
 
 
@@ -350,6 +406,38 @@ async def test_video_ingest_emits_domain_events_summary_and_health(
 
 
 @pytest.mark.anyio
+async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Pose transport mirrors video identity and sequence-gap accounting."""
+    events: list[PoseSampleEvent] = []
+    coordinator._on_pose = events.append
+
+    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id, sequence=1)
+        yield pose_sample(coordinator.session_id, sequence=3)
+
+    async with live_control(coordinator_stub):
+        summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            samples()
+        )
+
+    assert summary.received_count == 2
+    assert [event.sequence for event in events] == [1, 3]
+    assert all(isinstance(event, PoseSampleEvent) for event in events)
+    assert events[-1].translation == (1.0, 2.0, 3.0)
+    assert events[-1].quaternion_xyzw == (0.0, 2**-0.5, 0.0, 2**-0.5)
+    assert events[-1].intrinsics_fx_fy_cx_cy == (1500.0, 1500.0, 960.0, 540.0)
+    assert events[-1].resolution_wh == (1920, 1080)
+    health = coordinator.health
+    assert health.observed_drops == 1
+    assert health.streams["pose/arkit"].sample_count == 2
+    assert health.streams["pose/arkit"].last_sequence == 3
+    assert health.streams["pose/arkit"].observed_drops == 1
+
+
+@pytest.mark.anyio
 async def test_old_session_is_counted_as_drop_but_not_accepted(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
@@ -405,6 +493,35 @@ async def test_epoch_regression_across_video_rpcs_is_rejected(
             await coordinator_stub.StreamVideo(epoch_samples(1))
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "epoch regressed" in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_epoch_and_sequence_state_persists_across_pose_rpcs(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Pose reconnects cannot replay sequences or regress their epoch."""
+    events: list[PoseSampleEvent] = []
+    coordinator._on_pose = events.append
+
+    async def one_sample(epoch: int, sequence: int) -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id, epoch=epoch, sequence=sequence)
+
+    async with live_control(coordinator_stub):
+        first: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            one_sample(epoch=2, sequence=2)
+        )
+        duplicate: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            one_sample(epoch=2, sequence=2)
+        )
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await coordinator_stub.StreamPoses(one_sample(epoch=1, sequence=3))
+
+    assert first.received_count == 1
+    assert duplicate.received_count == 0
+    assert [event.sequence for event in events] == [2]
+    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert coordinator.health.streams["pose/arkit"].observed_drops == 2
 
 
 @pytest.mark.anyio

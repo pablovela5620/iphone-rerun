@@ -1,7 +1,13 @@
-"""Tests for logging domain video events into one Rerun recording."""
+"""Tests for mapping coordinator domain events into one Rerun recording."""
+
+from threading import Lock
+from typing import Any
+
+import pytest
+import rerun as rr
 
 from iphone_rerun.rerun_stream import VideoLogger
-from iphone_rerun.samples import VideoSampleEvent
+from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
 
 
@@ -22,6 +28,189 @@ def event(sample: SyntheticSample, epoch: int, timestamp_ns: int) -> VideoSample
         send_timestamp_ns=timestamp_ns + 1_000_000,
         receive_monotonic=1.0,
     )
+
+
+def pose_event(
+    *,
+    epoch: int = 1,
+    capture_id: int = 1,
+    timestamp_ns: int = 10_000_000_000,
+    translation: tuple[float, float, float] = (1.0, 2.0, 3.0),
+    intrinsics: tuple[float, float, float, float] = (1500.0, 1500.0, 960.0, 540.0),
+) -> PoseSampleEvent:
+    """Build a canonical ARKit pose domain event."""
+    half_sqrt_two: float = 2**-0.5
+    return PoseSampleEvent(
+        node_id="synthetic-cam",
+        stream_id="pose/arkit",
+        session_id="session",
+        stream_epoch=epoch,
+        sequence=capture_id,
+        capture_id=capture_id,
+        source_timestamp_ns=timestamp_ns,
+        clock_domain_id="mach_absolute",
+        translation=translation,
+        quaternion_xyzw=(0.0, half_sqrt_two, 0.0, half_sqrt_two),
+        intrinsics_fx_fy_cx_cy=intrinsics,
+        resolution_wh=(1920, 1080),
+        receive_monotonic=1.0,
+    )
+
+
+class FakeRecording:
+    """Capture public Rerun log calls for component-level assertions."""
+
+    def __init__(self) -> None:
+        self.times: list[tuple[str, float]] = []
+        self.logs: list[tuple[str, Any, bool]] = []
+
+    def set_time(self, timeline: str, *, duration: float) -> None:
+        """Record one timeline update."""
+        self.times.append((timeline, duration))
+
+    def log(self, entity_path: str, archetype: Any, *, static: bool = False) -> None:
+        """Record one entity log call."""
+        self.logs.append((entity_path, archetype, static))
+
+
+class FakeBinaryStream:
+    """Empty binary stream boundary for mapping-only tests."""
+
+    def read(self) -> bytes | None:
+        """Return no serialized data."""
+        return None
+
+
+def fake_logger(
+    trajectory_capacity: int = 2000,
+) -> tuple[VideoLogger, FakeRecording]:
+    """Build a logger using inspectable recording boundaries."""
+    recording: FakeRecording = FakeRecording()
+    logger: VideoLogger = VideoLogger(
+        recording=recording,
+        stream=FakeBinaryStream(),
+        _lock=Lock(),
+        trajectory_capacity=trajectory_capacity,
+    )
+    return logger, recording
+
+
+def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
+    """Canonical ARKit values map without axis, unit, or matrix changes."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160,
+        height=96,
+        fps=2,
+        duration_seconds=0.5,
+    )
+    video: VideoSampleEvent = event(
+        encoded[0],
+        epoch=1,
+        timestamp_ns=10_000_000_000,
+    )
+
+    logger.log_frame(AssociatedFrame(video=video, pose=pose_event()))
+
+    logged: dict[str, tuple[Any, bool]] = {
+        path: (archetype, static) for path, archetype, static in recording.logs
+    }
+    world: rr.ViewCoordinates = logged["world"][0]
+    transform: rr.Transform3D = logged["world/camera"][0]
+    pinhole: rr.Pinhole = logged["world/camera/pinhole"][0]
+    assert logged["world"][1] is True
+    assert world.coordinates.tolist() == rr.ViewCoordinates.RIGHT_HAND_Y_UP.coordinates.tolist()
+    assert transform.translation.as_arrow_array().to_pylist() == [[1.0, 2.0, 3.0]]
+    assert transform.quaternion.as_arrow_array().to_pylist()[0] == pytest.approx(
+        [0.0, 2**-0.5, 0.0, 2**-0.5]
+    )
+    assert pinhole.image_from_camera.as_arrow_array().to_pylist() == [
+        [1500.0, 0.0, 0.0, 0.0, 1500.0, 0.0, 960.0, 540.0, 1.0]
+    ]
+    assert pinhole.resolution.as_arrow_array().to_pylist() == [[1920.0, 1080.0]]
+    assert pinhole.camera_xyz.as_arrow_array().to_pylist() == [[3, 1, 6]]
+    assert pinhole.image_plane_distance.as_arrow_array().to_pylist() == pytest.approx(
+        [0.3]
+    )
+    assert isinstance(logged["world/camera/pinhole/video"][0], rr.VideoStream)
+
+
+def test_subpixel_autofocus_jitter_does_not_relog_pinhole() -> None:
+    """Whole-pixel calibration dedup suppresses small autofocus changes."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+
+    logger.log_frame(
+        AssociatedFrame(
+            video=None,
+            pose=pose_event(intrinsics=(1500.1, 1500.1, 960.1, 540.1)),
+        )
+    )
+    logger.log_frame(
+        AssociatedFrame(
+            video=None,
+            pose=pose_event(
+                capture_id=2,
+                timestamp_ns=10_033_000_000,
+                intrinsics=(1500.4, 1500.4, 960.4, 540.4),
+            ),
+        )
+    )
+
+    pinhole_logs: list[tuple[str, Any, bool]] = [
+        log for log in recording.logs if log[0] == "world/camera/pinhole"
+    ]
+    assert len(pinhole_logs) == 1
+
+
+def test_late_join_replays_world_and_latest_pinhole() -> None:
+    """A viewer joining after calibration receives the required static state."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.log_frame(AssociatedFrame(video=None, pose=pose_event()))
+    recording.logs.clear()
+    recording.times.clear()
+
+    logger.replay_static_state()
+
+    assert [path for path, _archetype, _static in recording.logs] == [
+        "world",
+        "world/camera/pinhole",
+    ]
+    assert recording.logs[0][2] is True
+    assert recording.times == [("video", 0.0)]
+
+
+def test_trajectory_is_capped_to_the_latest_positions() -> None:
+    """Long sessions retain only the configured recent camera path."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger(trajectory_capacity=3)
+    for capture_id in range(1, 6):
+        coordinate: float = float(capture_id)
+        logger.log_frame(
+            AssociatedFrame(
+                video=None,
+                pose=pose_event(
+                    capture_id=capture_id,
+                    timestamp_ns=10_000_000_000 + capture_id,
+                    translation=(coordinate, coordinate + 1.0, coordinate + 2.0),
+                ),
+            )
+        )
+
+    trajectory_logs: list[rr.LineStrips3D] = [
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "world/trajectory"
+    ]
+    assert trajectory_logs[-1].strips.as_arrow_array().to_pylist() == [
+        [[3.0, 4.0, 5.0], [4.0, 5.0, 6.0], [5.0, 6.0, 7.0]]
+    ]
 
 
 def test_video_samples_produce_incremental_rrd_bytes() -> None:

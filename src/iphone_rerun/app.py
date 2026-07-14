@@ -15,10 +15,11 @@ from typing import Final
 import gradio as gr
 import gradio_rerun
 
+from iphone_rerun.association import FrameAssociator
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
 from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.rerun_stream import VideoLogger
-from iphone_rerun.samples import VideoSampleEvent
+from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
@@ -91,10 +92,12 @@ class CoordinatorRuntime:
         self._latency_lock: LockType = threading.Lock()
         self._pending_receive_times: deque[float] = deque()
         self._receive_to_viewer_ms: deque[float] = deque(maxlen=LATENCY_WINDOW)
+        self.associator: FrameAssociator = FrameAssociator(on_frame=self._on_frame)
         self.server: CoordinatorServer = CoordinatorServer(
             host=host,
             port=port,
-            on_sample=self._on_sample,
+            on_sample=self._on_video,
+            on_pose=self._on_pose,
             auto_start=auto_start,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -135,11 +138,25 @@ class CoordinatorRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def _on_sample(self, event: VideoSampleEvent) -> None:
-        """Log one accepted event and remember its coordinator receive time."""
-        self.logger.log_sample(event)
+    def _on_video(self, event: VideoSampleEvent) -> None:
+        """Associate one accepted video according to the active capture mode."""
+        expects_pose: bool = self.server.health.camera == "arkit-rgb"
+        self.associator.add_video(event, expects_pose=expects_pose)
+
+    def _on_pose(self, event: PoseSampleEvent) -> None:
+        """Associate one accepted ARKit pose with independently sent video."""
+        self.associator.add_pose(event)
+
+    def _on_frame(self, frame: AssociatedFrame) -> None:
+        """Log one completed or evicted capture and track handoff latency."""
+        self.logger.log_frame(frame)
+        receive_times: list[float] = [
+            event.receive_monotonic
+            for event in (frame.video, frame.pose)
+            if event is not None
+        ]
         with self._latency_lock:
-            self._pending_receive_times.append(event.receive_monotonic)
+            self._pending_receive_times.append(min(receive_times))
 
     def _drain_forever(self) -> None:
         """Drain RRD bytes and publish them to all attached viewers.
@@ -163,7 +180,10 @@ class CoordinatorRuntime:
 
     def stream_chunks(self) -> Generator[bytes, None, None]:
         """Yield serialized RRD chunks for one viewer session."""
-        yield from stream_from(self.fanout)
+        yield from stream_from(
+            self.fanout,
+            on_subscribed=self.logger.replay_static_state,
+        )
 
     def start_capture(self) -> str:
         """Thread-safely request device capture START."""

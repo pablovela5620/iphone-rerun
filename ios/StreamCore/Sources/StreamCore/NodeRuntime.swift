@@ -806,7 +806,12 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private func apply(command: IphoneRerun_V1_Command, client: GRPCClient<Transport>) async {
         switch command.type {
         case .start:
+            let hadRecorder = recorder != nil
             await startRecorderIfNeeded()
+            // The welcome-time transfer kick is a no-op on a fresh launch
+            // (no recorder yet), so segments pending from a previous run
+            // start uploading here, once the resumed recorder exists.
+            if !hadRecorder, recorder != nil { startTransfer(client: client) }
             if !streaming {
                 let captureAlreadyActive = captureState.withLock { $0.active }
                 epoch = epochStore.next()

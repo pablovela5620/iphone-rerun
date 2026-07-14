@@ -1,6 +1,7 @@
 import Foundation
 import GRPCCore
 import GRPCInProcessTransport
+import LocalRecorder
 import SensorProto
 import simd
 import Synchronization
@@ -1230,6 +1231,91 @@ private actor InProcessClientFactory {
         }
     }
     #expect(observation.didObserveSenderEnd)
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+private actor MockTransferService: IphoneRerun_V1_TransferService.SimpleServiceProtocol {
+    private var inventories: [IphoneRerun_V1_TransferInventory] = []
+
+    func inventoryCount() -> Int { inventories.count }
+    func lastInventory() -> IphoneRerun_V1_TransferInventory? { inventories.last }
+
+    func reportInventory(
+        request: IphoneRerun_V1_TransferInventory,
+        context: ServerContext
+    ) async throws -> IphoneRerun_V1_TransferPlan {
+        inventories.append(request)
+        var plan = IphoneRerun_V1_TransferPlan()
+        plan.recordingID = request.recordingID
+        plan.segments = request.segments.map { descriptor in
+            var item = IphoneRerun_V1_SegmentPlan()
+            item.segmentID = descriptor.segmentID
+            item.verified = true
+            item.nextOffset = descriptor.byteSize
+            return item
+        }
+        return plan
+    }
+
+    func uploadSegment(
+        request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
+        response: RPCWriter<IphoneRerun_V1_SegmentAck>,
+        context: ServerContext
+    ) async throws {}
+}
+
+// Regression: a relaunched node has no recorder at welcome time, so the
+// welcome-time transfer kick is a no-op; the start command must kick the
+// transfer once the resumed recorder exists, or pending sealed segments
+// from the previous run never upload until Stop.
+@Test func startCommandAfterRelaunchReportsPendingSealedSegments() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("relaunch-transfer-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let recordingID = "resumed-recording"
+    let prior = try RecorderActor(
+        storageRoot: root, recordingID: recordingID, nodeID: "node-1", clockID: "clock"
+    )
+    try await prior.start()
+    await prior.record(RecordedSample(
+        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
+        data: Data(repeating: 0x42, count: 512), ingestTimeNs: 10
+    ))
+    await prior.finish()
+
+    let suite = "relaunch-transfer-tests-\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defaults.set(recordingID, forKey: "StreamCore.activeRecording.node-1")
+
+    let transport = InProcessTransport()
+    let service = MockCoordinator()
+    let transferService = MockTransferService()
+    let server = GRPCServer(transport: transport.server, services: [service, transferService])
+    let serverTask = Task { try await server.serve() }
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(),
+        recordingStorageRoot: root,
+        recordingDefaults: defaults,
+        transportFactory: { transport.client }
+    )
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    #expect(await transferService.inventoryCount() == 0)
+
+    service.send(.start, id: "start")
+    try await eventually("inventory reported after start") {
+        await transferService.inventoryCount() > 0
+    }
+    let inventory = try #require(await transferService.lastInventory())
+    #expect(inventory.recordingID == recordingID)
+    #expect(inventory.segments.contains { $0.segmentID == "segment-000000" })
 
     service.endControl()
     await runtime.stop()

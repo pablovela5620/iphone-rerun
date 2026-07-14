@@ -47,6 +47,41 @@ private func canonicalNodeHello() -> IphoneRerun_V1_NodeMessage {
     return message
 }
 
+private func canonicalPoseSample() -> IphoneRerun_V1_PoseSample {
+    var identity = IphoneRerun_V1_SampleIdentity()
+    identity.nodeID = "node-α"
+    identity.streamID = "pose/arkit"
+    identity.sessionID = "sess-0123456789abcdef"
+    identity.streamEpoch = 3
+    identity.sequence = 42
+    identity.captureID = 42
+    identity.sourceTimestampNs = -123_456_789
+    identity.clockDomainID = "mach_absolute"
+
+    var pose = IphoneRerun_V1_CameraPose()
+    pose.translationX = 1.5
+    pose.translationY = -2.25
+    pose.translationZ = 0.125
+    pose.quaternionX = 0
+    pose.quaternionY = 0.707_106_781_186_547_6
+    pose.quaternionZ = 0
+    pose.quaternionW = 0.707_106_781_186_547_6
+
+    var intrinsics = IphoneRerun_V1_CameraIntrinsics()
+    intrinsics.fx = 1_499.75
+    intrinsics.fy = 1_500.25
+    intrinsics.cx = 959.5
+    intrinsics.cy = 539.5
+    intrinsics.width = 1_920
+    intrinsics.height = 1_080
+
+    var sample = IphoneRerun_V1_PoseSample()
+    sample.identity = identity
+    sample.pose = pose
+    sample.intrinsics = intrinsics
+    return sample
+}
+
 private func fixtureData(_ name: String) throws -> Data {
     try Data(contentsOf: fixtureDirectory.appendingPathComponent(name))
 }
@@ -78,6 +113,13 @@ private func fixtureData(_ name: String) throws -> Data {
     #expect(decoded == canonicalNodeHello())
 }
 
+@Test func pythonEncodedPoseSampleDecodesToCanonicalValuesWhenPresent() throws {
+    let url = fixtureDirectory.appendingPathComponent("pose_sample.python.binpb")
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    let decoded = try IphoneRerun_V1_PoseSample(serializedBytes: Data(contentsOf: url))
+    #expect(decoded == canonicalPoseSample())
+}
+
 @Test func writeSwiftFixtures() throws {
     guard ProcessInfo.processInfo.environment["IPHONE_RERUN_WRITE_FIXTURE"] == "1" else {
         return
@@ -86,4 +128,6 @@ private func fixtureData(_ name: String) throws -> Data {
         .write(to: fixtureDirectory.appendingPathComponent("video_sample.swift.binpb"))
     try canonicalNodeHello().serializedData()
         .write(to: fixtureDirectory.appendingPathComponent("node_hello.swift.binpb"))
+    try canonicalPoseSample().serializedData()
+        .write(to: fixtureDirectory.appendingPathComponent("pose_sample.swift.binpb"))
 }

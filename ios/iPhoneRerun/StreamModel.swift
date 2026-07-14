@@ -19,12 +19,20 @@ enum ClientState: Equatable {
         }
     }
 
-    var isStreaming: Bool {
-        self == .runtime(.streaming)
-    }
+    var isStreaming: Bool { self == .runtime(.streaming) }
 }
 
-/// Wires Bonjour discovery to the gRPC runtime and capture pipeline.
+enum CaptureMode: String, CaseIterable, Identifiable {
+    case ultraWide = "Ultra-wide"
+    case arkit = "ARKit"
+
+    var id: String { rawValue }
+    var cameraName: String { self == .ultraWide ? "rear-ultra-wide" : "arkit-rgb" }
+}
+
+/// Wires Bonjour discovery to one generation-guarded capture source and the
+/// gRPC runtime. The picker is diagnostic; launch configuration can select
+/// the mode without interacting with the phone.
 @Observable
 @MainActor
 final class StreamModel {
@@ -39,15 +47,27 @@ final class StreamModel {
     private(set) var sequence: UInt64 = 0
     private(set) var lastError: String?
 
+    var mode: CaptureMode = .ultraWide {
+        didSet {
+            guard mode != oldValue else { return }
+            appLog.info("model: mode -> \(mode.rawValue)")
+            Task { await restartForModeChange() }
+        }
+    }
+
     private var discovery: DiscoveryClient?
     private var runtime: NetworkNodeRuntime?
     private var currentTarget: NodeTarget?
-    private let encoder = CaptureEncoder()
+    private let ultraWideSource = CaptureEncoder()
+    private let arkitSource = ARKitSource()
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
+    private var sourceRetryPending = false
 
     func start() async {
         guard discovery == nil else { return }
+        if let override = Self.launchModeOverride() { mode = override }
+
         let granted = await AVCaptureDevice.requestAccess(for: .video)
         cameraGranted = granted
         guard granted else {
@@ -56,12 +76,11 @@ final class StreamModel {
             return
         }
 
-        encoder.onCounters = { [weak self] captured in
+        let onCounters: @Sendable (Int) -> Void = { [weak self] captured in
             Task { @MainActor in self?.framesCaptured = captured }
         }
-        encoder.onError = { [weak self] message in
-            Task { @MainActor in self?.lastError = message }
-        }
+        ultraWideSource.onCounters = onCounters
+        arkitSource.onCounters = onCounters
 
         let discovery = DiscoveryClient()
         self.discovery = discovery
@@ -74,6 +93,10 @@ final class StreamModel {
         discovery.start()
     }
 
+    private func activeSource() -> any CaptureSource {
+        mode == .ultraWide ? ultraWideSource : arkitSource
+    }
+
     private func connect(host: String, port: Int) async {
         let target = NodeTarget(host: host, port: port)
         guard target != currentTarget || runtime == nil else { return }
@@ -84,22 +107,22 @@ final class StreamModel {
         if let previousRuntime {
             await previousRuntime.stop()
             guard generation == transitionGeneration else { return }
-            if runtime === previousRuntime {
-                runtime = nil
-            }
+            if runtime === previousRuntime { runtime = nil }
         }
 
+        let source = activeSource()
+        let selectedMode = mode
         let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
         let runtime = NetworkNodeRuntime(
             target: target,
             identity: NodeIdentity(
                 nodeID: deviceID,
                 model: UIDevice.current.model,
-                camera: "rear-ultra-wide"
+                camera: selectedMode.cameraName
             ),
             callbacks: NodeRuntimeCallbacks(
-                onStartCapture: { [encoder] in try await encoder.start() },
-                onStopCapture: { [encoder] in await encoder.stop() },
+                onStartCapture: { try await source.start() },
+                onStopCapture: { await source.stop() },
                 onStateChange: { [weak self] snapshot in
                     Task { @MainActor in
                         guard self?.transitionGeneration == generation else { return }
@@ -111,20 +134,80 @@ final class StreamModel {
         guard generation == transitionGeneration else { return }
         self.runtime = runtime
         currentTarget = target
-        encoder.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, codecConfigID, data in
-            runtime?.submitVideoSample(
-                sourceTimestampNs: ptsNs,
-                keyframe: keyframe,
-                codecConfigId: codecConfigID,
-                payload: data
-            )
-            Task { @MainActor in self?.samplesEncoded += 1 }
-        }
-        appLog.info("model: starting gRPC runtime at \(host):\(port), device=\(deviceID)")
+        configureCaptureCallbacks(runtime: runtime, mode: selectedMode, generation: generation)
+        appLog.info(
+            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue)"
+        )
         await runtime.start()
         guard generation == transitionGeneration else {
             await runtime.stop()
             return
+        }
+    }
+
+    private func configureCaptureCallbacks(
+        runtime: NetworkNodeRuntime,
+        mode: CaptureMode,
+        generation: Int
+    ) {
+        ultraWideSource.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, config, data in
+            guard mode == .ultraWide else { return }
+            runtime?.submitVideoSample(
+                sourceTimestampNs: ptsNs,
+                keyframe: keyframe,
+                codecConfigId: config,
+                payload: data
+            )
+            Task { @MainActor in
+                guard self?.transitionGeneration == generation else { return }
+                self?.samplesEncoded += 1
+            }
+        }
+        arkitSource.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, config, data, metadata in
+            guard mode == .arkit else { return }
+            runtime?.submitArkitFrame(
+                sourceTimestampNs: ptsNs,
+                keyframe: keyframe,
+                codecConfigId: config,
+                payload: data,
+                pose: metadata.pose,
+                intrinsics: metadata.intrinsics
+            )
+            Task { @MainActor in
+                guard self?.transitionGeneration == generation else { return }
+                self?.samplesEncoded += 1
+            }
+        }
+        let onError: @Sendable (String) -> Void = { [weak self] message in
+            Task { @MainActor in
+                guard self?.transitionGeneration == generation else { return }
+                self?.lastError = message
+                self?.scheduleSourceRetry(generation: generation)
+            }
+        }
+        ultraWideSource.onError = onError
+        arkitSource.onError = onError
+    }
+
+    private func restartForModeChange() async {
+        framesCaptured = 0
+        samplesEncoded = 0
+        guard let target = currentTarget else { return }
+        currentTarget = nil
+        await connect(host: target.host, port: target.port)
+    }
+
+    private func scheduleSourceRetry(generation: Int) {
+        guard runtime != nil, !sourceRetryPending else { return }
+        sourceRetryPending = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            self.sourceRetryPending = false
+            guard generation == self.transitionGeneration,
+                  let target = self.currentTarget else { return }
+            appLog.info("model: retrying failed capture source")
+            self.currentTarget = nil
+            await self.connect(host: target.host, port: target.port)
         }
     }
 
@@ -136,12 +219,11 @@ final class StreamModel {
         if let lostRuntime {
             await lostRuntime.stop()
             guard generation == transitionGeneration else { return }
-            if runtime === lostRuntime {
-                runtime = nil
-            }
+            if runtime === lostRuntime { runtime = nil }
         }
         guard generation == transitionGeneration else { return }
-        encoder.onEncodedSample = nil
+        ultraWideSource.onEncodedSample = nil
+        arkitSource.onEncodedSample = nil
         clientState = .discovering
     }
 
@@ -157,4 +239,34 @@ final class StreamModel {
         sequence = snapshot.lastSequence
         if case .error(let message) = snapshot.state { lastError = message }
     }
+
+    private static func launchModeOverride(
+        processInfo: ProcessInfo = .processInfo
+    ) -> CaptureMode? {
+        let arguments = processInfo.arguments
+        if let index = arguments.firstIndex(of: "--capture-mode"),
+           arguments.indices.contains(index + 1) {
+            return parseMode(arguments[index + 1])
+        }
+        if let value = processInfo.environment["IPHONE_RERUN_CAPTURE_MODE"] {
+            return parseMode(value)
+        }
+        return nil
+    }
+
+    private static func parseMode(_ value: String) -> CaptureMode? {
+        switch value.lowercased() {
+        case "arkit": .arkit
+        case "ultrawide", "ultra-wide": .ultraWide
+        default: nil
+        }
+    }
 }
+
+protocol CaptureSource: AnyObject, Sendable {
+    func start() async throws
+    func stop() async
+}
+
+extension CaptureEncoder: CaptureSource {}
+extension ARKitSource: CaptureSource {}

@@ -40,19 +40,25 @@ public struct NodeRuntimeSnapshot: Sendable, Equatable {
     public var drops: UInt64
     public var epoch: UInt64
     public var lastSequence: UInt64
+    public var poseDrops: UInt64
+    public var poseLastSequence: UInt64
 
     public init(
         state: NodeRuntimeState,
         samplesSent: UInt64,
         drops: UInt64,
         epoch: UInt64,
-        lastSequence: UInt64
+        lastSequence: UInt64,
+        poseDrops: UInt64 = 0,
+        poseLastSequence: UInt64 = 0
     ) {
         self.state = state
         self.samplesSent = samplesSent
         self.drops = drops
         self.epoch = epoch
         self.lastSequence = lastSequence
+        self.poseDrops = poseDrops
+        self.poseLastSequence = poseLastSequence
     }
 }
 
@@ -77,15 +83,19 @@ private struct CaptureState: ~Copyable {
     var nodeID = ""
     var sessionID = ""
     var epoch: UInt64 = 0
-    var nextSequence: UInt64 = 1
+    var nextVideoSequence: UInt64 = 1
+    var nextPoseSequence: UInt64 = 1
     var nextCaptureID: UInt64 = 1
-    var queue: BoundedSampleQueue<IphoneRerun_V1_VideoSample>?
+    var videoQueue: BoundedSampleQueue<IphoneRerun_V1_VideoSample>?
+    var poseQueue: BoundedSampleQueue<IphoneRerun_V1_PoseSample>?
 }
 
 private struct RuntimeMetrics: ~Copyable {
     var samplesSent: UInt64 = 0
     var discardedDrops: UInt64 = 0
+    var poseDiscardedDrops: UInt64 = 0
     var lastSequence: UInt64 = 0
+    var poseLastSequence: UInt64 = 0
     var lastCaptureToSendNs: Int64 = 0
     var lastError = ""
 }
@@ -107,14 +117,17 @@ private enum NodeRuntimeError: Error, CustomStringConvertible {
 /// Owns the node's single gRPC channel and coordinator-authorized lifecycle.
 public actor NodeRuntime<Transport: ClientTransport> {
     public static var defaultVideoCapacity: Int { 60 }
+    public static var defaultPoseCapacity: Int { 60 }
     /// Logical stream identity for the V1 ultra-wide video stream.
     public static var videoStreamID: String { "video/ultrawide" }
+    public static var poseStreamID: String { "pose/arkit" }
 
     private let identity: NodeIdentity
     private let callbacks: NodeRuntimeCallbacks
     private let epochStore: any EpochStore
     private let transportFactory: @Sendable () async throws -> Transport
     private let videoCapacity: Int
+    private let poseCapacity: Int
     private let statusInterval: Duration
     private let slowRetryDelay: Double
     private let captureState: Mutex<CaptureState>
@@ -131,11 +144,13 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private var lifecycleTask: Task<Void, Never>?
     private var connectionRunner: Task<Void, Error>?
     private var videoTask: Task<Void, Never>?
+    private var poseTask: Task<Void, Never>?
     private var controlContinuation: AsyncStream<IphoneRerun_V1_NodeMessage>.Continuation?
 
     public init(
         identity: NodeIdentity,
         videoCapacity: Int = NodeRuntime.defaultVideoCapacity,
+        poseCapacity: Int = NodeRuntime.defaultPoseCapacity,
         statusInterval: Duration = .seconds(1),
         slowRetryDelay: Double = 30,
         backoff: BackoffSchedule = BackoffSchedule(),
@@ -145,6 +160,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
     ) {
         self.identity = identity
         self.videoCapacity = videoCapacity
+        self.poseCapacity = poseCapacity
         self.statusInterval = statusInterval
         self.slowRetryDelay = slowRetryDelay
         self.backoff = backoff
@@ -179,6 +195,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         self.lifecycleTask = nil
         connectionRunner = nil
         videoTask = nil
+        poseTask = nil
         client = nil
     }
 
@@ -194,10 +211,10 @@ public actor NodeRuntime<Transport: ClientTransport> {
         payload: Data
     ) {
         captureState.withLock { state in
-            guard state.active, let queue = state.queue else { return }
-            let sequence = state.nextSequence
+            guard state.active, let queue = state.videoQueue else { return }
+            let sequence = state.nextVideoSequence
             let captureID = state.nextCaptureID
-            state.nextSequence += 1
+            state.nextVideoSequence += 1
             state.nextCaptureID += 1
 
             var identity = IphoneRerun_V1_SampleIdentity()
@@ -217,6 +234,72 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sample.payload = payload
             queue.enqueue(sample)
         }
+    }
+
+    /// Enqueues video and pose from one ARFrame with one shared capture id.
+    /// Each logical stream advances and drops independently.
+    public nonisolated func submitArkitFrame(
+        sourceTimestampNs: Int64,
+        keyframe: Bool,
+        codecConfigId: UInt32,
+        payload: Data,
+        pose: IphoneRerun_V1_CameraPose,
+        intrinsics: IphoneRerun_V1_CameraIntrinsics
+    ) {
+        captureState.withLock { state in
+            guard state.active,
+                  let videoQueue = state.videoQueue,
+                  let poseQueue = state.poseQueue else { return }
+            let captureID = state.nextCaptureID
+            let videoSequence = state.nextVideoSequence
+            let poseSequence = state.nextPoseSequence
+            state.nextCaptureID += 1
+            state.nextVideoSequence += 1
+            state.nextPoseSequence += 1
+
+            let videoIdentity = Self.sampleIdentity(
+                state: state,
+                streamID: Self.videoStreamID,
+                sequence: videoSequence,
+                captureID: captureID,
+                sourceTimestampNs: sourceTimestampNs
+            )
+            var video = IphoneRerun_V1_VideoSample()
+            video.identity = videoIdentity
+            video.keyframe = keyframe
+            video.codecConfigID = codecConfigId
+            video.payload = payload
+
+            var poseIdentity = videoIdentity
+            poseIdentity.streamID = Self.poseStreamID
+            poseIdentity.sequence = poseSequence
+            var poseSample = IphoneRerun_V1_PoseSample()
+            poseSample.identity = poseIdentity
+            poseSample.pose = pose
+            poseSample.intrinsics = intrinsics
+
+            videoQueue.enqueue(video)
+            poseQueue.enqueue(poseSample)
+        }
+    }
+
+    private nonisolated static func sampleIdentity(
+        state: borrowing CaptureState,
+        streamID: String,
+        sequence: UInt64,
+        captureID: UInt64,
+        sourceTimestampNs: Int64
+    ) -> IphoneRerun_V1_SampleIdentity {
+        var identity = IphoneRerun_V1_SampleIdentity()
+        identity.nodeID = state.nodeID
+        identity.streamID = streamID
+        identity.sessionID = state.sessionID
+        identity.streamEpoch = state.epoch
+        identity.sequence = sequence
+        identity.captureID = captureID
+        identity.sourceTimestampNs = sourceTimestampNs
+        identity.clockDomainID = NodeClock.clockDomainID
+        return identity
     }
 
     private func connectionLoop() async {
@@ -342,27 +425,34 @@ public actor NodeRuntime<Transport: ClientTransport> {
             if !streaming {
                 epoch = epochStore.next()
                 let queue = BoundedSampleQueue<IphoneRerun_V1_VideoSample>(capacity: videoCapacity)
+                let poseQueue = BoundedSampleQueue<IphoneRerun_V1_PoseSample>(capacity: poseCapacity)
                 metrics.withLock { metrics in
                     metrics.lastSequence = 0
                     metrics.lastCaptureToSendNs = 0
                     metrics.discardedDrops = 0
+                    metrics.poseDiscardedDrops = 0
+                    metrics.poseLastSequence = 0
                 }
                 captureState.withLock { state in
                     state.active = true
                     state.sessionID = sessionID
                     state.epoch = epoch
-                    state.nextSequence = 1
+                    state.nextVideoSequence = 1
+                    state.nextPoseSequence = 1
                     state.nextCaptureID = 1
-                    state.queue = queue
+                    state.videoQueue = queue
+                    state.poseQueue = poseQueue
                 }
                 do {
                     try await callbacks.onStartCapture()
                 } catch {
                     captureState.withLock { state in
                         state.active = false
-                        state.queue = nil
+                        state.videoQueue = nil
+                        state.poseQueue = nil
                     }
                     queue.finish()
+                    poseQueue.finish()
                     let message = String(describing: error)
                     metrics.withLock { $0.lastError = message }
                     transition(to: .ready)
@@ -371,6 +461,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 }
                 streaming = true
                 startVideoSender(client: client, queue: queue)
+                startPoseSender(client: client, queue: poseQueue)
                 transition(to: .streaming)
             }
             sendAck(commandID: command.commandID, state: .streaming)
@@ -380,6 +471,27 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sendAck(commandID: command.commandID, state: .ready)
         case .unspecified, .UNRECOGNIZED:
             sendAck(commandID: command.commandID, state: streaming ? .streaming : .ready, error: "unsupported command")
+        }
+    }
+
+    private func startPoseSender(
+        client: GRPCClient<Transport>,
+        queue: BoundedSampleQueue<IphoneRerun_V1_PoseSample>
+    ) {
+        poseTask?.cancel()
+        poseTask = Task {
+            let coordinator = IphoneRerun_V1_CoordinatorService.Client(wrapping: client)
+            do {
+                _ = try await coordinator.streamPoses { writer in
+                    while let sample = await queue.next() {
+                        if Task.isCancelled { return }
+                        self.metrics.withLock { $0.poseLastSequence = sample.identity.sequence }
+                        try await writer.write(sample)
+                    }
+                }
+            } catch {
+                if self.streaming && !self.stopping { self.videoFailed(error) }
+            }
         }
     }
 
@@ -421,19 +533,35 @@ public actor NodeRuntime<Transport: ClientTransport> {
         guard streaming else { return }
         streaming = false
         let videoTask = videoTask
+        let poseTask = poseTask
         self.videoTask = nil
-        let result = captureState.withLock { state -> (BoundedSampleQueue<IphoneRerun_V1_VideoSample>?, Int) in
+        self.poseTask = nil
+        let result = captureState.withLock { state -> (
+            BoundedSampleQueue<IphoneRerun_V1_VideoSample>?, Int,
+            BoundedSampleQueue<IphoneRerun_V1_PoseSample>?, Int
+        ) in
             state.active = false
-            let queue = state.queue
-            state.queue = nil
-            return (queue, queue?.discardAll() ?? 0)
+            let videoQueue = state.videoQueue
+            let poseQueue = state.poseQueue
+            state.videoQueue = nil
+            state.poseQueue = nil
+            return (
+                videoQueue, videoQueue?.discardAll() ?? 0,
+                poseQueue, poseQueue?.discardAll() ?? 0
+            )
         }
         if countDiscardedAsDrops {
-            metrics.withLock { $0.discardedDrops += UInt64(result.1) }
+            metrics.withLock {
+                $0.discardedDrops += UInt64(result.1)
+                $0.poseDiscardedDrops += UInt64(result.3)
+            }
         }
         result.0?.finish()
+        result.2?.finish()
         videoTask?.cancel()
+        poseTask?.cancel()
         _ = await videoTask?.result
+        _ = await poseTask?.result
         await callbacks.onStopCapture()
     }
 
@@ -486,18 +614,25 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private func currentDrops() -> UInt64 {
-        let queueDrops = captureState.withLock { $0.queue?.dropCount ?? 0 }
+        let queueDrops = captureState.withLock { $0.videoQueue?.dropCount ?? 0 }
         return metrics.withLock { $0.discardedDrops } + queueDrops
     }
 
+    private func currentPoseDrops() -> UInt64 {
+        let queueDrops = captureState.withLock { $0.poseQueue?.dropCount ?? 0 }
+        return metrics.withLock { $0.poseDiscardedDrops } + queueDrops
+    }
+
     private func makeSnapshot() -> NodeRuntimeSnapshot {
-        let values = metrics.withLock { ($0.samplesSent, $0.lastSequence) }
+        let values = metrics.withLock { ($0.samplesSent, $0.lastSequence, $0.poseLastSequence) }
         return NodeRuntimeSnapshot(
             state: state,
             samplesSent: values.0,
             drops: currentDrops(),
             epoch: epoch,
-            lastSequence: values.1
+            lastSequence: values.1,
+            poseDrops: currentPoseDrops(),
+            poseLastSequence: values.2
         )
     }
 }
@@ -507,12 +642,14 @@ extension NodeRuntime where Transport == HTTP2ClientTransport.Posix {
         target: NodeTarget,
         identity: NodeIdentity,
         videoCapacity: Int = NodeRuntime.defaultVideoCapacity,
+        poseCapacity: Int = NodeRuntime.defaultPoseCapacity,
         epochStore: (any EpochStore)? = nil,
         callbacks: NodeRuntimeCallbacks = NodeRuntimeCallbacks()
     ) {
         self.init(
             identity: identity,
             videoCapacity: videoCapacity,
+            poseCapacity: poseCapacity,
             epochStore: epochStore,
             callbacks: callbacks
         ) {

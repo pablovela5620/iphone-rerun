@@ -1,0 +1,184 @@
+import ARKit
+import Foundation
+import StreamCore
+import Synchronization
+
+enum ARKitSourceError: Error {
+    case unsupported
+}
+
+/// Gravity-aligned world tracking whose encoded access units retain metadata
+/// from the exact ARFrame through the VideoToolbox completion callback.
+final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
+    typealias EncodedSampleCallback = @Sendable (
+        _ ptsNs: Int64, _ keyframe: Bool, _ codecConfigID: UInt32,
+        _ data: Data, _ metadata: ARKitFrameMetadata
+    ) -> Void
+    private struct Callbacks: ~Copyable {
+        var encodedSample: EncodedSampleCallback?
+        var counters: (@Sendable (Int) -> Void)?
+        var error: (@Sendable (String) -> Void)?
+    }
+
+    private let queue = DispatchQueue(label: "com.emve.iphonererun.arkit")
+    private let callbacks = Mutex(Callbacks())
+    private var session: ARSession?
+    private var encoder: H264Encoder?
+    private var capturedCount = 0
+    private var encodedCount = 0
+    private var nextCodecConfigID: UInt32 = 0
+    private var generation: UInt64 = 0
+
+    var onEncodedSample: EncodedSampleCallback? {
+        get { callbacks.withLock { $0.encodedSample } }
+        set { callbacks.withLock { $0.encodedSample = newValue } }
+    }
+    var onCounters: (@Sendable (Int) -> Void)? {
+        get { callbacks.withLock { $0.counters } }
+        set { callbacks.withLock { $0.counters = newValue } }
+    }
+    var onError: (@Sendable (String) -> Void)? {
+        get { callbacks.withLock { $0.error } }
+        set { callbacks.withLock { $0.error = newValue } }
+    }
+
+    func start() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    try self.startLocked()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func stop() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.stopLocked()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func startLocked() throws {
+        guard session == nil else { return }
+        guard ARWorldTrackingConfiguration.isSupported else {
+            let message = "ARKit world tracking unsupported on this device"
+            callbacks.withLock { $0.error }?(message)
+            throw ARKitSourceError.unsupported
+        }
+        generation &+= 1
+        let configuration = ARWorldTrackingConfiguration()
+        configuration.worldAlignment = .gravity
+        if let format = Self.preferredVideoFormat() {
+            configuration.videoFormat = format
+        }
+        let session = ARSession()
+        session.delegateQueue = queue
+        session.delegate = self
+        self.session = session
+        capturedCount = 0
+        encodedCount = 0
+        session.run(configuration)
+        let resolution = configuration.videoFormat.imageResolution
+        appLog.info(
+            "arkit: started \(Int(resolution.width))x\(Int(resolution.height))@\(configuration.videoFormat.framesPerSecond)"
+        )
+    }
+
+    private func stopLocked() {
+        generation &+= 1
+        session?.pause()
+        session?.delegate = nil
+        session = nil
+        encoder?.invalidate()
+        encoder = nil
+        appLog.info("arkit: stopped (captured=\(capturedCount) encoded=\(encodedCount))")
+    }
+
+    private static func preferredVideoFormat() -> ARConfiguration.VideoFormat? {
+        ARWorldTrackingConfiguration.supportedVideoFormats
+            .filter { $0.framesPerSecond == 30 }
+            .min {
+                $0.imageResolution.width * $0.imageResolution.height
+                    < $1.imageResolution.width * $1.imageResolution.height
+            }
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let pixelBuffer = frame.capturedImage
+        if encoder == nil {
+            do {
+                nextCodecConfigID &+= 1
+                if nextCodecConfigID == 0 { nextCodecConfigID = 1 }
+                let width = CVPixelBufferGetWidth(pixelBuffer)
+                let height = CVPixelBufferGetHeight(pixelBuffer)
+                encoder = try H264Encoder(
+                    width: Int32(width),
+                    height: Int32(height),
+                    averageBitRate: Int(Double(width * height) * 30 * 0.15),
+                    generation: generation,
+                    codecConfigID: nextCodecConfigID,
+                    callbackQueue: queue
+                )
+            } catch {
+                failLocked("encoder creation failed: \(error)")
+                return
+            }
+        }
+        guard let encoder else { return }
+
+        capturedCount += 1
+        let camera = frame.camera
+        let metadata = ARKitFrameMetadata(
+            transform: camera.transform,
+            intrinsics: camera.intrinsics,
+            width: UInt32(camera.imageResolution.width),
+            height: UInt32(camera.imageResolution.height)
+        )
+        encoder.encode(
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: CMTime(
+                seconds: frame.timestamp,
+                preferredTimescale: 1_000_000_000
+            )
+        ) { [weak self] generation, ptsNs, keyframe, codecConfigID, data in
+            guard let self, generation == self.generation else { return }
+            self.encodedCount += 1
+            self.callbacks.withLock { $0.encodedSample }?(
+                ptsNs,
+                keyframe,
+                codecConfigID,
+                data,
+                metadata
+            )
+        }
+        if capturedCount % 150 == 0 {
+            callbacks.withLock { $0.counters }?(capturedCount)
+        }
+    }
+
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        failLocked("session failed: \(error)")
+    }
+
+    func sessionWasInterrupted(_ session: ARSession) {
+        appLog.info("arkit: session interrupted")
+    }
+
+    func sessionInterruptionEnded(_ session: ARSession) {
+        // ARKit resumes its existing configuration and coordinate frame. If
+        // that recovery fails, didFailWithError drives the full source retry.
+        appLog.info("arkit: session interruption ended; awaiting resumed frames")
+    }
+
+    private func failLocked(_ message: String) {
+        appLog.error("arkit: \(message)")
+        stopLocked()
+        callbacks.withLock { $0.error }?(message)
+    }
+}

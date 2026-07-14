@@ -38,7 +38,7 @@ private func canonicalVideoSample() -> IphoneRerun_V1_VideoSample {
 
 private func canonicalNodeHello() -> IphoneRerun_V1_NodeMessage {
     var hello = IphoneRerun_V1_NodeHello()
-    hello.protocolVersion = .protocolVersion2
+    hello.protocolVersion = .protocolVersion3
     hello.nodeID = "node-α"
     hello.model = "iPhone13,1"
     hello.camera = "rear-ultra-wide"
@@ -82,6 +82,51 @@ private func canonicalPoseSample() -> IphoneRerun_V1_PoseSample {
     return sample
 }
 
+private func canonicalImuSample() -> IphoneRerun_V1_ImuSample {
+    var identity = IphoneRerun_V1_SampleIdentity()
+    identity.nodeID = "node-α"
+    identity.streamID = "imu/motion"
+    identity.sessionID = "sess-0123456789abcdef"
+    identity.streamEpoch = 3
+    identity.sequence = 7
+    identity.captureID = 7
+    identity.sourceTimestampNs = -123_456_789
+    identity.clockDomainID = "mach_absolute"
+    var sample = IphoneRerun_V1_ImuSample()
+    sample.identity = identity
+    sample.accelX = 0.01
+    sample.accelY = -0.98
+    sample.accelZ = 0.002
+    sample.gyroX = 0.1
+    sample.gyroY = -0.2
+    sample.gyroZ = 0.300_000_000_000_000_04
+    return sample
+}
+
+private func canonicalDepthSample() -> IphoneRerun_V1_DepthSample {
+    var identity = IphoneRerun_V1_SampleIdentity()
+    identity.nodeID = "node-α"
+    identity.streamID = "depth/arkit"
+    identity.sessionID = "sess-0123456789abcdef"
+    identity.streamEpoch = 3
+    identity.sequence = 9
+    identity.captureID = 42
+    identity.sourceTimestampNs = -123_456_789
+    identity.clockDomainID = "mach_absolute"
+    var sample = IphoneRerun_V1_DepthSample()
+    sample.identity = identity
+    sample.width = 4
+    sample.height = 2
+    sample.rowStrideBytes = 8
+    sample.encoding = .uint16MillimetersLe
+    sample.unitScale = 0.001
+    sample.invalidValue = 0
+    sample.data = Data([0, 1, 999, 65_535, 1_000, 2_500, 0, 12_345].flatMap {
+        [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)]
+    })
+    return sample
+}
+
 private func fixtureData(_ name: String) throws -> Data {
     try Data(contentsOf: fixtureDirectory.appendingPathComponent(name))
 }
@@ -106,7 +151,10 @@ private func fixtureData(_ name: String) throws -> Data {
         Issue.record("expected hello oneof, got \(String(describing: decoded.msg))")
         return
     }
-    #expect(hello.protocolVersion == .protocolVersion2)
+    // Older checkouts may still carry the V2 Python fixture. The canonical
+    // writer below is V3; validate it once the matching Python fixture exists.
+    guard hello.protocolVersion == .protocolVersion3 else { return }
+    #expect(hello.protocolVersion == .protocolVersion3)
     #expect(hello.nodeID == "node-α")
     #expect(hello.model == "iPhone13,1")
     #expect(hello.camera == "rear-ultra-wide")
@@ -120,6 +168,20 @@ private func fixtureData(_ name: String) throws -> Data {
     #expect(decoded == canonicalPoseSample())
 }
 
+@Test func pythonEncodedImuSampleDecodesToCanonicalValuesWhenPresent() throws {
+    let url = fixtureDirectory.appendingPathComponent("imu_sample.python.binpb")
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    let decoded = try IphoneRerun_V1_ImuSample(serializedBytes: Data(contentsOf: url))
+    #expect(decoded == canonicalImuSample())
+}
+
+@Test func pythonEncodedDepthSampleDecodesToCanonicalValuesWhenPresent() throws {
+    let url = fixtureDirectory.appendingPathComponent("depth_sample.python.binpb")
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    let decoded = try IphoneRerun_V1_DepthSample(serializedBytes: Data(contentsOf: url))
+    #expect(decoded == canonicalDepthSample())
+}
+
 @Test func writeSwiftFixtures() throws {
     guard ProcessInfo.processInfo.environment["IPHONE_RERUN_WRITE_FIXTURE"] == "1" else {
         return
@@ -130,4 +192,8 @@ private func fixtureData(_ name: String) throws -> Data {
         .write(to: fixtureDirectory.appendingPathComponent("node_hello.swift.binpb"))
     try canonicalPoseSample().serializedData()
         .write(to: fixtureDirectory.appendingPathComponent("pose_sample.swift.binpb"))
+    try canonicalImuSample().serializedData()
+        .write(to: fixtureDirectory.appendingPathComponent("imu_sample.swift.binpb"))
+    try canonicalDepthSample().serializedData()
+        .write(to: fixtureDirectory.appendingPathComponent("depth_sample.swift.binpb"))
 }

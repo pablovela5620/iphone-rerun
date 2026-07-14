@@ -57,12 +57,12 @@ public struct NodeRuntimeSnapshot: Sendable, Equatable {
 }
 
 public struct NodeRuntimeCallbacks: Sendable {
-    public var onStartCapture: @Sendable () async -> Void
+    public var onStartCapture: @Sendable () async throws -> Void
     public var onStopCapture: @Sendable () async -> Void
     public var onStateChange: @Sendable (NodeRuntimeSnapshot) -> Void
 
     public init(
-        onStartCapture: @escaping @Sendable () async -> Void = {},
+        onStartCapture: @escaping @Sendable () async throws -> Void = {},
         onStopCapture: @escaping @Sendable () async -> Void = {},
         onStateChange: @escaping @Sendable (NodeRuntimeSnapshot) -> Void = { _ in }
     ) {
@@ -112,6 +112,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
 
     private let identity: NodeIdentity
     private let callbacks: NodeRuntimeCallbacks
+    private let epochStore: any EpochStore
     private let transportFactory: @Sendable () async throws -> Transport
     private let videoCapacity: Int
     private let statusInterval: Duration
@@ -138,6 +139,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         statusInterval: Duration = .seconds(1),
         slowRetryDelay: Double = 30,
         backoff: BackoffSchedule = BackoffSchedule(),
+        epochStore: (any EpochStore)? = nil,
         callbacks: NodeRuntimeCallbacks = NodeRuntimeCallbacks(),
         transportFactory: @escaping @Sendable () async throws -> Transport
     ) {
@@ -146,6 +148,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         self.statusInterval = statusInterval
         self.slowRetryDelay = slowRetryDelay
         self.backoff = backoff
+        self.epochStore = epochStore ?? UserDefaultsEpochStore(
+            key: "StreamCore.lastUsedEpoch.\(identity.nodeID).\(Self.videoStreamID)"
+        )
         self.callbacks = callbacks
         self.transportFactory = transportFactory
         self.captureState = Mutex(CaptureState(nodeID: identity.nodeID))
@@ -159,12 +164,14 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     public func stop() async {
-        guard !stopping else { return }
+        guard !stopping else {
+            _ = await lifecycleTask?.result
+            return
+        }
         stopping = true
         let lifecycleTask = lifecycleTask
         lifecycleTask?.cancel()
         connectionRunner?.cancel()
-        videoTask?.cancel()
         controlContinuation?.finish()
         client?.beginGracefulShutdown()
         await stopStreamingIfNeeded(countDiscardedAsDrops: true)
@@ -333,7 +340,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         switch command.type {
         case .start:
             if !streaming {
-                epoch += 1
+                epoch = epochStore.next()
                 let queue = BoundedSampleQueue<IphoneRerun_V1_VideoSample>(capacity: videoCapacity)
                 metrics.withLock { metrics in
                     metrics.lastSequence = 0
@@ -348,8 +355,21 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     state.nextCaptureID = 1
                     state.queue = queue
                 }
+                do {
+                    try await callbacks.onStartCapture()
+                } catch {
+                    captureState.withLock { state in
+                        state.active = false
+                        state.queue = nil
+                    }
+                    queue.finish()
+                    let message = String(describing: error)
+                    metrics.withLock { $0.lastError = message }
+                    transition(to: .ready)
+                    sendAck(commandID: command.commandID, state: .ready, error: message)
+                    return
+                }
                 streaming = true
-                await callbacks.onStartCapture()
                 startVideoSender(client: client, queue: queue)
                 transition(to: .streaming)
             }
@@ -387,20 +407,21 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     }
                 }
             } catch {
-                if !Task.isCancelled { self.videoFailed(error) }
+                if self.streaming && !self.stopping { self.videoFailed(error) }
             }
         }
     }
 
     private func videoFailed(_ error: Error) {
         metrics.withLock { $0.lastError = String(describing: error) }
-        client?.beginGracefulShutdown()
+        connectionRunner?.cancel()
     }
 
     private func stopStreamingIfNeeded(countDiscardedAsDrops: Bool) async {
         guard streaming else { return }
         streaming = false
-        videoTask?.cancel()
+        let videoTask = videoTask
+        self.videoTask = nil
         let result = captureState.withLock { state -> (BoundedSampleQueue<IphoneRerun_V1_VideoSample>?, Int) in
             state.active = false
             let queue = state.queue
@@ -411,6 +432,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
             metrics.withLock { $0.discardedDrops += UInt64(result.1) }
         }
         result.0?.finish()
+        videoTask?.cancel()
+        _ = await videoTask?.result
         await callbacks.onStopCapture()
     }
 
@@ -484,9 +507,15 @@ extension NodeRuntime where Transport == HTTP2ClientTransport.Posix {
         target: NodeTarget,
         identity: NodeIdentity,
         videoCapacity: Int = NodeRuntime.defaultVideoCapacity,
+        epochStore: (any EpochStore)? = nil,
         callbacks: NodeRuntimeCallbacks = NodeRuntimeCallbacks()
     ) {
-        self.init(identity: identity, videoCapacity: videoCapacity, callbacks: callbacks) {
+        self.init(
+            identity: identity,
+            videoCapacity: videoCapacity,
+            epochStore: epochStore,
+            callbacks: callbacks
+        ) {
             try HTTP2ClientTransport.Posix(
                 target: .dns(host: target.host, port: target.port),
                 transportSecurity: .plaintext

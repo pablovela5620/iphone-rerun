@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import StreamCore
 
 /// Discovers the coordinator over Bonjour and resolves service endpoints to
 /// the concrete host/port required by the gRPC transport.
@@ -8,6 +9,9 @@ final class DiscoveryClient: @unchecked Sendable {
     private var browser: NWBrowser?
     private var resolver: NWConnection?
     private var selectedEndpoint: NWEndpoint?
+    private var latestEndpoint: NWEndpoint?
+    private var retryPending = false
+    private var backoff = BackoffSchedule()
     private var generation = 0
 
     var onResolved: (@Sendable (_ host: String, _ port: Int) -> Void)?
@@ -25,6 +29,8 @@ final class DiscoveryClient: @unchecked Sendable {
             self.resolver = nil
             self.browser = nil
             self.selectedEndpoint = nil
+            self.latestEndpoint = nil
+            self.retryPending = false
         }
     }
 
@@ -56,14 +62,18 @@ final class DiscoveryClient: @unchecked Sendable {
 
     private func update(results: Set<NWBrowser.Result>) {
         guard let endpoint = results.first?.endpoint else {
+            latestEndpoint = nil
             if selectedEndpoint != nil {
+                generation += 1
                 selectedEndpoint = nil
                 resolver?.cancel()
                 resolver = nil
+                retryPending = false
                 onLost?()
             }
             return
         }
+        latestEndpoint = endpoint
         guard endpoint != selectedEndpoint else { return }
         selectedEndpoint = endpoint
         resolve(endpoint)
@@ -71,6 +81,7 @@ final class DiscoveryClient: @unchecked Sendable {
 
     private func resolve(_ endpoint: NWEndpoint) {
         resolver?.cancel()
+        retryPending = false
         generation += 1
         let generation = generation
         let connection = NWConnection(to: endpoint, using: .tcp)
@@ -83,26 +94,75 @@ final class DiscoveryClient: @unchecked Sendable {
                 case .ready:
                     guard let remote = connection.currentPath?.remoteEndpoint,
                           case .hostPort(let host, let port) = remote else {
-                        appLog.error("discovery: resolved connection has no host/port")
-                        connection.cancel()
+                        self.resolutionFailed(
+                            connection: connection,
+                            generation: generation,
+                            reason: "resolved connection has no host/port"
+                        )
                         return
                     }
+                    self.backoff.reset()
                     let hostString = String(describing: host)
                     appLog.info("discovery: resolved \(endpoint) to \(hostString):\(port.rawValue)")
                     self.onResolved?(hostString, Int(port.rawValue))
                     connection.cancel()
                     self.resolver = nil
                 case .failed(let error):
-                    appLog.error("discovery: resolution failed: \(error)")
-                    connection.cancel()
-                    self.resolver = nil
+                    self.resolutionFailed(
+                        connection: connection,
+                        generation: generation,
+                        reason: "resolution failed: \(error)"
+                    )
                 case .waiting(let error):
-                    appLog.info("discovery: resolution waiting: \(error)")
+                    self.resolutionFailed(
+                        connection: connection,
+                        generation: generation,
+                        reason: "resolution waiting: \(error)"
+                    )
                 default:
                     break
                 }
             }
         }
         connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 10) { [weak self, weak connection] in
+            guard let self, let connection else { return }
+            guard generation == self.generation,
+                  self.resolver === connection,
+                  connection.state != .ready else { return }
+            self.resolutionFailed(
+                connection: connection,
+                generation: generation,
+                reason: "resolution watchdog fired"
+            )
+        }
+    }
+
+    private func resolutionFailed(
+        connection: NWConnection,
+        generation: Int,
+        reason: String
+    ) {
+        guard generation == self.generation, resolver === connection else { return }
+        appLog.error("discovery: \(reason)")
+        connection.cancel()
+        resolver = nil
+        selectedEndpoint = nil
+        self.generation += 1
+        scheduleRetry(generation: self.generation)
+    }
+
+    private func scheduleRetry(generation: Int) {
+        guard !retryPending else { return }
+        retryPending = true
+        let delay = backoff.nextDelay()
+        appLog.info(String(format: "discovery: retrying resolution in %.2fs", delay))
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, generation == self.generation else { return }
+            self.retryPending = false
+            guard let latestEndpoint = self.latestEndpoint else { return }
+            self.selectedEndpoint = latestEndpoint
+            self.resolve(latestEndpoint)
+        }
     }
 }

@@ -44,6 +44,7 @@ final class StreamModel {
     private var currentTarget: NodeTarget?
     private let encoder = CaptureEncoder()
     private var previousState: NodeRuntimeState?
+    private var transitionGeneration = 0
 
     func start() async {
         guard discovery == nil else { return }
@@ -75,9 +76,18 @@ final class StreamModel {
 
     private func connect(host: String, port: Int) async {
         let target = NodeTarget(host: host, port: port)
-        guard target != currentTarget else { return }
-        if let runtime { await runtime.stop() }
-        currentTarget = target
+        guard target != currentTarget || runtime == nil else { return }
+        transitionGeneration += 1
+        let generation = transitionGeneration
+        let previousRuntime = runtime
+        currentTarget = nil
+        if let previousRuntime {
+            await previousRuntime.stop()
+            guard generation == transitionGeneration else { return }
+            if runtime === previousRuntime {
+                runtime = nil
+            }
+        }
 
         let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
         let runtime = NetworkNodeRuntime(
@@ -88,14 +98,19 @@ final class StreamModel {
                 camera: "rear-ultra-wide"
             ),
             callbacks: NodeRuntimeCallbacks(
-                onStartCapture: { [weak encoder] in encoder?.start() },
-                onStopCapture: { [weak encoder] in encoder?.stop() },
+                onStartCapture: { [encoder] in try await encoder.start() },
+                onStopCapture: { [encoder] in await encoder.stop() },
                 onStateChange: { [weak self] snapshot in
-                    Task { @MainActor in self?.apply(snapshot) }
+                    Task { @MainActor in
+                        guard self?.transitionGeneration == generation else { return }
+                        self?.apply(snapshot)
+                    }
                 }
             )
         )
+        guard generation == transitionGeneration else { return }
         self.runtime = runtime
+        currentTarget = target
         encoder.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, codecConfigID, data in
             runtime?.submitVideoSample(
                 sourceTimestampNs: ptsNs,
@@ -107,12 +122,26 @@ final class StreamModel {
         }
         appLog.info("model: starting gRPC runtime at \(host):\(port), device=\(deviceID)")
         await runtime.start()
+        guard generation == transitionGeneration else {
+            await runtime.stop()
+            return
+        }
     }
 
     private func coordinatorLost() async {
+        transitionGeneration += 1
+        let generation = transitionGeneration
         currentTarget = nil
-        if let runtime { await runtime.stop() }
-        runtime = nil
+        let lostRuntime = runtime
+        if let lostRuntime {
+            await lostRuntime.stop()
+            guard generation == transitionGeneration else { return }
+            if runtime === lostRuntime {
+                runtime = nil
+            }
+        }
+        guard generation == transitionGeneration else { return }
+        encoder.onEncodedSample = nil
         clientState = .discovering
     }
 

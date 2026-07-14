@@ -45,12 +45,12 @@ def discover_udid() -> str:
         if result.returncode != 0:
             raise RuntimeError(f"devicectl list devices failed: {result.stderr.strip()}")
         report: dict[str, object] = json.loads(report_path.read_text())
-    devices: list[dict] = report.get("result", {}).get("devices", [])  # type: ignore[union-attr]
+    devices: list[dict[str, object]] = report.get("result", {}).get("devices", [])  # type: ignore[union-attr]
     candidates: list[tuple[str, str]] = []
     for device in devices:
-        properties: dict = device.get("deviceProperties", {})
-        hardware: dict = device.get("hardwareProperties", {})
-        connection: dict = device.get("connectionProperties", {})
+        properties: dict[str, object] = device.get("deviceProperties", {})  # type: ignore[assignment]
+        hardware: dict[str, object] = device.get("hardwareProperties", {})  # type: ignore[assignment]
+        connection: dict[str, object] = device.get("connectionProperties", {})  # type: ignore[assignment]
         if hardware.get("deviceType") != "iPhone":
             continue
         if connection.get("pairingState") != "paired":
@@ -69,14 +69,25 @@ def discover_udid() -> str:
     return candidates[0][1]
 
 
-def main() -> None:
-    """Print the selected device UDID."""
+def resolve_udid() -> str:
+    """Return the dev-phone UDID, honoring the environment override.
+
+    Returns:
+        UDID from ``IPHONE_RERUN_DEVICE_UDID`` when set, else discovery.
+
+    Raises:
+        RuntimeError: If discovery finds no available paired iPhone.
+    """
     override: str | None = os.environ.get("IPHONE_RERUN_DEVICE_UDID")
     if override:
-        print(override)
-        return
+        return override
+    return discover_udid()
+
+
+def main() -> None:
+    """Print the selected device UDID."""
     try:
-        print(discover_udid())
+        print(resolve_udid())
     except RuntimeError as error:
         print(f"select_device: {error}", file=sys.stderr)
         raise SystemExit(1) from error

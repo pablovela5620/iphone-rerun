@@ -6,30 +6,13 @@ from collections.abc import Callable
 import pytest
 
 from iphone_rerun.server import CoordinatorServer
-from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
+from iphone_rerun.synthetic import (
+    SyntheticSample,
+    annex_b_nal_types,
+    generate_h264_samples,
+)
 from iphone_rerun.synthetic_client import SyntheticNode
 from iphone_rerun.v1 import control_pb2
-
-
-def _contains_sps(data: bytes) -> bool:
-    """Return whether Annex-B bytes contain an SPS NAL unit.
-
-    Args:
-        data: Encoded Annex-B access unit.
-
-    Returns:
-        Whether an SPS start code and NAL header are present.
-    """
-    start_codes: tuple[bytes, ...] = (b"\x00\x00\x00\x01", b"\x00\x00\x01")
-    offset: int
-    for offset in range(len(data)):
-        start_code: bytes
-        for start_code in start_codes:
-            header_offset: int = offset + len(start_code)
-            if data.startswith(start_code, offset) and header_offset < len(data):
-                if data[header_offset] & 0x1F == 7:
-                    return True
-    return False
 
 
 def test_generated_video_is_timed_annex_b_with_self_describing_keyframes() -> None:
@@ -49,7 +32,7 @@ def test_generated_video_is_timed_annex_b_with_self_describing_keyframes() -> No
         sample.data.startswith((b"\x00\x00\x00\x01", b"\x00\x00\x01"))
         for sample in keyframes
     )
-    assert all(_contains_sps(sample.data) for sample in keyframes)
+    assert all(7 in annex_b_nal_types(sample.data) for sample in keyframes)
     assert all(
         previous.pts_ns < current.pts_ns
         for previous, current in zip(samples, samples[1:], strict=False)

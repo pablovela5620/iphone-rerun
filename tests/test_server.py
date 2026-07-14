@@ -37,12 +37,11 @@ def video_sample(
 
 
 @pytest.mark.anyio
-async def test_control_handshake_returns_process_session_and_auto_start() -> None:
+async def test_control_handshake_returns_process_session_and_auto_start(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
     """A valid hello receives Welcome followed by the automatic START."""
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
-    await server.start()
-    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{server.port}")
-    stub: service_pb2_grpc.CoordinatorServiceStub = service_pb2_grpc.CoordinatorServiceStub(channel)
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
@@ -54,59 +53,51 @@ async def test_control_handshake_returns_process_session_and_auto_start() -> Non
             )
         )
 
-    call = stub.Control(messages())
+    call = coordinator_stub.Control(messages())
     welcome_message: control_pb2.CoordinatorMessage = await call.read()
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
-    assert welcome_message.welcome.session_id == server.session_id
+    assert welcome_message.welcome.session_id == coordinator.session_id
     assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_1
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
-    assert server.health.node_id == "phone-1"
-    await channel.close()
-    await server.stop()
+    assert coordinator.health.node_id == "phone-1"
 
 
 @pytest.mark.anyio
-async def test_protocol_version_mismatch_aborts_with_both_versions() -> None:
+async def test_protocol_version_mismatch_aborts_with_both_versions(
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
     """A mismatched hello fails clearly instead of negotiating."""
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
-    await server.start()
-    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{server.port}")
-    stub: service_pb2_grpc.CoordinatorServiceStub = service_pb2_grpc.CoordinatorServiceStub(channel)
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(protocol_version=99, node_id="phone-1")
         )
 
-    call = stub.Control(messages())
+    call = coordinator_stub.Control(messages())
     with pytest.raises(grpc.aio.AioRpcError) as raised:
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "99" in raised.value.details()
     assert str(control_pb2.PROTOCOL_VERSION_1) in raised.value.details()
-    await channel.close()
-    await server.stop()
 
 
 @pytest.mark.anyio
-async def test_video_ingest_emits_domain_events_summary_and_health() -> None:
+async def test_video_ingest_emits_domain_events_summary_and_health(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
     """Accepted protobuf samples cross the boundary as domain events."""
     events: list[VideoSampleEvent] = []
-    server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, on_sample=events.append
-    )
-    await server.start()
-    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{server.port}")
-    stub: service_pb2_grpc.CoordinatorServiceStub = service_pb2_grpc.CoordinatorServiceStub(channel)
+    coordinator._on_sample = events.append
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(server.session_id, sequence=1, keyframe=True)
-        yield video_sample(server.session_id, sequence=3)
+        yield video_sample(coordinator.session_id, sequence=1, keyframe=True)
+        yield video_sample(coordinator.session_id, sequence=3)
 
-    summary: video_pb2.VideoStreamSummary = await stub.StreamVideo(samples())
-    health = server.health
+    summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+    health = coordinator.health
     assert summary.received_count == 2
     assert [event.sequence for event in events] == [1, 3]
     assert all(isinstance(event, VideoSampleEvent) for event in events)
@@ -115,54 +106,48 @@ async def test_video_ingest_emits_domain_events_summary_and_health() -> None:
     assert health.last_sequence == 3
     assert health.observed_drops == 1
     assert health.capture_to_send_ms_mean == pytest.approx(3.0)
-    await channel.close()
-    await server.stop()
 
 
 @pytest.mark.anyio
-async def test_old_session_is_counted_as_drop_but_not_accepted() -> None:
+async def test_old_session_is_counted_as_drop_but_not_accepted(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
     """A delayed sample from a dead coordinator session is nonfatal."""
     events: list[VideoSampleEvent] = []
-    server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, on_sample=events.append
-    )
-    await server.start()
-    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{server.port}")
-    stub: service_pb2_grpc.CoordinatorServiceStub = service_pb2_grpc.CoordinatorServiceStub(channel)
+    coordinator._on_sample = events.append
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
         yield video_sample("old-session")
 
-    summary: video_pb2.VideoStreamSummary = await stub.StreamVideo(samples())
+    summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
     assert summary.received_count == 0
     assert events == []
-    assert server.health.observed_drops == 1
-    await channel.close()
-    await server.stop()
+    assert coordinator.health.observed_drops == 1
 
 
 @pytest.mark.anyio
-async def test_epoch_regression_within_video_rpc_is_rejected() -> None:
+async def test_epoch_regression_within_video_rpc_is_rejected(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
     """A single transport connection cannot move backward to an old epoch."""
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
-    await server.start()
-    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{server.port}")
-    stub: service_pb2_grpc.CoordinatorServiceStub = service_pb2_grpc.CoordinatorServiceStub(channel)
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(server.session_id, epoch=2)
-        yield video_sample(server.session_id, epoch=1)
+        yield video_sample(coordinator.session_id, epoch=2)
+        yield video_sample(coordinator.session_id, epoch=1)
 
     with pytest.raises(grpc.aio.AioRpcError) as raised:
-        await stub.StreamVideo(samples())
+        await coordinator_stub.StreamVideo(samples())
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "epoch regressed" in raised.value.details()
-    await channel.close()
-    await server.stop()
 
 
 @pytest.mark.anyio
-async def test_slow_sample_consumer_is_serial_and_backpressured() -> None:
+async def test_slow_sample_consumer_is_serial_and_backpressured(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
     """A slow callback cannot create an unbounded set of delivery tasks."""
     active_callbacks: int = 0
     maximum_active_callbacks: int = 0
@@ -176,20 +161,13 @@ async def test_slow_sample_consumer_is_serial_and_backpressured() -> None:
         sequences.append(event.sequence)
         active_callbacks -= 1
 
-    server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, on_sample=consume
-    )
-    await server.start()
-    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{server.port}")
-    stub: service_pb2_grpc.CoordinatorServiceStub = service_pb2_grpc.CoordinatorServiceStub(channel)
+    coordinator._on_sample = consume
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
         for sequence in range(1, 51):
-            yield video_sample(server.session_id, sequence=sequence)
+            yield video_sample(coordinator.session_id, sequence=sequence)
 
-    summary: video_pb2.VideoStreamSummary = await stub.StreamVideo(samples())
+    summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
     assert summary.received_count == 50
     assert sequences == list(range(1, 51))
     assert maximum_active_callbacks == 1
-    await channel.close()
-    await server.stop()

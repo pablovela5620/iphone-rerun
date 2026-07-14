@@ -207,6 +207,18 @@ class CoordinatorRuntime:
             time.sleep(1.0)
 
 
+def _set_watching(active: bool) -> "tuple[gr.Button, gr.Button]":
+    """Return watch-button interactivity for the given viewer state.
+
+    Args:
+        active: Whether a viewer stream is running.
+
+    Returns:
+        Updated (watch_start, watch_stop) button states.
+    """
+    return gr.Button(interactive=not active), gr.Button(interactive=active)
+
+
 def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     """Build capture controls and independently cancellable viewer controls."""
     blocks: gr.Blocks
@@ -226,7 +238,7 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
         start_event = watch_start.click(
-            fn=lambda: (gr.Button(interactive=False), gr.Button(interactive=True)),
+            fn=lambda: _set_watching(True),
             outputs=[watch_start, watch_stop],
             show_progress="hidden",
         ).then(
@@ -236,7 +248,7 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             concurrency_limit=None,
         )
         watch_stop.click(
-            fn=lambda: (gr.Button(interactive=True), gr.Button(interactive=False)),
+            fn=lambda: _set_watching(False),
             outputs=[watch_start, watch_stop],
             show_progress="hidden",
             cancels=[start_event],

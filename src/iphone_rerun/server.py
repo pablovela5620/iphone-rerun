@@ -108,9 +108,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._health_lock: LockType = Lock()
         self._command_queue: asyncio.Queue[control_pb2.Command] | None = None
         self._connection_token: str | None = None
-        self._pending_commands: dict[str, int] = {}
+        self._pending_commands: set[str] = set()
         self._sample_times: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
         self._capture_to_send_ms: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
+        self._capture_to_send_ms_sum: float = 0.0
+        self._stale_session_logged: bool = False
         self._streaming_since_monotonic: float | None = None
 
     @property
@@ -206,7 +208,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             raise RuntimeError("no node is connected")
         command_id: str = uuid4().hex
         command: control_pb2.Command = control_pb2.Command(command_id=command_id, type=command_type)
-        self._pending_commands[command_id] = command_type
+        self._pending_commands.add(command_id)
         await command_queue.put(command)
         return command_id
 
@@ -280,7 +282,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             if message_type == "ack":
                 ack: control_pb2.CommandAck = message.ack
                 if ack.command_id in self._pending_commands:
-                    self._pending_commands.pop(ack.command_id, None)
+                    self._pending_commands.discard(ack.command_id)
                     with self._health_lock:
                         self._health.last_ack_state = ack.applied_state
                         self._health.last_error = ack.error
@@ -321,10 +323,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             if identity.session_id != self.session_id:
                 with self._health_lock:
                     self._health.observed_drops += 1
-                print(
-                    f"warning: dropping sample for stale session {identity.session_id!r}; current session is {self.session_id!r}",
-                    flush=True,
-                )
+                # observed_drops records these; log only the first so a
+                # persistently stale node cannot spam blocking writes on
+                # the event loop once per sample.
+                if not self._stale_session_logged:
+                    self._stale_session_logged = True
+                    print(
+                        f"warning: dropping stale-session samples ({identity.session_id!r}; current {self.session_id!r})",
+                        flush=True,
+                    )
                 continue
             stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
             previous_epoch: int | None = highest_epochs.get(stream_key)
@@ -353,9 +360,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             )
             self._on_sample(event)
             received_count += 1
-            capture_to_send_ms: float = (sample.send_timestamp_ns - identity.source_timestamp_ns) / 1_000_000.0
+            capture_to_send_ns: int = sample.send_timestamp_ns - identity.source_timestamp_ns
+            capture_to_send_ms: float = capture_to_send_ns / 1_000_000.0
             self._sample_times.append(receive_monotonic)
+            # Rolling sum keeps the windowed mean O(1) per sample.
+            if len(self._capture_to_send_ms) == ROLLING_SAMPLE_COUNT:
+                self._capture_to_send_ms_sum -= self._capture_to_send_ms[0]
             self._capture_to_send_ms.append(capture_to_send_ms)
+            self._capture_to_send_ms_sum += capture_to_send_ms
             rate_hz: float = 0.0
             if len(self._sample_times) > 1:
                 elapsed: float = self._sample_times[-1] - self._sample_times[0]
@@ -369,7 +381,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._health.last_sample_monotonic = receive_monotonic
                 self._health.approx_rate_hz = rate_hz
                 self._health.observed_drops += gap
-                self._health.last_capture_to_send_ns = sample.send_timestamp_ns - identity.source_timestamp_ns
-                self._health.capture_to_send_ms_mean = sum(self._capture_to_send_ms) / len(self._capture_to_send_ms)
+                self._health.last_capture_to_send_ns = capture_to_send_ns
+                self._health.capture_to_send_ms_mean = self._capture_to_send_ms_sum / len(self._capture_to_send_ms)
                 self._health.capture_to_send_ms_max = max(self._capture_to_send_ms)
         return video_pb2.VideoStreamSummary(received_count=received_count)

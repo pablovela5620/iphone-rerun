@@ -2,27 +2,11 @@
 
 import av
 
-from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
-
-
-def annex_b_nal_types(data: bytes) -> list[int]:
-    """Return H.264 NAL unit types from Annex-B access-unit bytes."""
-    types: list[int] = []
-    index: int = 0
-    while index < len(data) - 3:
-        start_length: int = 0
-        if data.startswith(b"\x00\x00\x00\x01", index):
-            start_length = 4
-        elif data.startswith(b"\x00\x00\x01", index):
-            start_length = 3
-        if start_length:
-            header_index: int = index + start_length
-            if header_index < len(data):
-                types.append(data[header_index] & 0x1F)
-            index = header_index + 1
-        else:
-            index += 1
-    return types
+from iphone_rerun.synthetic import (
+    SyntheticSample,
+    annex_b_nal_types,
+    generate_h264_samples,
+)
 
 
 def test_every_keyframe_has_sps_and_pps_before_idr() -> None:

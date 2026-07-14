@@ -107,6 +107,8 @@ private enum NodeRuntimeError: Error, CustomStringConvertible {
 /// Owns the node's single gRPC channel and coordinator-authorized lifecycle.
 public actor NodeRuntime<Transport: ClientTransport> {
     public static var defaultVideoCapacity: Int { 60 }
+    /// Logical stream identity for the V1 ultra-wide video stream.
+    public static var videoStreamID: String { "video/ultrawide" }
 
     private let identity: NodeIdentity
     private let callbacks: NodeRuntimeCallbacks
@@ -193,7 +195,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
 
             var identity = IphoneRerun_V1_SampleIdentity()
             identity.nodeID = state.nodeID
-            identity.streamID = "video/ultrawide"
+            identity.streamID = Self.videoStreamID
             identity.sessionID = state.sessionID
             identity.streamEpoch = state.epoch
             identity.sequence = sequence
@@ -208,7 +210,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sample.payload = payload
             queue.enqueue(sample)
         }
-        notifyStateChange()
     }
 
     private func connectionLoop() async {
@@ -272,10 +273,17 @@ public actor NodeRuntime<Transport: ClientTransport> {
         helloMessage.hello = hello
         pair.continuation.yield(helloMessage)
 
+        // Counter-bearing UI snapshots ride the same cadence: per-sample
+        // callbacks would spawn a Task and take several locks 60x/sec for
+        // data the UI reads coarsely. State *transitions* still publish
+        // immediately via transition(to:).
         let statusTask = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: statusInterval)
-                if !Task.isCancelled { self.emitStatus() }
+                if !Task.isCancelled {
+                    self.emitStatus()
+                    self.publishSnapshot()
+                }
             }
         }
         defer {
@@ -376,7 +384,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
                         }
                         try await writer.write(sample)
                         self.metrics.withLock { $0.samplesSent += 1 }
-                        self.notifyStateChange()
                     }
                 }
             } catch {
@@ -449,10 +456,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private func transition(to newState: NodeRuntimeState) {
         state = newState
         callbacks.onStateChange(makeSnapshot())
-    }
-
-    private nonisolated func notifyStateChange() {
-        Task { await self.publishSnapshot() }
     }
 
     private func publishSnapshot() {

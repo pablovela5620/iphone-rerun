@@ -48,23 +48,26 @@ class ChunkFanout:
 
     def publish(self, chunk: bytes) -> None:
         """Publish one chunk, dropping oldest data and evicting zombies."""
-        with self._lock:
-            subscribers: list[tuple[int, queue.Queue[bytes]]] = list(self._queues.items())
         dead_ids: list[int] = []
-        for viewer_id, viewer_queue in subscribers:
-            try:
-                viewer_queue.put_nowait(chunk)
-                self._stalls[viewer_id] = 0
-            except queue.Full:
-                stalls: int = self._stalls.get(viewer_id, 0) + 1
-                self._stalls[viewer_id] = stalls
+        # Every queue operation below is *_nowait, so holding the lock for
+        # the whole pass is cheap and keeps _stalls consistent with _queues
+        # (a concurrent unsubscribe otherwise gets its stall entry
+        # resurrected and orphaned).
+        with self._lock:
+            for viewer_id, viewer_queue in self._queues.items():
                 try:
-                    viewer_queue.get_nowait()
                     viewer_queue.put_nowait(chunk)
-                except (queue.Empty, queue.Full):
-                    pass
-                if stalls > VIEWER_STALL_LIMIT:
-                    dead_ids.append(viewer_id)
+                    self._stalls[viewer_id] = 0
+                except queue.Full:
+                    stalls: int = self._stalls.get(viewer_id, 0) + 1
+                    self._stalls[viewer_id] = stalls
+                    try:
+                        viewer_queue.get_nowait()
+                        viewer_queue.put_nowait(chunk)
+                    except (queue.Empty, queue.Full):
+                        pass
+                    if stalls > VIEWER_STALL_LIMIT:
+                        dead_ids.append(viewer_id)
         for viewer_id in dead_ids:
             self.unsubscribe(viewer_id)
 

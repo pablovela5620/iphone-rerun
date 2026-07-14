@@ -61,7 +61,6 @@ class SyntheticNode:
         self._ready: asyncio.Event = asyncio.Event()
         self._channel: grpc.aio.Channel | None = None
         self._request_queue: asyncio.Queue[control_pb2.NodeMessage | None] | None = None
-        self._completed_connections: int = 0
 
     async def start(self) -> None:
         """Start the node in a background task."""
@@ -101,7 +100,6 @@ class SyntheticNode:
                 if self._closing.is_set():
                     return
             connection_index += 1
-            self._completed_connections = connection_index
             if connection_index > self.reconnect:
                 await self._closing.wait()
                 return

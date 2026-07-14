@@ -10,7 +10,7 @@ from pathlib import Path
 import tyro
 
 from iphone_rerun.app import STATUS_FILE, STATUS_SCHEMA_VERSION
-from select_device import discover_udid
+from select_device import resolve_udid
 
 APP_BUNDLE: str = os.environ.get("APP_BUNDLE", "com.emve.iPhoneRerun")
 RECOVERY_TIMEOUT_SECONDS: float = 120.0
@@ -34,12 +34,6 @@ class Status:
     """Age of the newest sample."""
     written_at: float
     """Unix time at which the snapshot was written."""
-
-
-def selected_udid() -> str:
-    """Resolve the device through the shared selection logic."""
-    override: str | None = os.environ.get("IPHONE_RERUN_DEVICE_UDID")
-    return override or discover_udid()
 
 
 def read_status() -> Status | None:
@@ -137,7 +131,7 @@ def relaunch_phone_app(udid: str) -> None:
 
 def main(cycles: int = 6) -> None:
     """Run alternating coordinator-restart and app-relaunch cycles."""
-    udid: str = selected_udid()
+    udid: str = resolve_udid()
     print(f"soak: {cycles} cycles on {udid}, waiting for initial stream")
     status: Status = wait_for_streaming()
     print(f"soak: baseline streaming, node={status.node_id}, epoch={status.stream_epoch}")

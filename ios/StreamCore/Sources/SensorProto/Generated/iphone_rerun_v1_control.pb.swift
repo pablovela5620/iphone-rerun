@@ -28,12 +28,14 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
 }
 
 /// The single supported protocol version, carried in NodeHello and Welcome.
-/// Bump in lockstep on both sides; there is no capability negotiation in V1.
+/// Bump in lockstep on both sides; there is no capability negotiation.
 /// (An enum so the value lives in generated code for both languages.)
+/// Version 2 added the StreamPoses RPC and pose association semantics.
 public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
   case protocolVersion1 // = 1
+  case protocolVersion2 // = 2
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -44,6 +46,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     switch rawValue {
     case 0: self = .unspecified
     case 1: self = .protocolVersion1
+    case 2: self = .protocolVersion2
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -52,6 +55,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     switch self {
     case .unspecified: return 0
     case .protocolVersion1: return 1
+    case .protocolVersion2: return 2
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -60,6 +64,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
   public static let allCases: [IphoneRerun_V1_ProtocolVersion] = [
     .unspecified,
     .protocolVersion1,
+    .protocolVersion2,
   ]
 
 }
@@ -344,7 +349,7 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
 nonisolated extension IphoneRerun_V1_ProtocolVersion: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0")
 }
 
 nonisolated extension IphoneRerun_V1_NodeState: SwiftProtobuf._ProtoNameProviding {

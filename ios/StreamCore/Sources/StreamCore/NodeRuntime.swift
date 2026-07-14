@@ -479,20 +479,17 @@ public actor NodeRuntime<Transport: ClientTransport> {
         queue: BoundedSampleQueue<IphoneRerun_V1_PoseSample>
     ) {
         poseTask?.cancel()
-        poseTask = Task {
-            let coordinator = IphoneRerun_V1_CoordinatorService.Client(wrapping: client)
-            do {
-                _ = try await coordinator.streamPoses { writer in
-                    while let sample = await queue.next() {
-                        if Task.isCancelled { return }
-                        self.metrics.withLock { $0.poseLastSequence = sample.identity.sequence }
-                        try await writer.write(sample)
-                    }
-                }
-            } catch {
-                if self.streaming && !self.stopping { self.videoFailed(error) }
+        poseTask = startSender(
+            client: client,
+            queue: queue,
+            stream: { coordinator, producer in
+                _ = try await coordinator.streamPoses(requestProducer: producer)
+            },
+            prepareSample: { sample in
+                self.metrics.withLock { $0.poseLastSequence = sample.identity.sequence }
+                return (sample, {})
             }
-        }
+        )
     }
 
     private func startVideoSender(
@@ -500,31 +497,53 @@ public actor NodeRuntime<Transport: ClientTransport> {
         queue: BoundedSampleQueue<IphoneRerun_V1_VideoSample>
     ) {
         videoTask?.cancel()
-        videoTask = Task {
+        videoTask = startSender(
+            client: client,
+            queue: queue,
+            stream: { coordinator, producer in
+                _ = try await coordinator.streamVideo(requestProducer: producer)
+            },
+            prepareSample: { queued in
+                var sample = queued
+                let now = NodeClock.nowNanoseconds()
+                sample.sendTimestampNs = max(now, sample.identity.sourceTimestampNs)
+                let latency = max(0, sample.sendTimestampNs - sample.identity.sourceTimestampNs)
+                self.metrics.withLock { metrics in
+                    metrics.lastSequence = sample.identity.sequence
+                    metrics.lastCaptureToSendNs = latency
+                }
+                return (sample, { self.metrics.withLock { $0.samplesSent += 1 } })
+            }
+        )
+    }
+
+    private func startSender<Sample: Sendable>(
+        client: GRPCClient<Transport>,
+        queue: BoundedSampleQueue<Sample>,
+        stream: @escaping @Sendable (
+            IphoneRerun_V1_CoordinatorService.Client<Transport>,
+            @escaping @Sendable (RPCWriter<Sample>) async throws -> Void
+        ) async throws -> Void,
+        prepareSample: @escaping @Sendable (Sample) -> (Sample, @Sendable () -> Void)
+    ) -> Task<Void, Never> {
+        Task {
             let coordinator = IphoneRerun_V1_CoordinatorService.Client(wrapping: client)
             do {
-                _ = try await coordinator.streamVideo { writer in
+                try await stream(coordinator) { writer in
                     while let queued = await queue.next() {
                         if Task.isCancelled { return }
-                        var sample = queued
-                        let now = NodeClock.nowNanoseconds()
-                        sample.sendTimestampNs = max(now, sample.identity.sourceTimestampNs)
-                        let latency = max(0, sample.sendTimestampNs - sample.identity.sourceTimestampNs)
-                        self.metrics.withLock { metrics in
-                            metrics.lastSequence = sample.identity.sequence
-                            metrics.lastCaptureToSendNs = latency
-                        }
+                        let (sample, didWrite) = prepareSample(queued)
                         try await writer.write(sample)
-                        self.metrics.withLock { $0.samplesSent += 1 }
+                        didWrite()
                     }
                 }
             } catch {
-                if self.streaming && !self.stopping { self.videoFailed(error) }
+                if self.streaming && !self.stopping { self.senderFailed(error) }
             }
         }
     }
 
-    private func videoFailed(_ error: Error) {
+    private func senderFailed(_ error: Error) {
         metrics.withLock { $0.lastError = String(describing: error) }
         connectionRunner?.cancel()
     }

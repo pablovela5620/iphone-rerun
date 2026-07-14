@@ -185,12 +185,12 @@ def test_late_join_replays_world_and_latest_pinhole() -> None:
     assert recording.times == [("video", 0.0)]
 
 
-def test_trajectory_is_capped_to_the_latest_positions() -> None:
-    """Long sessions retain only the configured recent camera path."""
+def test_trajectory_is_capped_and_relogged_every_sixth_pose() -> None:
+    """Trajectory strips are bounded and emitted on the first and sixth poses."""
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger(trajectory_capacity=3)
-    for capture_id in range(1, 6):
+    for capture_id in range(1, 14):
         coordinate: float = float(capture_id)
         logger.log_frame(
             AssociatedFrame(
@@ -208,8 +208,9 @@ def test_trajectory_is_capped_to_the_latest_positions() -> None:
         for path, archetype, _static in recording.logs
         if path == "world/trajectory"
     ]
+    assert len(trajectory_logs) == 3
     assert trajectory_logs[-1].strips.as_arrow_array().to_pylist() == [
-        [[3.0, 4.0, 5.0], [4.0, 5.0, 6.0], [5.0, 6.0, 7.0]]
+        [[10.0, 11.0, 12.0], [11.0, 12.0, 13.0], [12.0, 13.0, 14.0]]
     ]
 
 

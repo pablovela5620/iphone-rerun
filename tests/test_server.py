@@ -208,6 +208,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.node_id == "phone-1"
+    assert coordinator.camera == "rear"
 
 
 @pytest.mark.anyio
@@ -431,6 +432,12 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
     assert events[-1].intrinsics_fx_fy_cx_cy == (1500.0, 1500.0, 960.0, 540.0)
     assert events[-1].resolution_wh == (1920, 1080)
     health = coordinator.health
+    assert health.stream_epoch == 0
+    assert health.last_sequence == 0
+    assert health.sample_count == 0
+    assert health.keyframe_count == 0
+    assert health.last_sample_monotonic is None
+    assert health.approx_rate_hz == 0.0
     assert health.observed_drops == 1
     assert health.streams["pose/arkit"].sample_count == 2
     assert health.streams["pose/arkit"].last_sequence == 3

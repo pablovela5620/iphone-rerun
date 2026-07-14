@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 
 @dataclass(slots=True, frozen=True)
-class VideoSampleEvent:
-    """One accepted H.264 video sample, independent of protobuf types."""
+class SampleEventBase:
+    """Identity and coordinator receive fields shared by accepted samples."""
 
     node_id: str
     """Stable identifier of the sending sensor node."""
@@ -23,6 +23,14 @@ class VideoSampleEvent:
     """Capture time in the node clock domain."""
     clock_domain_id: str
     """Identifier of the node clock domain."""
+    receive_monotonic: float
+    """Coordinator monotonic time when the sample was received."""
+
+
+@dataclass(slots=True, frozen=True)
+class VideoSampleEvent(SampleEventBase):
+    """One accepted H.264 video sample, independent of protobuf types."""
+
     keyframe: bool
     """Whether the H.264 access unit is independently decodable."""
     codec_config_id: int
@@ -31,30 +39,12 @@ class VideoSampleEvent:
     """One complete Annex-B H.264 access unit."""
     send_timestamp_ns: int
     """Node-clock timestamp when the sample was handed to gRPC."""
-    receive_monotonic: float
-    """Coordinator monotonic time when the sample was received."""
 
 
 @dataclass(slots=True, frozen=True)
-class PoseSampleEvent:
+class PoseSampleEvent(SampleEventBase):
     """One accepted ARKit camera pose and calibration sample."""
 
-    node_id: str
-    """Stable identifier of the sending sensor node."""
-    stream_id: str
-    """Logical pose stream identifier within the node."""
-    session_id: str
-    """Coordinator process session stamped by the node."""
-    stream_epoch: int
-    """ARKit world-tracking run containing this sample."""
-    sequence: int
-    """Per-epoch pose sequence number starting at one."""
-    capture_id: int
-    """Capture identifier shared with video from the same ARFrame."""
-    source_timestamp_ns: int
-    """ARFrame capture time in the node clock domain."""
-    clock_domain_id: str
-    """Identifier of the node clock domain."""
     translation: tuple[float, float, float]
     """Camera position in the node-local ARKit world, in meters."""
     quaternion_xyzw: tuple[float, float, float, float]
@@ -63,8 +53,6 @@ class PoseSampleEvent:
     """Focal lengths and top-left-origin principal point, in pixels."""
     resolution_wh: tuple[int, int]
     """Native capture resolution as width and height."""
-    receive_monotonic: float
-    """Coordinator monotonic time when the sample was received."""
 
 
 @dataclass(slots=True, frozen=True)

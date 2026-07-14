@@ -13,6 +13,8 @@ from rerun.recording_stream import BinaryStream
 from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
 
 TRAJECTORY_CAPACITY: Final[int] = 2000
+# Rebuilding a growing LineStrips3D is O(n) per pose; at 30 Hz, log it at 5 Hz.
+TRAJECTORY_LOG_STRIDE: Final[int] = 6
 
 WorldKey: TypeAlias = tuple[str, int]
 CalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int]]
@@ -65,6 +67,8 @@ class VideoLogger:
     """Node and epoch whose positions form the active trajectory."""
     _trajectory: deque[tuple[float, float, float]] = field(init=False)
     """Bounded camera positions in the active node-local ARKit world."""
+    _trajectory_pose_count: int = 0
+    """Pose samples accumulated in the active trajectory world."""
 
     def __post_init__(self) -> None:
         """Initialize capacity-dependent trajectory storage."""
@@ -180,11 +184,18 @@ class VideoLogger:
         if self._trajectory_world != world_key:
             self._trajectory_world = world_key
             self._trajectory.clear()
+            self._trajectory_pose_count = 0
         self._trajectory.append(sample.translation)
-        self.recording.log(
-            "world/trajectory",
-            rr.LineStrips3D([list(self._trajectory)]),
+        self._trajectory_pose_count += 1
+        should_log_trajectory: bool = (
+            self._trajectory_pose_count == 1
+            or self._trajectory_pose_count % TRAJECTORY_LOG_STRIDE == 0
         )
+        if should_log_trajectory:
+            self.recording.log(
+                "world/trajectory",
+                rr.LineStrips3D([list(self._trajectory)]),
+            )
 
     def _log_pinhole(
         self,

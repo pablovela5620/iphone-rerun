@@ -30,6 +30,16 @@ HealthState: TypeAlias = Literal[
 ]
 
 
+def _rolling_rate(times: deque[float]) -> float:
+    """Return the event rate represented by a rolling timestamp window."""
+    if len(times) < 2:
+        return 0.0
+    elapsed: float = times[-1] - times[0]
+    if elapsed <= 0.0:
+        return 0.0
+    return (len(times) - 1) / elapsed
+
+
 @dataclass(slots=True)
 class StreamHealth:
     """Observable sequence and receive health for one logical stream."""
@@ -52,7 +62,11 @@ class StreamHealth:
 
 @dataclass(slots=True)
 class NodeHealth:
-    """Observable coordinator snapshot for the current or latest node."""
+    """Observable coordinator snapshot for the current or latest node.
+
+    Flat stream fields describe the video stream; ``streams`` contains
+    per-stream detail. Observed drops remain aggregated across all streams.
+    """
 
     state: HealthState = "disconnected"
     """Coordinator-derived lifecycle state."""
@@ -180,6 +194,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             ):
                 snapshot.state = "stalled"
         return snapshot
+
+    @property
+    def camera(self) -> str:
+        """Return the current capture source without building a snapshot."""
+        with self._health_lock:
+            return self._health.camera
 
     async def start(self) -> None:
         """Start accepting gRPC connections.
@@ -547,25 +567,19 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         keyframe: bool = False,
         capture_to_send_ns: int | None = None,
     ) -> None:
-        """Update shared rolling and aggregate health for an accepted sample."""
-        self._sample_times.append(receive_monotonic)
+        """Update per-stream health and video-only flat health fields."""
+        is_video: bool = identity.stream_id.startswith("video/")
+        if is_video:
+            self._sample_times.append(receive_monotonic)
         stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
         stream_times: deque[float] = self._stream_sample_times.setdefault(
             stream_key,
             deque(maxlen=ROLLING_SAMPLE_COUNT),
         )
         stream_times.append(receive_monotonic)
-        rate_hz: float = 0.0
-        if len(self._sample_times) > 1:
-            elapsed: float = self._sample_times[-1] - self._sample_times[0]
-            if elapsed > 0.0:
-                rate_hz = (len(self._sample_times) - 1) / elapsed
-        stream_rate_hz: float = 0.0
-        if len(stream_times) > 1:
-            stream_elapsed: float = stream_times[-1] - stream_times[0]
-            if stream_elapsed > 0.0:
-                stream_rate_hz = (len(stream_times) - 1) / stream_elapsed
-        if capture_to_send_ns is not None:
+        rate_hz: float = _rolling_rate(self._sample_times)
+        stream_rate_hz: float = _rolling_rate(stream_times)
+        if is_video and capture_to_send_ns is not None:
             capture_to_send_ms: float = capture_to_send_ns / 1_000_000.0
             if len(self._capture_to_send_ms) == ROLLING_SAMPLE_COUNT:
                 self._capture_to_send_ms_sum -= self._capture_to_send_ms[0]
@@ -580,17 +594,20 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             stream_health.observed_drops += gap
             stream_health.last_sample_monotonic = receive_monotonic
             stream_health.approx_rate_hz = stream_rate_hz
-            self._health.stream_epoch = identity.stream_epoch
-            self._health.last_sequence = identity.sequence
-            self._health.sample_count += 1
-            self._health.keyframe_count += int(keyframe)
-            self._health.last_sample_monotonic = receive_monotonic
-            self._health.approx_rate_hz = rate_hz
             self._health.observed_drops += gap
-            if capture_to_send_ns is not None:
-                self._health.last_capture_to_send_ns = capture_to_send_ns
-                self._health.capture_to_send_ms_mean = self._capture_to_send_ms_sum / len(self._capture_to_send_ms)
-                self._health.capture_to_send_ms_max = max(self._capture_to_send_ms)
+            if is_video:
+                self._health.stream_epoch = identity.stream_epoch
+                self._health.last_sequence = identity.sequence
+                self._health.sample_count += 1
+                self._health.keyframe_count += int(keyframe)
+                self._health.last_sample_monotonic = receive_monotonic
+                self._health.approx_rate_hz = rate_hz
+                if capture_to_send_ns is not None:
+                    self._health.last_capture_to_send_ns = capture_to_send_ns
+                    self._health.capture_to_send_ms_mean = (
+                        self._capture_to_send_ms_sum / len(self._capture_to_send_ms)
+                    )
+                    self._health.capture_to_send_ms_max = max(self._capture_to_send_ms)
 
     def _stream_health(
         self,

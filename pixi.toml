@@ -20,6 +20,11 @@ test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" } }
 soak = "python scripts/soak.py"
 codegen = "python scripts/codegen.py"
 codegen-check = "python scripts/codegen.py --check"
+codegen-check-python = "python scripts/codegen.py --check --skip-swift"
+# Portable CI entry points (CI steps stay `pixi run <task>`): every
+# platform runs `check`; macOS additionally runs `check-macos`.
+check = { depends-on = ["codegen-check-python", "test"] }
+check-macos = { depends-on = ["test", "swift-test", "codegen-check"] }
 
 [tasks.ios-build]
 cmd = "xcodegen generate && xcodebuild -project iPhoneRerun.xcodeproj -scheme iPhoneRerun -destination id=$(python ../scripts/select_device.py) -derivedDataPath build/dd -allowProvisioningUpdates build"

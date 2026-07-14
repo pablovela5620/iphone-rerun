@@ -166,7 +166,7 @@ def main() -> None:
     """Start the coordinator runtime and launch the web UI."""
     runtime: CoordinatorRuntime = CoordinatorRuntime()
     app: gr.Blocks = build_app(runtime)
-    server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7861"))
+    server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
     app.launch(
         server_name="0.0.0.0",
         server_port=server_port,

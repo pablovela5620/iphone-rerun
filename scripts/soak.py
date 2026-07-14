@@ -93,7 +93,7 @@ def wait_for_streaming(minimum_new_samples: int = 60) -> Status:
 
 def restart_coordinator() -> None:
     """Kill the coordinator process and start a fresh one."""
-    subprocess.run("lsof -nP -ti :7861 | xargs kill", shell=True, check=False)
+    subprocess.run("lsof -nP -ti :7860 | xargs kill", shell=True, check=False)
     time.sleep(3.0)
     subprocess.Popen(
         "nohup pixi run app > /tmp/coordinator.log 2>&1 &",

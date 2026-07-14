@@ -868,6 +868,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     confidenceQueue.finish()
                     let message = String(describing: error)
                     metrics.withLock { $0.lastError = message }
+                    await recorderIngress?.close()
                     await recorder?.finish()
                     recorder = nil
                     recorderIngress = nil
@@ -895,6 +896,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sendAck(commandID: command.commandID, state: .streaming)
         case .stop:
             await stopStreamingIfNeeded(countDiscardedAsDrops: true)
+            await recorderIngress?.close()
             await recorder?.finish()
             if let recorder { try? await transfer(recorder: recorder, client: client) }
             recorder = nil

@@ -93,6 +93,39 @@ private func sample(
     #expect(manifest.errors.contains { $0.kind == "interrupted_partial" })
 }
 
+@Test func ingressRecordsRapidMultiStreamSubmissionsInOrder() async throws {
+    let root = try temporaryDirectory()
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: "ordered", nodeID: "node", clockID: "clock"
+    )
+    try await recorder.start()
+    let ingress = RecorderIngress(recorder: recorder)
+    let streams = ["video", "pose", "imu"]
+    for sequence in UInt64(1)...400 {
+        for stream in streams {
+            #expect(ingress.submit(RecordedSample(
+                streamID: stream, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+                sessionID: "session-1", epoch: 1, sequence: sequence,
+                isVideo: stream == "video", keyframe: stream == "video" && sequence == 1,
+                data: Data(repeating: 0xAB, count: 2_000), ingestTimeNs: sequence
+            )))
+        }
+    }
+    await ingress.close()
+    await recorder.finish()
+
+    let manifest = await recorder.currentManifest()
+    #expect(manifest.complete)
+    #expect(manifest.errors.isEmpty)
+    let channels = Dictionary(grouping: manifest.segments.flatMap(\.channels), by: \.streamID)
+    for stream in streams {
+        let stats = try #require(channels[stream])
+        #expect(stats.map(\.count).reduce(0, +) == 400)
+        #expect(stats.first?.sequenceRange.first == 1)
+        #expect(stats.last?.sequenceRange.last == 400)
+    }
+}
+
 @Test func intakeOverflowLatchesFailureAndRecordsExactGap() async throws {
     let root = try temporaryDirectory()
     let recorder = try RecorderActor(

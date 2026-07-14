@@ -9,8 +9,6 @@ cursor-centered axes, side panels collapsed.
 import rerun as rr
 import rerun.blueprint as rrb
 
-SPIN_SPEED: float = 0.25
-"""Slow orbit around the look target (replay only)."""
 IMU_WINDOW_SECONDS: float = 5.0
 """Half-width of the cursor-centered IMU plot window."""
 
@@ -29,11 +27,9 @@ def _camera_views(node_id: str, camera: str) -> rrb.ContainerLike:
     if camera == "arkit-rgb":
         pinhole: str = f"{node_id}/world/camera/pinhole"
         return rrb.Horizontal(
-            rrb.Spatial3DView(
-                name="world",
-                origin=f"{node_id}/world",
-                eye_controls=rrb.archetypes.EyeControls3D(spin_speed=SPIN_SPEED),
-            ),
+            # No eye override: the viewer's default framing keeps the camera
+            # frustum and trajectory in view wherever the phone wanders.
+            rrb.Spatial3DView(name="world", origin=f"{node_id}/world"),
             rrb.Spatial2DView(name="camera", origin=pinhole, contents=["$origin/video"]),
             rrb.Vertical(
                 rrb.Spatial2DView(name="depth (synthetic)", origin=pinhole, contents=["$origin/depth"]),

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from _thread import LockType
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -71,6 +72,8 @@ class ServiceAdvertiser:
     """Supervisor thread for unexpected child exits."""
     _disabled: bool = field(default=False)
     """Whether explicit synthetic/CI mode disabled registration."""
+    _lock: LockType = field(default_factory=threading.Lock, init=False, repr=False)
+    """Guards stop, process, monitor, and disabled lifecycle state."""
 
     def register(self) -> str:
         """Start and supervise mDNS registration.
@@ -82,49 +85,69 @@ class ServiceAdvertiser:
             RuntimeError: If registration exits immediately or tooling is absent.
         """
         if os.environ.get(NO_ADVERTISE_ENV) == "1":
-            self._disabled = True
+            with self._lock:
+                self._disabled = True
             print("mDNS advertising DISABLED (synthetic/CI mode)", flush=True)
             return local_ip_address()
         command: list[str] = registration_command(self.port)
         sweep_pattern: str = " ".join(command[:-1])
         subprocess.run(["pkill", "-f", sweep_pattern], check=False, capture_output=True)
-        self._stopped = False
-        self._disabled = False
+        with self._lock:
+            self._stopped = False
+            self._disabled = False
         self._spawn()
         time.sleep(0.2)
-        process: subprocess.Popen[bytes] | None = self._process
+        with self._lock:
+            process: subprocess.Popen[bytes] | None = self._process
         if process is not None and process.poll() is not None:
             exit_code: int = process.returncode
-            self._process = None
+            with self._lock:
+                if self._process is process:
+                    self._process = None
             raise RuntimeError(f"mDNS registration exited immediately with code {exit_code}")
-        self._monitor = threading.Thread(
+        monitor: threading.Thread = threading.Thread(
             target=self._monitor_forever,
             name="iphone-rerun-mdns",
             daemon=True,
         )
-        self._monitor.start()
+        with self._lock:
+            self._monitor = monitor
+        monitor.start()
         return local_ip_address()
 
     def _spawn(self) -> None:
         """Launch the platform registration child."""
-        self._process = subprocess.Popen(
+        process: subprocess.Popen[bytes] = subprocess.Popen(
             registration_command(self.port),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        with self._lock:
+            stopped: bool = self._stopped
+            if not stopped:
+                self._process = process
+        if stopped:
+            process.terminate()
+            process.wait(timeout=5.0)
 
     def _monitor_forever(self) -> None:
         """Respawn registration after unexpected child exits."""
         while True:
-            process: subprocess.Popen[bytes] | None = self._process
-            if process is None or self._stopped:
+            with self._lock:
+                process: subprocess.Popen[bytes] | None = self._process
+                stopped: bool = self._stopped
+            if process is None or stopped:
                 return
             exit_code: int = process.wait()
-            if self._stopped:
+            with self._lock:
+                stopped = self._stopped
+            if stopped:
                 return
             print(f"mDNS registration exited with code {exit_code}; re-registering", flush=True)
             time.sleep(RESPAWN_DELAY_SECONDS)
-            if self._stopped:
+            with self._lock:
+                stopped = self._stopped
+            if stopped:
                 return
             try:
                 self._spawn()
@@ -133,8 +156,13 @@ class ServiceAdvertiser:
 
     def unregister(self) -> None:
         """Stop advertising and release the registration process."""
-        self._stopped = True
-        if self._process is not None:
-            self._process.terminate()
-            self._process.wait(timeout=5.0)
+        with self._lock:
+            self._stopped = True
+            process: subprocess.Popen[bytes] | None = self._process
             self._process = None
+            monitor: threading.Thread | None = self._monitor
+        if process is not None:
+            process.terminate()
+            process.wait(timeout=5.0)
+        if monitor is not None and monitor is not threading.current_thread():
+            monitor.join()

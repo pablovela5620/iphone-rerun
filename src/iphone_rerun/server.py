@@ -108,12 +108,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._health_lock: LockType = Lock()
         self._command_queue: asyncio.Queue[control_pb2.Command] | None = None
         self._connection_token: str | None = None
-        self._pending_commands: set[str] = set()
+        self._control_peer: str | None = None
+        self._pending_commands: dict[str, set[str]] = {}
         self._sample_times: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
         self._capture_to_send_ms: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
         self._capture_to_send_ms_sum: float = 0.0
         self._stale_session_logged: bool = False
         self._streaming_since_monotonic: float | None = None
+        self._highest_epochs: dict[tuple[str, str], int] = {}
+        self._last_sequences: dict[tuple[str, str, int], int] = {}
 
     @property
     def port(self) -> int:
@@ -204,12 +207,28 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             RuntimeError: If no node is connected.
         """
         command_queue: asyncio.Queue[control_pb2.Command] | None = self._command_queue
-        if command_queue is None:
+        connection_token: str | None = self._connection_token
+        if command_queue is None or connection_token is None:
             raise RuntimeError("no node is connected")
+        pending_commands: set[str] | None = self._pending_commands.get(connection_token)
+        if pending_commands is None:
+            raise RuntimeError("no node is connected")
+        return self._enqueue_command(command_type, command_queue, pending_commands)
+
+    @staticmethod
+    def _enqueue_command(
+        command_type: int,
+        command_queue: asyncio.Queue[control_pb2.Command],
+        pending_commands: set[str],
+    ) -> str:
+        """Put one command on a specific Control connection's queue."""
         command_id: str = uuid4().hex
-        command: control_pb2.Command = control_pb2.Command(command_id=command_id, type=command_type)
-        self._pending_commands.add(command_id)
-        await command_queue.put(command)
+        command: control_pb2.Command = control_pb2.Command(
+            command_id=command_id,
+            type=command_type,
+        )
+        pending_commands.add(command_id)
+        command_queue.put_nowait(command)
         return command_id
 
     async def Control(
@@ -236,8 +255,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
 
         connection_token: str = uuid4().hex
         command_queue: asyncio.Queue[control_pb2.Command] = asyncio.Queue()
+        pending_commands: set[str] = set()
         self._connection_token = connection_token
+        self._control_peer = context.peer()
         self._command_queue = command_queue
+        self._pending_commands[connection_token] = pending_commands
         with self._health_lock:
             self._health.state = "connected"
             self._health.node_id = hello.node_id
@@ -245,7 +267,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.camera = hello.camera
             self._health.last_error = ""
 
-        consumer_task: asyncio.Task[None] = asyncio.create_task(self._consume_control(request_iterator))
+        consumer_task: asyncio.Task[None] = asyncio.create_task(
+            self._consume_control(request_iterator, connection_token, pending_commands)
+        )
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
@@ -253,9 +277,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     session_id=self.session_id,
                 )
             )
-            if self.auto_start:
-                await self.start_capture()
+            if self.auto_start and self._connection_token == connection_token:
+                self._enqueue_command(
+                    control_pb2.COMMAND_TYPE_START,
+                    command_queue,
+                    pending_commands,
+                )
             while True:
+                if self._connection_token != connection_token:
+                    return
                 if consumer_task.done() and command_queue.empty():
                     await consumer_task
                     return
@@ -267,22 +297,29 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         finally:
             consumer_task.cancel()
             await asyncio.gather(consumer_task, return_exceptions=True)
+            self._pending_commands.pop(connection_token, None)
             if self._connection_token == connection_token:
                 self._connection_token = None
+                self._control_peer = None
                 self._command_queue = None
                 with self._health_lock:
                     self._health.state = "disconnected"
 
     async def _consume_control(
-        self, request_iterator: AsyncIterator[control_pb2.NodeMessage]
+        self,
+        request_iterator: AsyncIterator[control_pb2.NodeMessage],
+        connection_token: str,
+        pending_commands: set[str],
     ) -> None:
         """Consume acknowledgements and status updates for one Control RPC."""
         async for message in request_iterator:
+            if self._connection_token != connection_token:
+                return
             message_type: str | None = message.WhichOneof("msg")
             if message_type == "ack":
                 ack: control_pb2.CommandAck = message.ack
-                if ack.command_id in self._pending_commands:
-                    self._pending_commands.discard(ack.command_id)
+                if ack.command_id in pending_commands:
+                    pending_commands.discard(ack.command_id)
                     with self._health_lock:
                         self._health.last_ack_state = ack.applied_state
                         self._health.last_error = ack.error
@@ -315,10 +352,19 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> video_pb2.VideoStreamSummary:
         """Accept one ordered client-streaming video RPC."""
+        active_peer: str | None = self._control_peer
+        if active_peer is None or context.peer() != active_peer:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "video RPC must share the active Control connection",
+            )
         received_count: int = 0
-        last_sequences: dict[tuple[str, str, int], int] = {}
-        highest_epochs: dict[tuple[str, str], int] = {}
         async for sample in request_iterator:
+            if context.peer() != self._control_peer:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "video RPC no longer shares the active Control connection",
+                )
             identity: common_pb2.SampleIdentity = sample.identity
             if identity.session_id != self.session_id:
                 with self._health_lock:
@@ -334,14 +380,24 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     )
                 continue
             stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
-            previous_epoch: int | None = highest_epochs.get(stream_key)
+            previous_epoch: int | None = self._highest_epochs.get(stream_key)
             if previous_epoch is not None and identity.stream_epoch < previous_epoch:
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream epoch regressed within connection")
-            highest_epochs[stream_key] = identity.stream_epoch
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream epoch regressed")
+            if previous_epoch is None or identity.stream_epoch > previous_epoch:
+                self._highest_epochs[stream_key] = identity.stream_epoch
+                self._last_sequences = {
+                    key: sequence
+                    for key, sequence in self._last_sequences.items()
+                    if key[:2] != stream_key
+                }
             sequence_key: tuple[str, str, int] = (*stream_key, identity.stream_epoch)
-            previous_sequence: int = last_sequences.get(sequence_key, 0)
+            previous_sequence: int = self._last_sequences.get(sequence_key, 0)
+            if identity.sequence <= previous_sequence:
+                with self._health_lock:
+                    self._health.observed_drops += 1
+                continue
             gap: int = max(0, identity.sequence - previous_sequence - 1)
-            last_sequences[sequence_key] = max(previous_sequence, identity.sequence)
+            self._last_sequences[sequence_key] = identity.sequence
             receive_monotonic: float = time.monotonic()
             event: VideoSampleEvent = VideoSampleEvent(
                 node_id=identity.node_id,

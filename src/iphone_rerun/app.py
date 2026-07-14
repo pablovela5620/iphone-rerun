@@ -86,6 +86,8 @@ class CoordinatorRuntime:
     ) -> None:
         """Start the coordinator services and background workers."""
         self.logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun")
+        self._stop_event: threading.Event = threading.Event()
+        self._worker_threads: list[threading.Thread] = []
         self._latency_lock: LockType = threading.Lock()
         self._pending_receive_times: deque[float] = deque()
         self._receive_to_viewer_ms: deque[float] = deque(maxlen=LATENCY_WINDOW)
@@ -114,16 +116,19 @@ class CoordinatorRuntime:
         )
         self.logger.log_status("Waiting for a V1 sensor node")
         self.fanout: ChunkFanout = ChunkFanout()
-        threading.Thread(
+        drain_thread: threading.Thread = threading.Thread(
             target=self._drain_forever,
             name="iphone-rerun-drain",
             daemon=True,
-        ).start()
-        threading.Thread(
+        )
+        status_thread: threading.Thread = threading.Thread(
             target=self._write_status_forever,
             name="iphone-rerun-status",
             daemon=True,
-        ).start()
+        )
+        self._worker_threads.extend((drain_thread, status_thread))
+        drain_thread.start()
+        status_thread.start()
 
     def _run_event_loop(self) -> None:
         """Run the coordinator asyncio loop for the process lifetime."""
@@ -143,10 +148,10 @@ class CoordinatorRuntime:
         the time from the oldest accepted sample since the preceding drain to
         the moment that drain's bytes are handed to viewer queues.
         """
-        while True:
+        while not self._stop_event.is_set():
             chunk: bytes = self.logger.drain()
             if not chunk:
-                time.sleep(0.05)
+                self._stop_event.wait(0.05)
                 continue
             now: float = time.monotonic()
             with self._latency_lock:
@@ -202,9 +207,29 @@ class CoordinatorRuntime:
 
     def _write_status_forever(self) -> None:
         """Rewrite the machine-readable status file once per second."""
-        while True:
+        while not self._stop_event.is_set():
             STATUS_FILE.write_text(json.dumps(self.current_status_payload()))
-            time.sleep(1.0)
+            self._stop_event.wait(1.0)
+
+    def close(self) -> None:
+        """Release discovery, gRPC, event-loop, and worker resources."""
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+        try:
+            self.advertiser.unregister()
+        finally:
+            try:
+                stop_future: Future[None] = asyncio.run_coroutine_threadsafe(
+                    self.server.stop(),
+                    self.loop,
+                )
+                stop_future.result(timeout=10.0)
+            finally:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+                self.thread.join(timeout=10.0)
+                for worker_thread in self._worker_threads:
+                    worker_thread.join(timeout=2.0)
 
 
 def _set_watching(active: bool) -> "tuple[gr.Button, gr.Button]":
@@ -259,10 +284,17 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
 
 def main() -> None:
     """Start the process runtime and launch the web UI."""
-    runtime: CoordinatorRuntime = CoordinatorRuntime()
-    app: gr.Blocks = build_app(runtime)
-    server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
-    app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)
+    runtime: CoordinatorRuntime | None = None
+    try:
+        runtime = CoordinatorRuntime()
+        app: gr.Blocks = build_app(runtime)
+        server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
+        app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if runtime is not None:
+            runtime.close()
 
 
 if __name__ == "__main__":

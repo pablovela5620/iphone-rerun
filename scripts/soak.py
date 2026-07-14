@@ -6,6 +6,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, TypeAlias
 
 import tyro
 
@@ -14,6 +15,7 @@ from select_device import resolve_udid
 
 APP_BUNDLE: str = os.environ.get("APP_BUNDLE", "com.emve.iPhoneRerun")
 RECOVERY_TIMEOUT_SECONDS: float = 120.0
+CycleKind: TypeAlias = Literal["coordinator-restart", "app-relaunch"]
 
 
 @dataclass(slots=True)
@@ -129,6 +131,20 @@ def relaunch_phone_app(udid: str) -> None:
     )
 
 
+def validate_recovery(kind: CycleKind, before: Status, after: Status) -> None:
+    """Assert that a recovery cycle advanced its expected identity.
+
+    Args:
+        kind: Recovery action that was performed.
+        before: Last streaming status before the action.
+        after: Recovered streaming status after the action.
+    """
+    if kind == "app-relaunch" and after.stream_epoch == before.stream_epoch:
+        raise AssertionError("app-relaunch epoch did not change")
+    if kind == "coordinator-restart" and after.session_id == before.session_id:
+        raise AssertionError("coordinator-restart session id did not change")
+
+
 def main(cycles: int = 6) -> None:
     """Run alternating coordinator-restart and app-relaunch cycles."""
     udid: str = resolve_udid()
@@ -136,7 +152,8 @@ def main(cycles: int = 6) -> None:
     status: Status = wait_for_streaming()
     print(f"soak: baseline streaming, node={status.node_id}, epoch={status.stream_epoch}")
     for cycle in range(1, cycles + 1):
-        kind: str = "coordinator-restart" if cycle % 2 == 1 else "app-relaunch"
+        kind: CycleKind = "coordinator-restart" if cycle % 2 == 1 else "app-relaunch"
+        before: Status = status
         started: float = time.monotonic()
         print(f"soak: cycle {cycle}/{cycles} [{kind}]", flush=True)
         if kind == "coordinator-restart":
@@ -144,6 +161,7 @@ def main(cycles: int = 6) -> None:
         else:
             relaunch_phone_app(udid)
         status = wait_for_streaming()
+        validate_recovery(kind, before, status)
         print(
             f"soak: recovered in {time.monotonic() - started:.1f}s "
             f"(session={status.session_id} epoch={status.stream_epoch} samples={status.sample_count})",

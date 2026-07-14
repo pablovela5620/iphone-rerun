@@ -13,6 +13,7 @@ from iphone_rerun.association import FrameAssociator
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
 from iphone_rerun.server import AppliedStreamHealth, CoordinatorServer, StreamHealth
 from iphone_rerun.samples import (
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
@@ -28,6 +29,7 @@ from iphone_rerun.streams import (
     VIDEO_WIDE,
 )
 from iphone_rerun.v1 import (
+    calibration_pb2,
     capability_pb2,
     common_pb2,
     control_pb2,
@@ -54,6 +56,7 @@ class PeerContext:
 async def live_control(
     stub: service_pb2_grpc.CoordinatorServiceStub,
     video_stream_id: str = VIDEO_ULTRAWIDE,
+    video_stream_ids: tuple[str, ...] | None = None,
 ) -> AsyncIterator[None]:
     """Keep one valid Control RPC alive for an RPC test."""
     finished: asyncio.Event = asyncio.Event()
@@ -74,7 +77,7 @@ async def live_control(
                     streams=[
                         capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
                         for stream_id in (
-                            video_stream_id, POSE_ARKIT, IMU_MOTION,
+                            *(video_stream_ids or (video_stream_id,)), POSE_ARKIT, IMU_MOTION,
                             DEPTH_ARKIT, CONFIDENCE_ARKIT,
                         )
                     ]
@@ -274,6 +277,69 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     assert coordinator.health.recording.recording_id == "recording-1"
     assert coordinator.health.recording.active is True
     assert coordinator.health.recording.segment_index == 7
+
+
+@pytest.mark.anyio
+async def test_calibration_control_message_updates_health_and_sink(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A valid rig report reaches typed health and the calibration sink."""
+    events: list[CalibrationEvent] = []
+    coordinator._on_calibration = events.append
+    call: Any = coordinator_stub.Control()
+    await call.write(control_pb2.NodeMessage(hello=control_pb2.NodeHello(
+        protocol_version=control_pb2.PROTOCOL_VERSION_5,
+        node_id="phone-1",
+        camera="rear-dual",
+        capabilities=capability_pb2.NodeCapabilities(streams=[
+            capability_pb2.StreamCapability(stream_id=VIDEO_WIDE, supported=True),
+            capability_pb2.StreamCapability(stream_id=VIDEO_ULTRAWIDE, supported=True),
+        ]),
+    )))
+    assert (await call.read()).WhichOneof("msg") == "welcome"
+    assert (await call.read()).WhichOneof("msg") == "command"
+    transform: tuple[float, ...] = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        -0.014, 0.0, 0.0, 1.0,
+    )
+    await call.write(control_pb2.NodeMessage(calibration=calibration_pb2.CalibrationReport(
+        node_id="phone-1",
+        session_id=coordinator.session_id,
+        stream_epoch=3,
+        cameras=[calibration_pb2.CameraCalibration(
+            stream_id=VIDEO_ULTRAWIDE,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=494.3, fy=494.0, cx=640.0, cy=360.0, width=1280, height=720,
+            ),
+            parent_stream_id=VIDEO_WIDE,
+            parent_from_camera=transform,
+            calibration_id=7,
+        )],
+    )))
+    await asyncio.sleep(0.01)
+
+    health = coordinator.health
+    calibration = health.calibrations[VIDEO_ULTRAWIDE]
+    assert calibration.intrinsics_fx_fy_cx_cy == pytest.approx((494.3, 494.0, 640.0, 360.0))
+    assert calibration.resolution_wh == (1280, 720)
+    assert calibration.parent_stream_id == VIDEO_WIDE
+    assert calibration.parent_from_camera == pytest.approx(transform)
+    assert calibration.calibration_id == 7
+    assert len(events) == 1
+    event: CalibrationEvent = events[0]
+    assert event.node_id == "phone-1"
+    assert event.session_id == coordinator.session_id
+    assert event.stream_epoch == 3
+    assert event.stream_id == VIDEO_ULTRAWIDE
+    assert event.intrinsics_fx_fy_cx_cy == pytest.approx((494.3, 494.0, 640.0, 360.0))
+    assert event.resolution_wh == (1280, 720)
+    assert event.parent_stream_id == VIDEO_WIDE
+    assert event.parent_from_camera == pytest.approx(transform)
+    assert event.calibration_id == 7
+    await call.done_writing()
 
 
 @pytest.mark.anyio
@@ -580,6 +646,30 @@ async def test_video_acceptance_follows_advertised_stream_id(
     async with live_control(coordinator_stub, video_stream_id=VIDEO_WIDE):
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
     assert summary.received_count == 1
+    assert coordinator.health.observed_drops == 1
+
+
+@pytest.mark.anyio
+async def test_dual_video_acceptance_allows_every_advertised_supported_stream(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A dual hello accepts both cameras and drops an unadvertised third id."""
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, sequence=1, stream_id=VIDEO_WIDE)
+        yield video_sample(coordinator.session_id, sequence=1, stream_id=VIDEO_ULTRAWIDE)
+        yield video_sample(coordinator.session_id, sequence=1, stream_id="video/telephoto")
+
+    async with live_control(
+        coordinator_stub,
+        video_stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+    ):
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+
+    assert summary.received_count == 2
+    assert coordinator.health.streams[VIDEO_WIDE].sample_count == 1
+    assert coordinator.health.streams[VIDEO_ULTRAWIDE].sample_count == 1
     assert coordinator.health.observed_drops == 1
 
 

@@ -4,23 +4,44 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeAlias
+from typing import TypeAlias, TypedDict
 
 from google.protobuf.message import DecodeError, Message
 from mcap.reader import make_reader
+from mcap.summary import Summary
 
 from iphone_rerun.samples import (
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
     PoseSampleEvent,
     VideoSampleEvent,
 )
-from iphone_rerun.v1 import depth_pb2, imu_pb2, pose_pb2, video_pb2
+from iphone_rerun.v1 import calibration_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 MasterEvent: TypeAlias = (
-    VideoSampleEvent | PoseSampleEvent | ImuSampleEvent | DepthSampleEvent | ConfidenceSampleEvent
+    VideoSampleEvent
+    | PoseSampleEvent
+    | ImuSampleEvent
+    | DepthSampleEvent
+    | ConfidenceSampleEvent
+    | CalibrationEvent
 )
+
+
+class SampleCommon(TypedDict):
+    """Typed constructor fields shared by identity-bearing master events."""
+
+    node_id: str
+    stream_id: str
+    session_id: str
+    stream_epoch: int
+    sequence: int
+    capture_id: int
+    source_timestamp_ns: int
+    clock_domain_id: str
+    receive_monotonic: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +52,8 @@ class DecodedRecord:
     """Decoded domain event, or None for malformed protobuf bytes."""
     corrupt_stream_id: str | None
     """Expected stream for malformed bytes, or None for a decoded event."""
+    master_stream_id: str
+    """Authoritative MCAP channel topic carrying this record."""
 
 
 MESSAGE_CLASSES: dict[str, type[Message]] = {
@@ -39,6 +62,7 @@ MESSAGE_CLASSES: dict[str, type[Message]] = {
     imu_pb2.ImuSample.DESCRIPTOR.full_name: imu_pb2.ImuSample,
     depth_pb2.DepthSample.DESCRIPTOR.full_name: depth_pb2.DepthSample,
     depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: depth_pb2.ConfidenceSample,
+    calibration_pb2.CameraCalibration.DESCRIPTOR.full_name: calibration_pb2.CameraCalibration,
 }
 """Supported master payload bindings by protobuf full name."""
 
@@ -59,8 +83,26 @@ def domain_event(message: Message) -> MasterEvent | None:
     generated: Message | None = _generated_message(message)
     if generated is None:
         return None
+    if isinstance(generated, calibration_pb2.CameraCalibration):
+        intrinsics: pose_pb2.CameraIntrinsics = generated.intrinsics
+        return CalibrationEvent(
+            node_id="",
+            session_id="",
+            stream_epoch=0,
+            stream_id=generated.stream_id,
+            intrinsics_fx_fy_cx_cy=(
+                intrinsics.fx,
+                intrinsics.fy,
+                intrinsics.cx,
+                intrinsics.cy,
+            ),
+            resolution_wh=(intrinsics.width, intrinsics.height),
+            parent_stream_id=generated.parent_stream_id,
+            parent_from_camera=tuple(generated.parent_from_camera),
+            calibration_id=generated.calibration_id,
+        )
     identity = generated.identity
-    common: dict[str, object] = {
+    common: SampleCommon = {
         "node_id": identity.node_id,
         "stream_id": identity.stream_id,
         "session_id": identity.session_id,
@@ -140,11 +182,19 @@ def iter_segment_records(
                 # which stays attributable even when the payload bytes do not
                 # parse (and both video/wide and video/ultrawide share the
                 # VideoSample schema, so the schema alone cannot say which).
-                yield DecodedRecord(event=None, corrupt_stream_id=channel.topic)
+                yield DecodedRecord(
+                    event=None,
+                    corrupt_stream_id=channel.topic,
+                    master_stream_id=channel.topic,
+                )
                 continue
             event: MasterEvent | None = domain_event(protobuf)
             if event is not None:
-                yield DecodedRecord(event=event, corrupt_stream_id=None)
+                yield DecodedRecord(
+                    event=event,
+                    corrupt_stream_id=None,
+                    master_stream_id=channel.topic,
+                )
 
 
 def iter_segment_events(
@@ -173,3 +223,12 @@ def accepted_segment_paths(root: Path, recording_id: str) -> list[Path]:
             )
         ]
     return sorted(paths)
+
+
+def segment_topics(path: Path) -> frozenset[str]:
+    """Return channel topics from an MCAP summary without decoding payloads."""
+    with path.open("rb") as source:
+        summary: Summary | None = make_reader(source).get_summary()
+    if summary is None:
+        return frozenset()
+    return frozenset(channel.topic for channel in summary.channels.values())

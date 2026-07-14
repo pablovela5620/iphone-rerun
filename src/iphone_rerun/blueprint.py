@@ -37,8 +37,14 @@ def _camera_views(node_id: str, camera: str) -> rrb.ContainerLike:
             ),
             column_shares=[2.0, 1.6, 1.0],
         )
+    if camera == "rear-dual":
+        return rrb.Horizontal(
+            rrb.Spatial2DView(name="wide", origin=f"video/{node_id}/wide"),
+            rrb.Spatial2DView(name="ultrawide", origin=f"video/{node_id}/ultrawide"),
+            column_shares=[1.0, 1.0],
+        )
     return rrb.Horizontal(
-        rrb.Spatial2DView(name="camera", origin=f"video/{node_id}"),
+        rrb.Spatial2DView(name="camera", origin=f"video/{node_id}/ultrawide"),
         rrb.Vertical(
             rrb.Spatial2DView(name="depth (synthetic)", origin=f"depth/{node_id}"),
             rrb.Spatial2DView(name="confidence (synthetic)", origin=f"confidence/{node_id}"),

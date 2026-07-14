@@ -15,6 +15,7 @@ from rerun.recording_stream import BinaryStream
 from iphone_rerun.blueprint import make_node_blueprint
 from iphone_rerun.samples import (
     AssociatedFrame,
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
@@ -213,6 +214,8 @@ class VideoLogger:
     """Latest normalized logged time for each node."""
     _confidence_annotations_logged: set[str] = field(default_factory=set)
     """Confidence entity paths with static low/medium/high annotations."""
+    _calibrations_by_stream: dict[tuple[str, str], CalibrationEvent] = field(default_factory=dict)
+    """Latest static camera calibration for late-joining viewers."""
 
     def __post_init__(self) -> None:
         """Initialize capacity-dependent trajectory storage."""
@@ -251,10 +254,11 @@ class VideoLogger:
 
     def log_video(self, sample: VideoSampleEvent, *, camera: str) -> None:
         """Log one video sample immediately to its node-and-mode entity."""
+        stream_camera: str = sample.stream_id.removeprefix("video/")
         entity_path: str = (
             f"{sample.node_id}/world/camera/pinhole/video"
             if camera == "arkit-rgb"
-            else f"video/{sample.node_id}"
+            else f"video/{sample.node_id}/{stream_camera}"
         )
         with self._lock:
             relative_seconds: float = self._set_time(sample)
@@ -270,6 +274,62 @@ class VideoLogger:
                     pinhole=snapshot.pinhole,
                     trajectory=snapshot.trajectory,
                 )
+
+    def on_calibration(self, calibration: CalibrationEvent) -> None:
+        """Log one static pinhole and optional fixed camera-rig transform."""
+        with self._lock:
+            self._calibrations_by_stream[(calibration.node_id, calibration.stream_id)] = calibration
+            self._log_stream_calibration(calibration)
+
+    def _log_stream_calibration(self, calibration: CalibrationEvent) -> None:
+        """Map epoch calibration to one sibling video entity.
+
+        The camera entities remain siblings (``video/<node>/<camera>``) so
+        their 2D views have stable, simple origins. Rerun's explicit
+        ``parent_frame``/``child_frame`` transform graph connects the child
+        entity to its sibling parent without nesting either entity path.
+        ``parent_from_camera`` is logged as ``ParentFromChild`` verbatim.
+        """
+        camera: str = calibration.stream_id.removeprefix("video/")
+        entity_path: str = f"video/{calibration.node_id}/{camera}"
+        fx: float = calibration.intrinsics_fx_fy_cx_cy[0]
+        fy: float = calibration.intrinsics_fx_fy_cx_cy[1]
+        cx: float = calibration.intrinsics_fx_fy_cx_cy[2]
+        cy: float = calibration.intrinsics_fx_fy_cx_cy[3]
+        width: int = calibration.resolution_wh[0]
+        height: int = calibration.resolution_wh[1]
+        self.recording.log(
+            entity_path,
+            rr.Pinhole(
+                image_from_camera=[
+                    [fx, 0.0, cx],
+                    [0.0, fy, cy],
+                    [0.0, 0.0, 1.0],
+                ],
+                resolution=[width, height],
+                camera_xyz=rr.ViewCoordinates.RUB,
+                image_plane_distance=0.3,
+            ),
+            static=True,
+        )
+        if calibration.parent_stream_id and len(calibration.parent_from_camera) == 16:
+            parent_camera: str = calibration.parent_stream_id.removeprefix("video/")
+            parent_path: str = f"video/{calibration.node_id}/{parent_camera}"
+            matrix_4x4: np.ndarray = np.asarray(
+                calibration.parent_from_camera,
+                dtype=np.float32,
+            ).reshape((4, 4), order="F")
+            self.recording.log(
+                entity_path,
+                rr.Transform3D(
+                    translation=matrix_4x4[:3, 3],
+                    mat3x3=matrix_4x4[:3, :3],
+                    relation=rr.TransformRelation.ParentFromChild,
+                    parent_frame=parent_path,
+                    child_frame=entity_path,
+                ),
+                static=True,
+            )
 
     def log_pose(self, sample: PoseSampleEvent) -> None:
         """Log one pose sample immediately at its own source timestamp."""
@@ -531,6 +591,8 @@ class VideoLogger:
                 fx, fy, cx, cy, width, height = snapshot.pinhole
                 self._log_pinhole(prefix, fx, fy, cx, cy, width, height)
                 self._log_trajectory(prefix, snapshot.trajectory)
+            for calibration in self._calibrations_by_stream.values():
+                self._log_stream_calibration(calibration)
 
     def drain(self) -> bytes:
         """Read currently buffered RRD bytes without blocking.

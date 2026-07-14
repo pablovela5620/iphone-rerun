@@ -9,6 +9,7 @@ import rerun as rr
 from iphone_rerun.rerun_stream import DisposableEventQueue, LoggingEnvelope, VideoLogger
 from iphone_rerun.samples import (
     AssociatedFrame,
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
@@ -230,6 +231,54 @@ def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
         logged["synthetic-cam/world/camera/pinhole/video"][0],
         rr.VideoStream,
     )
+
+
+def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None:
+    """Dual cameras keep sibling paths while explicit frames connect the rig."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    transform: tuple[float, ...] = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        -0.014, 0.0, 0.0, 1.0,
+    )
+    logger.on_calibration(CalibrationEvent(
+        node_id="synthetic-cam",
+        session_id="session",
+        stream_epoch=1,
+        stream_id=VIDEO_ULTRAWIDE,
+        intrinsics_fx_fy_cx_cy=(494.3, 494.0, 640.0, 360.0),
+        resolution_wh=(1280, 720),
+        parent_stream_id="video/wide",
+        parent_from_camera=transform,
+        calibration_id=1,
+    ))
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=0.5,
+    )
+    logger.log_video(
+        event(encoded[0], epoch=1, timestamp_ns=10_000_000_000),
+        camera="rear-dual",
+    )
+
+    ultrawide_logs: list[tuple[Any, bool]] = [
+        (archetype, static)
+        for path, archetype, static in recording.logs
+        if path == "video/synthetic-cam/ultrawide"
+    ]
+    assert any(isinstance(archetype, rr.Pinhole) and static for archetype, static in ultrawide_logs)
+    rig_transform: rr.Transform3D = next(
+        archetype for archetype, _static in ultrawide_logs if isinstance(archetype, rr.Transform3D)
+    )
+    assert rig_transform.translation.as_arrow_array().to_pylist()[0] == pytest.approx(
+        [-0.014, 0.0, 0.0]
+    )
+    assert rig_transform.relation.as_arrow_array().to_pylist() == [
+        rr.TransformRelation.ParentFromChild.value
+    ]
+    assert any(isinstance(archetype, rr.VideoStream) for archetype, _static in ultrawide_logs)
 
 
 def test_subpixel_autofocus_jitter_does_not_relog_pinhole() -> None:

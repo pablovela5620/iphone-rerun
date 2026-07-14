@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import StreamCore
 import Synchronization
 
 enum CaptureEncoderError: Error {
@@ -22,12 +23,16 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 
     private let queue = DispatchQueue(label: "com.emve.iphonererun.capture")
     private let callbacks = Mutex(Callbacks())
+    private let codecConfigIDs: CodecConfigIDAllocator
     private var session: AVCaptureSession?
     private var encoder: H264Encoder?
     private var capturedCount = 0
     private var encodedCount = 0
-    private var nextCodecConfigID: UInt32 = 0
     private var generation: UInt64 = 0
+
+    init(codecConfigIDs: CodecConfigIDAllocator) {
+        self.codecConfigIDs = codecConfigIDs
+    }
 
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
@@ -106,14 +111,13 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
         device.unlockForConfiguration()
 
-        nextCodecConfigID &+= 1
-        if nextCodecConfigID == 0 { nextCodecConfigID = 1 }
+        let codecConfigID = codecConfigIDs.allocate()
         let encoder = try H264Encoder(
             width: 1_280,
             height: 720,
             averageBitRate: 4_000_000,
             generation: generation,
-            codecConfigID: nextCodecConfigID,
+            codecConfigID: codecConfigID,
             callbackQueue: queue
         )
         self.session = session

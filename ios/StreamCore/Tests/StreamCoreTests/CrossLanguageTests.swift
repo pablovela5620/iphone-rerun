@@ -38,7 +38,7 @@ private func canonicalVideoSample() -> IphoneRerun_V1_VideoSample {
 
 private func canonicalNodeHello() -> IphoneRerun_V1_NodeMessage {
     var hello = IphoneRerun_V1_NodeHello()
-    hello.protocolVersion = .protocolVersion1
+    hello.protocolVersion = .protocolVersion2
     hello.nodeID = "node-α"
     hello.model = "iPhone13,1"
     hello.camera = "rear-ultra-wide"
@@ -106,7 +106,7 @@ private func fixtureData(_ name: String) throws -> Data {
         Issue.record("expected hello oneof, got \(String(describing: decoded.msg))")
         return
     }
-    #expect(hello.protocolVersion == .protocolVersion1)
+    #expect(hello.protocolVersion == .protocolVersion2)
     #expect(hello.nodeID == "node-α")
     #expect(hello.model == "iPhone13,1")
     #expect(hello.camera == "rear-ultra-wide")

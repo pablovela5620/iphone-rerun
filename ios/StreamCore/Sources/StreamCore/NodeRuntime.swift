@@ -355,7 +355,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let pair = AsyncStream<IphoneRerun_V1_NodeMessage>.makeStream()
         controlContinuation = pair.continuation
         var hello = IphoneRerun_V1_NodeHello()
-        hello.protocolVersion = .protocolVersion1
+        hello.protocolVersion = .protocolVersion2
         hello.nodeID = identity.nodeID
         hello.model = identity.model
         hello.camera = identity.camera
@@ -401,9 +401,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         switch message.msg {
         case .welcome(let welcome):
             guard !welcomed else { return }
-            guard welcome.protocolVersion == .protocolVersion1 else {
+            guard welcome.protocolVersion == .protocolVersion2 else {
                 throw NodeRuntimeError.versionMismatch(
-                    "protocol version mismatch: node=1 coordinator=\(welcome.protocolVersion.rawValue)"
+                    "protocol version mismatch: node=2 coordinator=\(welcome.protocolVersion.rawValue)"
                 )
             }
             welcomed = true
@@ -461,7 +461,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 }
                 streaming = true
                 startVideoSender(client: client, queue: queue)
-                startPoseSender(client: client, queue: poseQueue)
+                if identity.camera == "arkit-rgb" {
+                    startPoseSender(client: client, queue: poseQueue)
+                }
                 transition(to: .streaming)
             }
             sendAck(commandID: command.commandID, state: .streaming)
@@ -615,7 +617,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         status.state = streaming ? .streaming : .ready
         status.streamEpoch = epoch
         status.lastSequence = values.0
-        status.localDrops = currentDrops()
+        status.localDrops = currentDrops() + currentPoseDrops()
         status.lastCaptureToSendNs = values.1
         status.lastError = values.2
         var message = IphoneRerun_V1_NodeMessage()

@@ -58,11 +58,19 @@ final class StreamModel {
     private var discovery: DiscoveryClient?
     private var runtime: NetworkNodeRuntime?
     private var currentTarget: NodeTarget?
-    private let ultraWideSource = CaptureEncoder()
-    private let arkitSource = ARKitSource()
+    private let codecConfigIDs: CodecConfigIDAllocator
+    private let ultraWideSource: CaptureEncoder
+    private let arkitSource: ARKitSource
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
     private var sourceRetryPending = false
+
+    init() {
+        let codecConfigIDs = CodecConfigIDAllocator()
+        self.codecConfigIDs = codecConfigIDs
+        ultraWideSource = CaptureEncoder(codecConfigIDs: codecConfigIDs)
+        arkitSource = ARKitSource(codecConfigIDs: codecConfigIDs)
+    }
 
     func start() async {
         guard discovery == nil else { return }

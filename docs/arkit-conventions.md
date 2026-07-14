@@ -64,12 +64,17 @@ bounded queues, so dropping one can never mis-attach the other.
 
 ## Rerun mapping (coordinator)
 
-- `world` — `ViewCoordinates.RIGHT_HAND_Y_UP` (static).
-- `world/camera` — `Transform3D(translation, quaternion)` per pose sample.
-- `world/camera/pinhole` — `Pinhole(image_from_camera, resolution,
+- `{node_id}/world` — `ViewCoordinates.RIGHT_HAND_Y_UP` (static).
+- `{node_id}/world/camera` — `Transform3D(translation, quaternion)` per pose sample.
+- `{node_id}/world/camera/pinhole` — `Pinhole(image_from_camera, resolution,
   camera_xyz=RUB)`, deduped on rounded intrinsics; re-logged for late-join
   viewers.
-- `world/camera/pinhole/video` — the H.264 `VideoStream` for ARKit-mode
-  samples associated to a pose.
-- `world/trajectory` — accumulated camera translations (bounded history)
+- `{node_id}/world/camera/pinhole/video` — every H.264 `VideoStream` access
+  unit for ARKit mode, logged immediately without waiting for pose association.
+- `{node_id}/world/trajectory` — accumulated camera translations (bounded history)
   so the path is visible alongside the live frustum.
+
+Ultra-wide video remains at `video/{node_id}`. Late-join replay is complete
+and node-scoped: coordinates, latest transform, pinhole, and current trajectory
+are re-logged at that node's latest time. Switching away from ARKit clears the
+node's replay snapshot so stale calibration cannot leak into ultra-wide mode.

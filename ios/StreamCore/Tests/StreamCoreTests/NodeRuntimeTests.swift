@@ -47,7 +47,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
 
     init(
         sessionID: String = "session-1",
-        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion1,
+        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion2,
         failVideoRPC: Bool = false,
         failPoseRPC: Bool = false
     ) {
@@ -90,7 +90,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
         }
         try await eventually("hello received") { await self.hellos() > 0 }
 
-        guard protocolVersion == .protocolVersion1 else {
+        guard protocolVersion == .protocolVersion2 else {
             reader.cancel()
             throw RPCError(code: .failedPrecondition, message: "protocol version mismatch")
         }
@@ -226,7 +226,7 @@ private actor InProcessClientFactory {
     let hello = await service.messages().compactMap { message -> IphoneRerun_V1_NodeHello? in
         if case .hello(let hello)? = message.msg { hello } else { nil }
     }.first
-    #expect(hello?.protocolVersion == .protocolVersion1)
+    #expect(hello?.protocolVersion == .protocolVersion2)
     #expect(hello?.nodeID == "node-1")
 
     service.send(.start, id: "start-1")
@@ -257,7 +257,7 @@ private actor InProcessClientFactory {
 
 @Test func versionMismatchSurfacesVisibleError() async throws {
     let transport = InProcessTransport()
-    let service = MockCoordinator(protocolVersion: .UNRECOGNIZED(2))
+    let service = MockCoordinator(protocolVersion: .UNRECOGNIZED(99))
     let server = GRPCServer(transport: transport.server, services: [service])
     let serverTask = Task { try await server.serve() }
     let runtime = NodeRuntime(
@@ -361,6 +361,7 @@ private actor InProcessClientFactory {
         identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "arkit-rgb"),
         videoCapacity: 5,
         poseCapacity: 2,
+        statusInterval: .milliseconds(25),
         epochStore: InMemoryEpochStore(),
         callbacks: NodeRuntimeCallbacks(onStartCapture: { startAction.call() }),
         transportFactory: { transport.client }
@@ -390,11 +391,23 @@ private actor InProcessClientFactory {
     #expect(await service.poses().map(\.identity.sequence) == [4, 5])
     #expect(await runtime.snapshot().drops == 0)
     #expect(await runtime.snapshot().poseDrops == 3)
+    try await eventually("aggregate pose drops in status") {
+        await service.messages().contains { $0.status.localDrops == 3 }
+    }
 
     service.endControl()
     await runtime.stop()
     server.beginGracefulShutdown()
     _ = await serverTask.result
+}
+
+@Test func codecConfigIDsAreMonotonicAcrossSharedConsumers() {
+    let allocator = CodecConfigIDAllocator()
+    let otherSourceReference = allocator
+
+    #expect(allocator.allocate() == 1)
+    #expect(otherSourceReference.allocate() == 2)
+    #expect(allocator.allocate() == 3)
 }
 
 @Test func videoQueueDropsDoNotDropPoses() async throws {
@@ -797,6 +810,9 @@ private actor InProcessClientFactory {
         pose: testPose(),
         intrinsics: testIntrinsics()
     )
+    try await eventually("failed pose RPC starts") {
+        await firstService.poseRPCCounts().starts == 1
+    }
     try await eventually("failed pose stream stops capture") { counts.stops == 1 }
     try await eventually("runtime reconnects") { await secondService.hellos() == 1 }
     try await eventually("second ready") { await runtime.snapshot().state == .ready }
@@ -815,7 +831,7 @@ private actor InProcessClientFactory {
     _ = await secondServerTask.result
 }
 
-@Test func stopAcknowledgesAfterBothSendersAndCaptureHaveStopped() async throws {
+@Test func ultrawideNeverStartsPoseRPCAndStopsAfterVideoSender() async throws {
     let transport = InProcessTransport()
     let service = MockCoordinator()
     let server = GRPCServer(transport: transport.server, services: [service])
@@ -826,19 +842,19 @@ private actor InProcessClientFactory {
         epochStore: InMemoryEpochStore(),
         callbacks: NodeRuntimeCallbacks(onStopCapture: {
             let videoEnded = await service.videoRPCCounts().ends == 1
-            let poseEnded = await service.poseRPCCounts().ends == 1
-            observation.record(senderEnded: videoEnded && poseEnded)
+            let poseNeverStarted = await service.poseRPCCounts().starts == 0
+            observation.record(senderEnded: videoEnded && poseNeverStarted)
         }),
         transportFactory: { transport.client }
     )
     await runtime.start()
     try await eventually("ready") { await runtime.snapshot().state == .ready }
     service.send(.start, id: "start")
-    try await eventually("both RPCs active") {
+    try await eventually("video RPC active") {
         let videoStarted = await service.videoRPCCounts().starts == 1
-        let poseStarted = await service.poseRPCCounts().starts == 1
-        return videoStarted && poseStarted
+        return videoStarted
     }
+    #expect(await service.poseRPCCounts().starts == 0)
 
     service.send(.stop, id: "stop")
     try await eventually("stop ack") {

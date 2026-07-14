@@ -52,7 +52,7 @@ def canonical_node_hello() -> control_pb2.NodeMessage:
     """
     return control_pb2.NodeMessage(
         hello=control_pb2.NodeHello(
-            protocol_version=control_pb2.PROTOCOL_VERSION_1,
+            protocol_version=control_pb2.PROTOCOL_VERSION_2,
             node_id="node-α",
             model="iPhone13,1",
             camera="rear-ultra-wide",

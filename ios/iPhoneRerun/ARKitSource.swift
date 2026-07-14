@@ -22,12 +22,16 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.emve.iphonererun.arkit")
     private let callbacks = Mutex(Callbacks())
+    private let codecConfigIDs: CodecConfigIDAllocator
     private var session: ARSession?
     private var encoder: H264Encoder?
     private var capturedCount = 0
     private var encodedCount = 0
-    private var nextCodecConfigID: UInt32 = 0
     private var generation: UInt64 = 0
+
+    init(codecConfigIDs: CodecConfigIDAllocator) {
+        self.codecConfigIDs = codecConfigIDs
+    }
 
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
@@ -66,6 +70,8 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     private func startLocked() throws {
         guard session == nil else { return }
+        encoder?.invalidate()
+        encoder = nil
         guard ARWorldTrackingConfiguration.isSupported else {
             let message = "ARKit world tracking unsupported on this device"
             callbacks.withLock { $0.error }?(message)
@@ -110,11 +116,11 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard session === self.session else { return }
         let pixelBuffer = frame.capturedImage
         if encoder == nil {
             do {
-                nextCodecConfigID &+= 1
-                if nextCodecConfigID == 0 { nextCodecConfigID = 1 }
+                let codecConfigID = codecConfigIDs.allocate()
                 let width = CVPixelBufferGetWidth(pixelBuffer)
                 let height = CVPixelBufferGetHeight(pixelBuffer)
                 encoder = try H264Encoder(
@@ -122,7 +128,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
                     height: Int32(height),
                     averageBitRate: Int(Double(width * height) * 30 * 0.15),
                     generation: generation,
-                    codecConfigID: nextCodecConfigID,
+                    codecConfigID: codecConfigID,
                     callbackQueue: queue
                 )
             } catch {
@@ -163,14 +169,17 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        guard session === self.session else { return }
         failLocked("session failed: \(error)")
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        guard session === self.session else { return }
         appLog.info("arkit: session interrupted")
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
+        guard session === self.session else { return }
         // ARKit resumes its existing configuration and coordinate frame. If
         // that recovery fails, didFailWithError drives the full source retry.
         appLog.info("arkit: session interruption ended; awaiting resumed frames")

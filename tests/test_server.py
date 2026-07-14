@@ -9,6 +9,7 @@ from typing import Any
 import grpc
 import pytest
 
+from iphone_rerun.association import FrameAssociator
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
 from iphone_rerun.v1 import (
@@ -41,7 +42,7 @@ async def live_control(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -64,6 +65,7 @@ def video_sample(
     sequence: int = 1,
     epoch: int = 1,
     keyframe: bool = False,
+    capture_id: int | None = None,
 ) -> video_pb2.VideoSample:
     """Build one complete protobuf sample for transport tests."""
     return video_pb2.VideoSample(
@@ -73,7 +75,7 @@ def video_sample(
             session_id=session_id,
             stream_epoch=epoch,
             sequence=sequence,
-            capture_id=sequence,
+            capture_id=sequence if capture_id is None else capture_id,
             source_timestamp_ns=1_000_000_000 + sequence,
             clock_domain_id="test-clock",
         ),
@@ -88,6 +90,7 @@ def pose_sample(
     session_id: str,
     sequence: int = 1,
     epoch: int = 1,
+    capture_id: int | None = None,
 ) -> pose_pb2.PoseSample:
     """Build one complete ARKit pose sample for transport tests."""
     return pose_pb2.PoseSample(
@@ -97,7 +100,7 @@ def pose_sample(
             session_id=session_id,
             stream_epoch=epoch,
             sequence=sequence,
-            capture_id=sequence,
+            capture_id=sequence if capture_id is None else capture_id,
             source_timestamp_ns=1_000_000_000 + sequence,
             clock_domain_id="test-clock",
         ),
@@ -192,7 +195,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -204,7 +207,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
-    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_1
+    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_2
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.node_id == "phone-1"
@@ -231,7 +234,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
                     node_id=node_id,
                 )
             )
@@ -309,7 +312,7 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id=node_id,
             )
         )
@@ -346,7 +349,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id="phone-1",
             )
         )
@@ -377,7 +380,7 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "99" in raised.value.details()
-    assert str(control_pb2.PROTOCOL_VERSION_1) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_2) in raised.value.details()
 
 
 @pytest.mark.anyio
@@ -549,6 +552,71 @@ async def test_zero_and_duplicate_sequences_are_dropped_and_counted(
     assert summary.received_count == 2
     assert [event.sequence for event in events] == [1, 2]
     assert coordinator.health.observed_drops == 2
+
+
+@pytest.mark.anyio
+async def test_capture_ids_must_be_nonzero_and_increase_per_stream_epoch(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Invalid capture ids are dropped and counted like bad sequences."""
+    videos: list[VideoSampleEvent] = []
+    poses: list[PoseSampleEvent] = []
+    coordinator._on_sample = videos.append
+    coordinator._on_pose = poses.append
+
+    async def video_samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, sequence=1, capture_id=0)
+        yield video_sample(coordinator.session_id, sequence=2, capture_id=5)
+        yield video_sample(coordinator.session_id, sequence=3, capture_id=5)
+
+    async def pose_samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id, sequence=1, capture_id=7)
+        yield pose_sample(coordinator.session_id, sequence=2, capture_id=6)
+
+    async with live_control(coordinator_stub):
+        video_summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
+            video_samples()
+        )
+        pose_summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            pose_samples()
+        )
+
+    assert video_summary.received_count == 1
+    assert pose_summary.received_count == 1
+    assert [event.capture_id for event in videos] == [5]
+    assert [event.capture_id for event in poses] == [7]
+    assert coordinator.health.observed_drops == 3
+
+
+def test_association_accounting_reaches_node_health() -> None:
+    """Verification counters are visible without controlling sample logging."""
+    coordinator: CoordinatorServer = CoordinatorServer()
+    associator: FrameAssociator = FrameAssociator(max_pending=1)
+    associator.add_video(
+        VideoSampleEvent(
+            node_id="phone-1",
+            stream_id="video/arkit",
+            session_id="session",
+            stream_epoch=1,
+            sequence=1,
+            capture_id=1,
+            source_timestamp_ns=1,
+            clock_domain_id="clock",
+            receive_monotonic=1.0,
+            keyframe=True,
+            codec_config_id=1,
+            payload=b"frame",
+            send_timestamp_ns=2,
+        )
+    )
+
+    coordinator.record_association_stats(associator.snapshot())
+
+    health = coordinator.health
+    assert health.association_matches == 0
+    assert health.association_video_orphans == 1
+    assert health.association_pose_orphans == 0
 
 
 @pytest.mark.anyio

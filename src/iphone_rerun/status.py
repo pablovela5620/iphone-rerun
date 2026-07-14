@@ -8,7 +8,11 @@ import serde
 @serde.serde
 @dataclass(frozen=True, slots=True)
 class StreamStatus:
-    """Status-file snapshot for one logical stream."""
+    """Status-file snapshot for one logical stream.
+
+    Local drops are absent because protocol V2 reports only the node-wide
+    video-plus-pose aggregate in ``CoordinatorStatus.local_drops``.
+    """
 
     last_sequence: int
     """Most recent accepted sequence."""
@@ -67,3 +71,13 @@ class CoordinatorStatus:
     """Unix time at which the status snapshot was written."""
     streams: dict[str, StreamStatus]
     """Per-logical-stream receive and sequence health."""
+    association_matches: int = 0
+    """Exact ARKit video/pose capture-key matches."""
+    association_video_orphans: int = 0
+    """Currently pending ARKit videos without pose."""
+    association_pose_orphans: int = 0
+    """Currently pending ARKit poses without video."""
+    association_video_evictions: int = 0
+    """Video orphans evicted from bounded verification state."""
+    association_pose_evictions: int = 0
+    """Pose orphans evicted from bounded verification state."""

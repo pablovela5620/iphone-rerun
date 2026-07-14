@@ -74,7 +74,7 @@ def test_swift_encoded_node_hello_decodes_to_canonical_values() -> None:
     message: control_pb2.NodeMessage = control_pb2.NodeMessage()
     message.ParseFromString(load_fixture("node_hello.swift.binpb"))
     assert message.WhichOneof("msg") == "hello"
-    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_1
+    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_2
     assert message.hello.node_id == "node-α"
     assert message.hello.model == "iPhone13,1"
     assert message.hello.camera == "rear-ultra-wide"

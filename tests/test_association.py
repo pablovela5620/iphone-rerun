@@ -1,7 +1,9 @@
-"""Behavioral tests for capture-id video/pose association."""
+"""Behavioral tests for capture-id association accounting."""
+
+from dataclasses import replace
 
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
 
 
 def video_event(
@@ -52,116 +54,60 @@ def pose_event(
     )
 
 
-def test_same_capture_associates_after_video_pose_delay() -> None:
-    """Only the exact delayed pose completes a pending video capture."""
-    emitted: list[AssociatedFrame] = []
-    associator: FrameAssociator = FrameAssociator(on_frame=emitted.append)
-    video: VideoSampleEvent = video_event(capture_id=7)
-    pose: PoseSampleEvent = pose_event(capture_id=7)
+def test_delayed_and_reordered_samples_update_accounting_only() -> None:
+    """Exact keys match while unmatched samples remain visible as orphans."""
+    associator: FrameAssociator = FrameAssociator()
 
-    associator.add_video(video, expects_pose=True)
-    assert emitted == []
-    associator.add_pose(pose)
+    associator.add_video(video_event(capture_id=7))
+    assert associator.orphan_video_count == 1
+    associator.add_pose(pose_event(capture_id=7))
+    associator.add_pose(pose_event(capture_id=8))
+    associator.add_video(video_event(capture_id=8))
 
-    assert emitted == [AssociatedFrame(video=video, pose=pose)]
-
-
-def test_pose_before_video_associates_after_reordering() -> None:
-    """Transport reordering does not change capture-id association."""
-    emitted: list[AssociatedFrame] = []
-    associator: FrameAssociator = FrameAssociator(on_frame=emitted.append)
-    video: VideoSampleEvent = video_event(capture_id=8)
-    pose: PoseSampleEvent = pose_event(capture_id=8)
-
-    associator.add_pose(pose)
-    assert emitted == []
-    associator.add_video(video, expects_pose=True)
-
-    assert emitted == [AssociatedFrame(video=video, pose=pose)]
+    assert associator.matched_count == 2
+    assert associator.orphan_video_count == 0
+    assert associator.orphan_pose_count == 0
 
 
-def test_pose_without_video_is_emitted_when_pending_capacity_evicts_it() -> None:
-    """A dropped RGB side cannot stop pose-only trajectory advancement."""
-    emitted: list[AssociatedFrame] = []
-    associator: FrameAssociator = FrameAssociator(
-        on_frame=emitted.append,
-        max_pending=2,
-    )
-    oldest: PoseSampleEvent = pose_event(capture_id=1)
+def test_pending_capacity_counts_evicted_orphans() -> None:
+    """Bounded accounting exposes video and pose evictions independently."""
+    associator: FrameAssociator = FrameAssociator(max_pending=1)
 
-    associator.add_pose(oldest)
-    associator.add_pose(pose_event(capture_id=2))
+    associator.add_video(video_event(capture_id=1))
+    associator.add_video(video_event(capture_id=2))
     associator.add_pose(pose_event(capture_id=3))
+    associator.add_pose(pose_event(capture_id=4))
 
-    assert emitted == [AssociatedFrame(video=None, pose=oldest)]
-    assert associator.evicted_pose_count == 1
-
-
-def test_video_without_pose_is_emitted_when_pending_capacity_evicts_it() -> None:
-    """A dropped pose side eventually logs its RGB sample alone."""
-    emitted: list[AssociatedFrame] = []
-    associator: FrameAssociator = FrameAssociator(
-        on_frame=emitted.append,
-        max_pending=2,
-    )
-    oldest: VideoSampleEvent = video_event(capture_id=1)
-
-    associator.add_video(oldest, expects_pose=True)
-    associator.add_video(video_event(capture_id=2), expects_pose=True)
-    associator.add_video(video_event(capture_id=3), expects_pose=True)
-
-    assert emitted == [AssociatedFrame(video=oldest, pose=None)]
     assert associator.evicted_video_count == 1
+    assert associator.evicted_pose_count == 1
+    assert associator.orphan_video_count == 1
+    assert associator.orphan_pose_count == 1
 
 
-def test_equal_capture_ids_from_different_epochs_never_associate() -> None:
-    """ARKit world resets remain isolated even when capture ids repeat."""
-    emitted: list[AssociatedFrame] = []
-    associator: FrameAssociator = FrameAssociator(
-        on_frame=emitted.append,
-        max_pending=1,
-    )
-    epoch_one_video: VideoSampleEvent = video_event(epoch=1, capture_id=9)
-    epoch_two_pose: PoseSampleEvent = pose_event(epoch=2, capture_id=9)
+def test_duplicate_key_is_counted_without_overwriting_original() -> None:
+    """A repeated side cannot replace the sample associated by a later peer."""
+    associator: FrameAssociator = FrameAssociator()
+    original: VideoSampleEvent = video_event(capture_id=9)
+    duplicate: VideoSampleEvent = replace(original, payload=b"wrong-frame")
 
-    associator.add_video(epoch_one_video, expects_pose=True)
-    associator.add_pose(epoch_two_pose)
-    associator.add_video(video_event(epoch=3, capture_id=10), expects_pose=True)
-    associator.add_pose(pose_event(epoch=3, capture_id=11))
+    associator.add_video(original)
+    associator.add_video(duplicate)
+    associator.add_pose(pose_event(capture_id=9))
 
-    assert AssociatedFrame(video=epoch_one_video, pose=None) in emitted
-    assert AssociatedFrame(video=None, pose=epoch_two_pose) in emitted
-    assert all(frame.video is None or frame.pose is None for frame in emitted[:2])
+    assert associator.duplicate_video_count == 1
+    assert associator.matched_count == 1
+    assert associator.last_match is not None
+    assert associator.last_match.video is original
 
 
-def test_equal_capture_ids_from_different_nodes_never_associate() -> None:
-    """Node-local world frames and captures stay isolated."""
-    emitted: list[AssociatedFrame] = []
-    associator: FrameAssociator = FrameAssociator(
-        on_frame=emitted.append,
-        max_pending=1,
-    )
-    first_video: VideoSampleEvent = video_event(node_id="phone-1", capture_id=4)
-    second_pose: PoseSampleEvent = pose_event(node_id="phone-2", capture_id=4)
+def test_nodes_and_epochs_never_cross_associate() -> None:
+    """Node-local world resets isolate equal capture ids."""
+    associator: FrameAssociator = FrameAssociator()
 
-    associator.add_video(first_video, expects_pose=True)
-    associator.add_pose(second_pose)
-    associator.add_video(
-        video_event(node_id="phone-3", capture_id=5),
-        expects_pose=True,
-    )
-    associator.add_pose(pose_event(node_id="phone-3", capture_id=6))
+    associator.add_video(video_event(node_id="phone-1", epoch=1, capture_id=4))
+    associator.add_pose(pose_event(node_id="phone-2", epoch=1, capture_id=4))
+    associator.add_pose(pose_event(node_id="phone-1", epoch=2, capture_id=4))
 
-    assert AssociatedFrame(video=first_video, pose=None) in emitted
-    assert AssociatedFrame(video=None, pose=second_pose) in emitted
-
-
-def test_video_from_non_arkit_mode_passes_through_immediately() -> None:
-    """Ultrawide capture does not wait for pose association."""
-    emitted: list[AssociatedFrame] = []
-    associator: FrameAssociator = FrameAssociator(on_frame=emitted.append)
-    video: VideoSampleEvent = video_event()
-
-    associator.add_video(video, expects_pose=False)
-
-    assert emitted == [AssociatedFrame(video=video, pose=None)]
+    assert associator.matched_count == 0
+    assert associator.orphan_video_count == 1
+    assert associator.orphan_pose_count == 2

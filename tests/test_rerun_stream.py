@@ -117,10 +117,10 @@ def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
     logged: dict[str, tuple[Any, bool]] = {
         path: (archetype, static) for path, archetype, static in recording.logs
     }
-    world: rr.ViewCoordinates = logged["world"][0]
-    transform: rr.Transform3D = logged["world/camera"][0]
-    pinhole: rr.Pinhole = logged["world/camera/pinhole"][0]
-    assert logged["world"][1] is True
+    world: rr.ViewCoordinates = logged["synthetic-cam/world"][0]
+    transform: rr.Transform3D = logged["synthetic-cam/world/camera"][0]
+    pinhole: rr.Pinhole = logged["synthetic-cam/world/camera/pinhole"][0]
+    assert logged["synthetic-cam/world"][1] is True
     assert world.coordinates.tolist() == rr.ViewCoordinates.RIGHT_HAND_Y_UP.coordinates.tolist()
     assert transform.translation.as_arrow_array().to_pylist() == [[1.0, 2.0, 3.0]]
     assert transform.quaternion.as_arrow_array().to_pylist()[0] == pytest.approx(
@@ -134,7 +134,10 @@ def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
     assert pinhole.image_plane_distance.as_arrow_array().to_pylist() == pytest.approx(
         [0.3]
     )
-    assert isinstance(logged["world/camera/pinhole/video"][0], rr.VideoStream)
+    assert isinstance(
+        logged["synthetic-cam/world/camera/pinhole/video"][0],
+        rr.VideoStream,
+    )
 
 
 def test_subpixel_autofocus_jitter_does_not_relog_pinhole() -> None:
@@ -161,13 +164,44 @@ def test_subpixel_autofocus_jitter_does_not_relog_pinhole() -> None:
     )
 
     pinhole_logs: list[tuple[str, Any, bool]] = [
-        log for log in recording.logs if log[0] == "world/camera/pinhole"
+        log
+        for log in recording.logs
+        if log[0] == "synthetic-cam/world/camera/pinhole"
     ]
     assert len(pinhole_logs) == 1
 
 
-def test_late_join_replays_world_and_latest_pinhole() -> None:
-    """A viewer joining after calibration receives the required static state."""
+def test_dropped_pose_never_delays_or_reroutes_arkit_video() -> None:
+    """Every ARKit access unit logs immediately to one mode-stable entity."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160,
+        height=96,
+        fps=2,
+        duration_seconds=1.0,
+    )
+    first: VideoSampleEvent = event(encoded[0], epoch=1, timestamp_ns=10_000_000_000)
+    second: VideoSampleEvent = event(encoded[1], epoch=1, timestamp_ns=10_500_000_000)
+
+    logger.log_video(first, camera="arkit-rgb")
+    logger.log_pose(pose_event(capture_id=2, timestamp_ns=10_500_000_000))
+    logger.log_video(second, camera="arkit-rgb")
+
+    video_paths: list[str] = [
+        path
+        for path, archetype, _static in recording.logs
+        if isinstance(archetype, rr.VideoStream)
+    ]
+    assert video_paths == [
+        "synthetic-cam/world/camera/pinhole/video",
+        "synthetic-cam/world/camera/pinhole/video",
+    ]
+
+
+def test_late_join_replays_complete_node_snapshot_at_latest_time() -> None:
+    """A mid-ARKit viewer receives world, pose, calibration, and trajectory."""
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
@@ -178,11 +212,38 @@ def test_late_join_replays_world_and_latest_pinhole() -> None:
     logger.replay_static_state()
 
     assert [path for path, _archetype, _static in recording.logs] == [
-        "world",
-        "world/camera/pinhole",
+        "synthetic-cam/world",
+        "synthetic-cam/world/camera",
+        "synthetic-cam/world/camera/pinhole",
+        "synthetic-cam/world/trajectory",
     ]
     assert recording.logs[0][2] is True
     assert recording.times == [("video", 0.0)]
+
+
+def test_ultrawide_mode_clears_stale_arkit_replay() -> None:
+    """Late join after a mode switch never receives old ARKit calibration."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.log_pose(pose_event())
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160,
+        height=96,
+        fps=2,
+        duration_seconds=0.5,
+    )
+    logger.log_video(
+        event(encoded[0], epoch=2, timestamp_ns=11_000_000_000),
+        camera="rear-ultra-wide",
+    )
+    recording.logs.clear()
+    recording.times.clear()
+
+    logger.replay_static_state()
+
+    assert recording.logs == []
+    assert recording.times == []
 
 
 def test_trajectory_is_capped_and_relogged_every_sixth_pose() -> None:
@@ -206,7 +267,7 @@ def test_trajectory_is_capped_and_relogged_every_sixth_pose() -> None:
     trajectory_logs: list[rr.LineStrips3D] = [
         archetype
         for path, archetype, _static in recording.logs
-        if path == "world/trajectory"
+        if path == "synthetic-cam/world/trajectory"
     ]
     assert len(trajectory_logs) == 3
     assert trajectory_logs[-1].strips.as_arrow_array().to_pylist() == [

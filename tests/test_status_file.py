@@ -25,6 +25,11 @@ def test_status_schema_two_contains_truthful_health_and_latency() -> None:
         capture_to_send_ms_mean=3.5,
         capture_to_send_ms_max=7.0,
         last_error="",
+        association_matches=30,
+        association_video_orphans=2,
+        association_pose_orphans=1,
+        association_video_evictions=4,
+        association_pose_evictions=3,
         streams={
             "pose/arkit": StreamHealth(
                 last_sequence=41,
@@ -50,7 +55,9 @@ def test_status_schema_two_contains_truthful_health_and_latency() -> None:
         "approx_rate_hz", "local_drops", "observed_drops", "capture_to_send_ms_mean",
         "capture_to_send_ms_max", "receive_to_viewer_ms_mean",
         "receive_to_viewer_ms_max", "last_error", "auto_start", "written_at",
-        "streams",
+        "streams", "association_matches", "association_video_orphans",
+        "association_pose_orphans", "association_video_evictions",
+        "association_pose_evictions",
     }
     assert status.schema_version == STATUS_SCHEMA_VERSION
     assert status.state == "streaming"
@@ -58,6 +65,7 @@ def test_status_schema_two_contains_truthful_health_and_latency() -> None:
     assert status.receive_to_viewer_ms_mean == 10.0
     assert status.receive_to_viewer_ms_max == 15.0
     assert status.written_at == 123.0
+    assert status.association_matches == 30
     assert set(json.loads(serialized)["streams"]["pose/arkit"]) == {
         "last_sequence",
         "sample_count",

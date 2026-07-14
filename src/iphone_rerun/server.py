@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import grpc
 
+from iphone_rerun.association import AssociationStats
 from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
 from iphone_rerun.v1 import (
     common_pb2,
@@ -106,6 +107,16 @@ class NodeHealth:
     """Rolling maximum node capture-to-send latency in milliseconds."""
     streams: dict[str, StreamHealth] = field(default_factory=dict)
     """Per-logical-stream receive and sequence health."""
+    association_matches: int = 0
+    """Exact ARKit video/pose capture-key matches."""
+    association_video_orphans: int = 0
+    """Currently pending ARKit video samples without pose."""
+    association_pose_orphans: int = 0
+    """Currently pending ARKit pose samples without video."""
+    association_video_evictions: int = 0
+    """Video orphans evicted from bounded verification state."""
+    association_pose_evictions: int = 0
+    """Pose orphans evicted from bounded verification state."""
 
     def last_frame_age_seconds(self, now: float) -> float | None:
         """Return elapsed time since the latest accepted sample.
@@ -163,6 +174,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._streaming_since_monotonic: float | None = None
         self._highest_epochs: dict[tuple[str, str], int] = {}
         self._last_sequences: dict[tuple[str, str, int], int] = {}
+        self._last_capture_ids: dict[tuple[str, str, int], int] = {}
 
     @property
     def port(self) -> int:
@@ -200,6 +212,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Return the current capture source without building a snapshot."""
         with self._health_lock:
             return self._health.camera
+
+    def record_association_stats(self, stats: AssociationStats) -> None:
+        """Publish detached association verification counters to health."""
+        with self._health_lock:
+            self._health.association_matches = stats.matches
+            self._health.association_video_orphans = stats.video_orphans
+            self._health.association_pose_orphans = stats.pose_orphans
+            self._health.association_video_evictions = stats.video_evictions
+            self._health.association_pose_evictions = stats.pose_evictions
 
     async def start(self) -> None:
         """Start accepting gRPC connections.
@@ -302,10 +323,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
             return
         hello: control_pb2.NodeHello = first_message.hello
-        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_1:
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_2:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_1}",
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_2}",
             )
             return
 
@@ -329,7 +350,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
                     session_id=self.session_id,
                 )
             )
@@ -383,7 +404,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._apply_status(message.status)
 
     def _apply_status(self, status: control_pb2.NodeStatus) -> None:
-        """Apply one node-owned health update."""
+        """Apply one node-owned health update.
+
+        ``NodeStatus.local_drops`` is the node's aggregate video-plus-pose
+        queue loss. The current protocol has no per-stream local-drop fields,
+        so ``StreamHealth`` cannot attribute that aggregate to one stream.
+        """
         state_names: dict[int, HealthState] = {
             control_pb2.NODE_STATE_READY: "ready",
             control_pb2.NODE_STATE_STREAMING: "streaming",
@@ -548,6 +574,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 for key, sequence in self._last_sequences.items()
                 if key[:2] != stream_key
             }
+            self._last_capture_ids = {
+                key: capture_id
+                for key, capture_id in self._last_capture_ids.items()
+                if key[:2] != stream_key
+            }
         sequence_key: tuple[str, str, int] = (*stream_key, identity.stream_epoch)
         previous_sequence: int = self._last_sequences.get(sequence_key, 0)
         if identity.sequence <= previous_sequence:
@@ -557,6 +588,13 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             return None
         gap: int = max(0, identity.sequence - previous_sequence - 1)
         self._last_sequences[sequence_key] = identity.sequence
+        previous_capture_id: int = self._last_capture_ids.get(sequence_key, 0)
+        if identity.capture_id == 0 or identity.capture_id <= previous_capture_id:
+            with self._health_lock:
+                self._health.observed_drops += 1
+                self._stream_health(identity).observed_drops += 1
+            return None
+        self._last_capture_ids[sequence_key] = identity.capture_id
         return gap, time.monotonic()
 
     def _record_accepted_sample(

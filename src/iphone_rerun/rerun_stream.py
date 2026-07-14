@@ -20,6 +20,24 @@ WorldKey: TypeAlias = tuple[str, int]
 CalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int]]
 
 
+@dataclass(frozen=True, slots=True)
+class ReplaySnapshot:
+    """Complete late-join ARKit state for one node and epoch."""
+
+    epoch: int
+    """Capture epoch owning the node-local ARKit world."""
+    time_seconds: float
+    """Latest logged node time at which the snapshot must be replayed."""
+    translation: tuple[float, float, float]
+    """Latest camera translation in the node-local world."""
+    quaternion_xyzw: tuple[float, float, float, float]
+    """Latest camera rotation in xyzw order."""
+    pinhole: tuple[float, float, float, float, int, int]
+    """Latest exact fx, fy, cx, cy, width, and height."""
+    trajectory: tuple[tuple[float, float, float], ...]
+    """Current bounded camera trajectory strip."""
+
+
 @runtime_checkable
 class RecordingSink(Protocol):
     """Rerun recording operations used by the coordinator mapping."""
@@ -55,26 +73,29 @@ class VideoLogger:
     """Latest normalized video timeline position in seconds."""
     trajectory_capacity: int = TRAJECTORY_CAPACITY
     """Maximum camera positions retained in the visible trajectory."""
-    _world_logged: bool = False
-    """Whether the static right-handed Y-up world coordinates were logged."""
+    _world_logged_by_node: set[str] = field(default_factory=set)
+    """Nodes whose static right-handed Y-up coordinates were logged."""
     _last_calibration_by_world: dict[WorldKey, CalibrationKey] = field(
         default_factory=dict
     )
     """Last rounded pinhole calibration for every node-local ARKit world."""
-    _latest_pinhole: tuple[float, float, float, float, int, int] | None = None
-    """Latest exact pinhole values retained for late-join replay."""
-    _trajectory_world: WorldKey | None = None
-    """Node and epoch whose positions form the active trajectory."""
-    _trajectory: deque[tuple[float, float, float]] = field(init=False)
-    """Bounded camera positions in the active node-local ARKit world."""
-    _trajectory_pose_count: int = 0
-    """Pose samples accumulated in the active trajectory world."""
+    _trajectory_by_world: dict[WorldKey, deque[tuple[float, float, float]]] = field(
+        default_factory=dict
+    )
+    """Bounded camera positions for each node-local ARKit world."""
+    _trajectory_pose_count_by_world: dict[WorldKey, int] = field(default_factory=dict)
+    """Pose sample counts for trajectory log cadence per world."""
+    _replay_by_node: dict[str, ReplaySnapshot] = field(default_factory=dict)
+    """Complete current ARKit replay state, isolated by node."""
+    _mode_by_node: dict[str, tuple[int, str]] = field(default_factory=dict)
+    """Latest epoch and camera mode observed for each node."""
+    _latest_time_seconds_by_node: dict[str, float] = field(default_factory=dict)
+    """Latest normalized logged time for each node."""
 
     def __post_init__(self) -> None:
         """Initialize capacity-dependent trajectory storage."""
         if self.trajectory_capacity <= 0:
             raise ValueError("trajectory_capacity must be positive")
-        self._trajectory = deque(maxlen=self.trajectory_capacity)
 
     @classmethod
     def create(cls, application_id: str) -> Self:
@@ -104,7 +125,36 @@ class VideoLogger:
         Args:
             sample: Ingest sample containing Annex-B H.264 bytes.
         """
-        self.log_frame(AssociatedFrame(video=sample, pose=None))
+        self.log_video(sample, camera="ultrawide")
+
+    def log_video(self, sample: VideoSampleEvent, *, camera: str) -> None:
+        """Log one video sample immediately to its node-and-mode entity."""
+        entity_path: str = (
+            f"{sample.node_id}/world/camera/pinhole/video"
+            if camera == "arkit-rgb"
+            else f"video/{sample.node_id}"
+        )
+        with self._lock:
+            relative_seconds: float = self._set_time(sample)
+            self._record_mode(sample, camera)
+            self._log_video(sample, entity_path)
+            snapshot: ReplaySnapshot | None = self._replay_by_node.get(sample.node_id)
+            if snapshot is not None and snapshot.epoch == sample.stream_epoch:
+                self._replay_by_node[sample.node_id] = ReplaySnapshot(
+                    epoch=snapshot.epoch,
+                    time_seconds=relative_seconds,
+                    translation=snapshot.translation,
+                    quaternion_xyzw=snapshot.quaternion_xyzw,
+                    pinhole=snapshot.pinhole,
+                    trajectory=snapshot.trajectory,
+                )
+
+    def log_pose(self, sample: PoseSampleEvent) -> None:
+        """Log one pose sample immediately at its own source timestamp."""
+        with self._lock:
+            self._set_time(sample)
+            self._record_mode(sample, "arkit-rgb")
+            self._log_pose(sample)
 
     def log_frame(self, frame: AssociatedFrame) -> None:
         """Log one associated, video-only, or pose-only capture.
@@ -112,20 +162,17 @@ class VideoLogger:
         Args:
             frame: Independently transported capture sides joined by identity.
         """
-        sample: VideoSampleEvent | PoseSampleEvent | None = frame.video or frame.pose
-        if sample is None:
+        if frame.video is None and frame.pose is None:
             raise ValueError("associated frame must contain video or pose")
-        with self._lock:
-            self._set_time(sample)
-            if frame.pose is not None:
-                self._log_pose(frame.pose)
-                if frame.video is not None:
-                    self._log_video(frame.video, "world/camera/pinhole/video")
-                return
-            if frame.video is not None:
-                self._log_video(frame.video, f"video/{frame.video.node_id}")
+        if frame.pose is not None:
+            self.log_pose(frame.pose)
+        if frame.video is not None:
+            self.log_video(
+                frame.video,
+                camera="arkit-rgb" if frame.pose is not None else "ultrawide",
+            )
 
-    def _set_time(self, sample: VideoSampleEvent | PoseSampleEvent) -> None:
+    def _set_time(self, sample: VideoSampleEvent | PoseSampleEvent) -> float:
         """Set the normalized per-node source-timestamp timeline."""
         base_timestamp_ns: int = self._base_timestamp_ns_by_node.setdefault(
             sample.node_id,
@@ -134,7 +181,24 @@ class VideoLogger:
         relative_pts_ns: int = sample.source_timestamp_ns - base_timestamp_ns
         relative_seconds: float = relative_pts_ns / 1_000_000_000.0
         self._latest_time_seconds = relative_seconds
+        self._latest_time_seconds_by_node[sample.node_id] = relative_seconds
         self.recording.set_time("video", duration=relative_seconds)
+        return relative_seconds
+
+    def _record_mode(
+        self,
+        sample: VideoSampleEvent | PoseSampleEvent,
+        camera: str,
+    ) -> None:
+        """Track node mode and discard snapshots invalidated by transitions."""
+        previous: tuple[int, str] | None = self._mode_by_node.get(sample.node_id)
+        if camera != "arkit-rgb":
+            self._replay_by_node.pop(sample.node_id, None)
+        elif previous is not None and previous[0] != sample.stream_epoch:
+            self._replay_by_node.pop(sample.node_id, None)
+        self._mode_by_node[sample.node_id] = (sample.stream_epoch, camera)
+        # Clearing a different node on handoff remains out of scope while V2-V4
+        # support one phone; per-node snapshots prevent cross-node contamination.
 
     def _log_video(self, sample: VideoSampleEvent, entity_path: str) -> None:
         """Log one H.264 access unit at the current time."""
@@ -149,20 +213,15 @@ class VideoLogger:
 
     def _log_pose(self, sample: PoseSampleEvent) -> None:
         """Log one camera transform, calibration, and bounded trajectory."""
-        if not self._world_logged:
+        prefix: str = f"{sample.node_id}/world"
+        if sample.node_id not in self._world_logged_by_node:
             self.recording.log(
-                "world",
+                prefix,
                 rr.ViewCoordinates.RIGHT_HAND_Y_UP,
                 static=True,
             )
-            self._world_logged = True
-        self.recording.log(
-            "world/camera",
-            rr.Transform3D(
-                translation=sample.translation,
-                quaternion=rr.Quaternion(xyzw=list(sample.quaternion_xyzw)),
-            ),
-        )
+            self._world_logged_by_node.add(sample.node_id)
+        self._log_transform(prefix, sample.translation, sample.quaternion_xyzw)
         rounded_intrinsics: tuple[int, int, int, int] = tuple(
             round(value) for value in sample.intrinsics_fx_fy_cx_cy
         )
@@ -178,27 +237,47 @@ class VideoLogger:
             cy: float = sample.intrinsics_fx_fy_cx_cy[3]
             width: int = sample.resolution_wh[0]
             height: int = sample.resolution_wh[1]
-            self._log_pinhole(fx, fy, cx, cy, width, height)
+            self._log_pinhole(prefix, fx, fy, cx, cy, width, height)
             self._last_calibration_by_world[world_key] = calibration
-            self._latest_pinhole = (fx, fy, cx, cy, width, height)
-        if self._trajectory_world != world_key:
-            self._trajectory_world = world_key
-            self._trajectory.clear()
-            self._trajectory_pose_count = 0
-        self._trajectory.append(sample.translation)
-        self._trajectory_pose_count += 1
+        trajectory: deque[tuple[float, float, float]] = self._trajectory_by_world.setdefault(
+            world_key,
+            deque(maxlen=self.trajectory_capacity),
+        )
+        trajectory.append(sample.translation)
+        pose_count: int = self._trajectory_pose_count_by_world.get(world_key, 0) + 1
+        self._trajectory_pose_count_by_world[world_key] = pose_count
         should_log_trajectory: bool = (
-            self._trajectory_pose_count == 1
-            or self._trajectory_pose_count % TRAJECTORY_LOG_STRIDE == 0
+            pose_count == 1 or pose_count % TRAJECTORY_LOG_STRIDE == 0
         )
         if should_log_trajectory:
-            self.recording.log(
-                "world/trajectory",
-                rr.LineStrips3D([list(self._trajectory)]),
-            )
+            self._log_trajectory(prefix, tuple(trajectory))
+        self._replay_by_node[sample.node_id] = ReplaySnapshot(
+            epoch=sample.stream_epoch,
+            time_seconds=self._latest_time_seconds_by_node[sample.node_id],
+            translation=sample.translation,
+            quaternion_xyzw=sample.quaternion_xyzw,
+            pinhole=(*sample.intrinsics_fx_fy_cx_cy, *sample.resolution_wh),
+            trajectory=tuple(trajectory),
+        )
+
+    def _log_transform(
+        self,
+        prefix: str,
+        translation: tuple[float, float, float],
+        quaternion_xyzw: tuple[float, float, float, float],
+    ) -> None:
+        """Log one camera transform below a node-local world prefix."""
+        self.recording.log(
+            f"{prefix}/camera",
+            rr.Transform3D(
+                translation=translation,
+                quaternion=rr.Quaternion(xyzw=list(quaternion_xyzw)),
+            ),
+        )
 
     def _log_pinhole(
         self,
+        prefix: str,
         fx: float,
         fy: float,
         cx: float,
@@ -208,7 +287,7 @@ class VideoLogger:
     ) -> None:
         """Log exact ARKit pinhole calibration at the current time."""
         self.recording.log(
-            "world/camera/pinhole",
+            f"{prefix}/camera/pinhole",
             rr.Pinhole(
                 image_from_camera=[
                     [fx, 0.0, cx],
@@ -221,28 +300,42 @@ class VideoLogger:
             ),
         )
 
+    def _log_trajectory(
+        self,
+        prefix: str,
+        trajectory: tuple[tuple[float, float, float], ...],
+    ) -> None:
+        """Log one current bounded trajectory below a node-local world."""
+        self.recording.log(
+            f"{prefix}/trajectory",
+            rr.LineStrips3D([list(trajectory)]),
+        )
+
     def replay_static_state(self) -> None:
-        """Re-log world coordinates and the latest pinhole for a late joiner."""
+        """Re-log complete current ARKit state for every node."""
         with self._lock:
-            latest_pinhole: tuple[float, float, float, float, int, int] | None = (
-                self._latest_pinhole
-            )
-            if latest_pinhole is None:
-                return
-            self.recording.set_time("video", duration=self._latest_time_seconds)
-            self.recording.log(
-                "world",
-                rr.ViewCoordinates.RIGHT_HAND_Y_UP,
-                static=True,
-            )
-            fx: float
-            fy: float
-            cx: float
-            cy: float
-            width: int
-            height: int
-            fx, fy, cx, cy, width, height = latest_pinhole
-            self._log_pinhole(fx, fy, cx, cy, width, height)
+            for node_id, snapshot in sorted(self._replay_by_node.items()):
+                prefix: str = f"{node_id}/world"
+                self.recording.set_time("video", duration=snapshot.time_seconds)
+                self.recording.log(
+                    prefix,
+                    rr.ViewCoordinates.RIGHT_HAND_Y_UP,
+                    static=True,
+                )
+                self._log_transform(
+                    prefix,
+                    snapshot.translation,
+                    snapshot.quaternion_xyzw,
+                )
+                fx: float
+                fy: float
+                cx: float
+                cy: float
+                width: int
+                height: int
+                fx, fy, cx, cy, width, height = snapshot.pinhole
+                self._log_pinhole(prefix, fx, fy, cx, cy, width, height)
+                self._log_trajectory(prefix, snapshot.trajectory)
 
     def drain(self) -> bytes:
         """Read currently buffered RRD bytes without blocking.

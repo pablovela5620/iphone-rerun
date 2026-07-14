@@ -19,7 +19,7 @@ from iphone_rerun.association import FrameAssociator
 from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
 from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.rerun_stream import VideoLogger
-from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
 from iphone_rerun.status import CoordinatorStatus, StreamStatus
 
@@ -91,6 +91,11 @@ def build_status(
         auto_start=auto_start,
         written_at=time.time() if written_at is None else written_at,
         streams=streams,
+        association_matches=health.association_matches,
+        association_video_orphans=health.association_video_orphans,
+        association_pose_orphans=health.association_pose_orphans,
+        association_video_evictions=health.association_video_evictions,
+        association_pose_evictions=health.association_pose_evictions,
     )
 
 
@@ -110,7 +115,7 @@ class CoordinatorRuntime:
         self._latency_lock: LockType = threading.Lock()
         self._pending_receive_times: deque[float] = deque()
         self._receive_to_viewer_ms: deque[float] = deque(maxlen=LATENCY_WINDOW)
-        self.associator: FrameAssociator = FrameAssociator(on_frame=self._on_frame)
+        self.associator: FrameAssociator = FrameAssociator()
         self.server: CoordinatorServer = CoordinatorServer(
             host=host,
             port=port,
@@ -157,24 +162,25 @@ class CoordinatorRuntime:
         self.loop.run_forever()
 
     def _on_video(self, event: VideoSampleEvent) -> None:
-        """Associate one accepted video according to the active capture mode."""
+        """Log accepted video immediately, then update ARKit accounting."""
         expects_pose: bool = self.server.camera == ARKIT_CAMERA
-        self.associator.add_video(event, expects_pose=expects_pose)
+        self.logger.log_video(event, camera=self.server.camera)
+        if expects_pose:
+            self.associator.add_video(event)
+            self.server.record_association_stats(self.associator.snapshot())
+        self._track_receive(event.receive_monotonic)
 
     def _on_pose(self, event: PoseSampleEvent) -> None:
-        """Associate one accepted ARKit pose with independently sent video."""
+        """Log accepted pose immediately, then update ARKit accounting."""
+        self.logger.log_pose(event)
         self.associator.add_pose(event)
+        self.server.record_association_stats(self.associator.snapshot())
+        self._track_receive(event.receive_monotonic)
 
-    def _on_frame(self, frame: AssociatedFrame) -> None:
-        """Log one completed or evicted capture and track handoff latency."""
-        self.logger.log_frame(frame)
-        receive_times: list[float] = [
-            event.receive_monotonic
-            for event in (frame.video, frame.pose)
-            if event is not None
-        ]
+    def _track_receive(self, receive_monotonic: float) -> None:
+        """Queue one independently logged sample for handoff-latency tracking."""
         with self._latency_lock:
-            self._pending_receive_times.append(min(receive_times))
+            self._pending_receive_times.append(receive_monotonic)
 
     def _drain_forever(self) -> None:
         """Drain RRD bytes and publish them to all attached viewers.

@@ -10,6 +10,7 @@ syntax = "proto3";
 package iphone_rerun.v1;
 
 import "iphone_rerun/v1/control.proto";
+import "iphone_rerun/v1/pose.proto";
 import "iphone_rerun/v1/video.proto";
 
 service CoordinatorService {
@@ -23,4 +24,9 @@ service CoordinatorService {
   // the node applies Start and closed on Stop, disconnect, or error. A new
   // stream (after reconnect or restart) always begins a new stream epoch.
   rpc StreamVideo(stream VideoSample) returns (VideoStreamSummary);
+
+  // Live ARKit camera pose + intrinsics samples (V2). An independent
+  // logical stream with its own bounded queue and sequence numbers on the
+  // same channel; associated with video only through shared capture ids.
+  rpc StreamPoses(stream PoseSample) returns (PoseStreamSummary);
 }

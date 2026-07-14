@@ -4,6 +4,7 @@ import grpc
 import warnings
 
 from iphone_rerun.v1 import control_pb2 as iphone__rerun_dot_v1_dot_control__pb2
+from iphone_rerun.v1 import pose_pb2 as iphone__rerun_dot_v1_dot_pose__pb2
 from iphone_rerun.v1 import video_pb2 as iphone__rerun_dot_v1_dot_video__pb2
 
 GRPC_GENERATED_VERSION = '1.82.1'
@@ -45,6 +46,11 @@ class CoordinatorServiceStub:
                 request_serializer=iphone__rerun_dot_v1_dot_video__pb2.VideoSample.SerializeToString,
                 response_deserializer=iphone__rerun_dot_v1_dot_video__pb2.VideoStreamSummary.FromString,
                 _registered_method=True)
+        self.StreamPoses = channel.stream_unary(
+                '/iphone_rerun.v1.CoordinatorService/StreamPoses',
+                request_serializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseSample.SerializeToString,
+                response_deserializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseStreamSummary.FromString,
+                _registered_method=True)
 
 
 class CoordinatorServiceServicer:
@@ -69,6 +75,15 @@ class CoordinatorServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def StreamPoses(self, request_iterator, context):
+        """Live ARKit camera pose + intrinsics samples (V2). An independent
+        logical stream with its own bounded queue and sequence numbers on the
+        same channel; associated with video only through shared capture ids.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_CoordinatorServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -81,6 +96,11 @@ def add_CoordinatorServiceServicer_to_server(servicer, server):
                     servicer.StreamVideo,
                     request_deserializer=iphone__rerun_dot_v1_dot_video__pb2.VideoSample.FromString,
                     response_serializer=iphone__rerun_dot_v1_dot_video__pb2.VideoStreamSummary.SerializeToString,
+            ),
+            'StreamPoses': grpc.stream_unary_rpc_method_handler(
+                    servicer.StreamPoses,
+                    request_deserializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseSample.FromString,
+                    response_serializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseStreamSummary.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -137,6 +157,33 @@ class CoordinatorService:
             '/iphone_rerun.v1.CoordinatorService/StreamVideo',
             iphone__rerun_dot_v1_dot_video__pb2.VideoSample.SerializeToString,
             iphone__rerun_dot_v1_dot_video__pb2.VideoStreamSummary.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StreamPoses(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/iphone_rerun.v1.CoordinatorService/StreamPoses',
+            iphone__rerun_dot_v1_dot_pose__pb2.PoseSample.SerializeToString,
+            iphone__rerun_dot_v1_dot_pose__pb2.PoseStreamSummary.FromString,
             options,
             channel_credentials,
             insecure,

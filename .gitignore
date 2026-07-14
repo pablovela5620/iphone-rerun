@@ -20,3 +20,6 @@ ios/StreamCore/.build/
 # mcap CLI fetched by scripts/fetch_mcap_cli.py
 .tools/
 spike/.build/
+
+# coordinator transfer storage (runtime data, default transfer root)
+coordinator-recordings/

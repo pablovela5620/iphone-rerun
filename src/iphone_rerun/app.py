@@ -492,20 +492,20 @@ class CoordinatorRuntime:
                     worker_thread.join(timeout=2.0)
 
 
-def _set_watching(active: bool) -> "tuple[gr.Button, gr.Button]":
-    """Return watch-button interactivity for the given viewer state.
+def _set_capturing(active: bool) -> "tuple[gr.Button, gr.Button]":
+    """Return capture-button interactivity for the given capture state.
 
     Args:
-        active: Whether a viewer stream is running.
+        active: Whether capture (and its live view) is running.
 
     Returns:
-        Updated (watch_start, watch_stop) button states.
+        Updated (capture_start, capture_stop) button states.
     """
     return gr.Button(interactive=not active), gr.Button(interactive=active)
 
 
 def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
-    """Build capture controls and independently cancellable viewer controls."""
+    """Build one capture control whose live view starts and stops with it."""
     blocks: gr.Blocks
     with gr.Blocks(title="iPhone Rerun") as blocks:
         gr.Markdown("# iPhone Rerun")
@@ -513,9 +513,7 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
         gr.Markdown("## Device capture")
         with gr.Row():
             capture_start: gr.Button = gr.Button("Start capture", variant="primary")
-            capture_stop: gr.Button = gr.Button("Stop capture")
-        capture_start.click(fn=runtime.start_capture, show_progress="hidden")
-        capture_stop.click(fn=runtime.stop_capture, show_progress="hidden")
+            capture_stop: gr.Button = gr.Button("Stop capture", interactive=False)
         gr.Markdown("## Optional streams")
         with gr.Row():
             imu_enabled: gr.Checkbox = gr.Checkbox(True, label="IMU")
@@ -528,15 +526,14 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             show_progress="hidden",
             api_name="apply_configuration",
         )
-        gr.Markdown("## Viewer")
-        with gr.Row():
-            watch_start: gr.Button = gr.Button("Watch live", variant="primary")
-            watch_stop: gr.Button = gr.Button("Stop watching", interactive=False)
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
-        start_event = watch_start.click(
-            fn=lambda: _set_watching(True),
-            outputs=[watch_start, watch_stop],
+        start_event = capture_start.click(
+            fn=runtime.start_capture,
+            show_progress="hidden",
+        ).then(
+            fn=lambda: _set_capturing(True),
+            outputs=[capture_start, capture_stop],
             show_progress="hidden",
         ).then(
             fn=runtime.stream_chunks,
@@ -544,11 +541,14 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             show_progress="hidden",
             concurrency_limit=None,
         )
-        watch_stop.click(
-            fn=lambda: _set_watching(False),
-            outputs=[watch_start, watch_stop],
+        capture_stop.click(
+            fn=runtime.stop_capture,
             show_progress="hidden",
             cancels=[start_event],
+        ).then(
+            fn=lambda: _set_capturing(False),
+            outputs=[capture_start, capture_stop],
+            show_progress="hidden",
         )
         timer.tick(fn=runtime.status_markdown, outputs=status, show_progress="hidden")
     return blocks

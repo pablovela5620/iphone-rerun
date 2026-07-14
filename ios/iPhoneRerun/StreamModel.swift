@@ -29,6 +29,11 @@ enum CaptureMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
     var cameraName: String { self == .ultraWide ? "rear-ultra-wide" : "arkit-rgb" }
+    /// ARKit picks its own camera (wide on every current iPhone), so the
+    /// advertised video stream must be named for what actually captures.
+    var videoStreamID: String {
+        self == .ultraWide ? NodeRuntimeStream.videoUltraWide : ARKitSource.videoStreamID
+    }
 }
 
 /// Wires Bonjour discovery to one generation-guarded capture source and the
@@ -129,7 +134,7 @@ final class StreamModel {
         let supportsImu = imuSource.isAvailable
         let unavailableDepth = "no LiDAR/sceneDepth on this device"
         let capabilities = NodeCapabilities(streams: [
-            NodeStreamCapability(streamID: NodeRuntimeStream.video, supported: true),
+            NodeStreamCapability(streamID: selectedMode.videoStreamID, supported: true),
             NodeStreamCapability(
                 streamID: NodeRuntimeStream.pose,
                 supported: selectedMode == .arkit,
@@ -198,7 +203,7 @@ final class StreamModel {
             batteryLevel: UIDevice.current.batteryLevel
         )
         appLog.info(
-            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue)"
+            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(selectedMode.videoStreamID)"
         )
         await runtime.start()
         guard generation == transitionGeneration else {

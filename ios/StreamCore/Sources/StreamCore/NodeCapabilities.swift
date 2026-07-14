@@ -23,6 +23,13 @@ public struct NodeCapabilities: Sendable, Equatable {
         streams.first { $0.streamID == streamID }
     }
 
+    /// The advertised video stream's id; a node streams exactly one video,
+    /// named for the camera that actually captures it.
+    public var videoStreamID: String {
+        streams.first { $0.streamID.hasPrefix("video/") }?.streamID
+            ?? NodeRuntimeStream.videoUltraWide
+    }
+
     var protobuf: IphoneRerun_V1_NodeCapabilities {
         var result = IphoneRerun_V1_NodeCapabilities()
         result.streams = streams.map { capability in
@@ -52,7 +59,8 @@ public struct NodeCapabilities: Sendable, Equatable {
 }
 
 public enum NodeRuntimeStream {
-    public static let video = "video/ultrawide"
+    public static let videoUltraWide = "video/ultrawide"
+    public static let videoWide = "video/wide"
     public static let pose = "pose/arkit"
     public static let imu = "imu/motion"
     public static let depth = "depth/arkit"

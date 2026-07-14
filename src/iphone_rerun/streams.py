@@ -3,6 +3,7 @@
 from typing import Final
 
 VIDEO_ULTRAWIDE: Final[str] = "video/ultrawide"
+VIDEO_WIDE: Final[str] = "video/wide"
 POSE_ARKIT: Final[str] = "pose/arkit"
 IMU_MOTION: Final[str] = "imu/motion"
 DEPTH_ARKIT: Final[str] = "depth/arkit"

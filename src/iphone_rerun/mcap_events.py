@@ -16,13 +16,6 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
-from iphone_rerun.streams import (
-    CONFIDENCE_ARKIT,
-    DEPTH_ARKIT,
-    IMU_MOTION,
-    POSE_ARKIT,
-    VIDEO_ULTRAWIDE,
-)
 from iphone_rerun.v1 import depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 MasterEvent: TypeAlias = (
@@ -48,16 +41,6 @@ MESSAGE_CLASSES: dict[str, type[Message]] = {
     depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: depth_pb2.ConfidenceSample,
 }
 """Supported master payload bindings by protobuf full name."""
-
-STREAM_IDS: dict[str, str] = {
-    video_pb2.VideoSample.DESCRIPTOR.full_name: VIDEO_ULTRAWIDE,
-    pose_pb2.PoseSample.DESCRIPTOR.full_name: POSE_ARKIT,
-    imu_pb2.ImuSample.DESCRIPTOR.full_name: IMU_MOTION,
-    depth_pb2.DepthSample.DESCRIPTOR.full_name: DEPTH_ARKIT,
-    depth_pb2.ConfidenceSample.DESCRIPTOR.full_name: CONFIDENCE_ARKIT,
-}
-"""Stream attribution for corrupt payloads by protobuf full name."""
-
 
 def _generated_message(message: Message) -> Message | None:
     """Return this package's binding for a supported message, reparsing only foreign types."""
@@ -143,7 +126,7 @@ def iter_segment_records(
             skipped before parsing (video payload copies dominate the cost).
     """
     with path.open("rb") as source:
-        for schema, _channel, message in make_reader(source).iter_messages(log_time_order=True):
+        for schema, channel, message in make_reader(source).iter_messages(log_time_order=True):
             if schema is None or (only is not None and schema.name not in only):
                 continue
             message_class: type[Message] | None = MESSAGE_CLASSES.get(schema.name)
@@ -153,7 +136,11 @@ def iter_segment_records(
             try:
                 protobuf.ParseFromString(message.data)
             except DecodeError:
-                yield DecodedRecord(event=None, corrupt_stream_id=STREAM_IDS[schema.name])
+                # The recorder names each channel topic after the stream id,
+                # which stays attributable even when the payload bytes do not
+                # parse (and both video/wide and video/ultrawide share the
+                # VideoSample schema, so the schema alone cannot say which).
+                yield DecodedRecord(event=None, corrupt_stream_id=channel.topic)
                 continue
             event: MasterEvent | None = domain_event(protobuf)
             if event is not None:

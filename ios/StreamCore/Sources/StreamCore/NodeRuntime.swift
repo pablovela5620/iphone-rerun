@@ -204,12 +204,14 @@ public actor NodeRuntime<Transport: ClientTransport> {
     public static var defaultVideoCapacity: Int { 60 }
     public static var defaultPoseCapacity: Int { 60 }
     public static var defaultImuCapacity: Int { 512 }
-    /// Logical stream identity for the V1 ultra-wide video stream.
-    public static var videoStreamID: String { NodeRuntimeStream.video }
     public static var poseStreamID: String { NodeRuntimeStream.pose }
     public static var imuStreamID: String { NodeRuntimeStream.imu }
     public static var depthStreamID: String { NodeRuntimeStream.depth }
     public static var confidenceStreamID: String { NodeRuntimeStream.confidence }
+
+    /// Logical identity of this node's video stream, named for the camera
+    /// that actually captures it (e.g. "video/ultrawide", "video/wide").
+    public let videoStreamID: String
 
     private let identity: NodeIdentity
     private let capabilities: NodeCapabilities
@@ -265,15 +267,18 @@ public actor NodeRuntime<Transport: ClientTransport> {
     ) {
         self.identity = identity
         let defaultCapabilities = NodeCapabilities(streams: [
-            NodeStreamCapability(streamID: Self.videoStreamID, supported: true),
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
             NodeStreamCapability(
                 streamID: Self.poseStreamID,
                 supported: identity.camera == "arkit-rgb",
                 detail: identity.camera == "arkit-rgb" ? "" : "requires ARKit capture mode"
             ),
         ])
-        self.capabilities = capabilities ?? defaultCapabilities
-        self.appliedConfiguration = (capabilities ?? defaultCapabilities).initialAppliedConfiguration()
+        let resolvedCapabilities = capabilities ?? defaultCapabilities
+        let videoStreamID = resolvedCapabilities.videoStreamID
+        self.capabilities = resolvedCapabilities
+        self.appliedConfiguration = resolvedCapabilities.initialAppliedConfiguration()
+        self.videoStreamID = videoStreamID
         self.videoCapacity = videoCapacity
         self.poseCapacity = poseCapacity
         self.imuCapacity = imuCapacity
@@ -281,7 +286,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         self.slowRetryDelay = slowRetryDelay
         self.backoff = backoff
         self.epochStore = epochStore ?? UserDefaultsEpochStore(
-            key: "StreamCore.lastUsedEpoch.\(identity.nodeID).\(Self.videoStreamID)"
+            key: "StreamCore.lastUsedEpoch.\(identity.nodeID).\(videoStreamID)"
         )
         self.callbacks = callbacks
         self.recordingStorageRoot = recordingStorageRoot
@@ -350,7 +355,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
 
             var identity = IphoneRerun_V1_SampleIdentity()
             identity.nodeID = state.nodeID
-            identity.streamID = Self.videoStreamID
+            identity.streamID = videoStreamID
             identity.sessionID = state.sessionID
             identity.streamEpoch = state.epoch
             identity.sequence = sequence
@@ -365,7 +370,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sample.payload = payload
             if let data = try? sample.serializedData() {
                 self.recorderIngress?.submit(RecordedSample(
-                    streamID: Self.videoStreamID, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+                    streamID: videoStreamID, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
                     sessionID: state.sessionID, epoch: state.epoch, sequence: sequence,
                     isVideo: true, keyframe: keyframe, data: data,
                     ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
@@ -436,7 +441,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
 
             let videoIdentity = Self.sampleIdentity(
                 state: state,
-                streamID: Self.videoStreamID,
+                streamID: videoStreamID,
                 sequence: videoSequence,
                 captureID: captureID,
                 sourceTimestampNs: sourceTimestampNs
@@ -679,7 +684,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             let capability = capabilities.capability(for: request.streamID)
             updated.streams[index].supported = capability?.supported ?? false
             updated.streams[index].detail = capability?.detail ?? "unknown stream"
-            let isRequiredCaptureStream = request.streamID == Self.videoStreamID
+            let isRequiredCaptureStream = request.streamID == videoStreamID
                 || request.streamID == Self.poseStreamID
             updated.streams[index].enabled = (isRequiredCaptureStream || request.enabled)
                 && (capability?.supported ?? false)
@@ -1230,7 +1235,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         }
         let depths = captureState.withLock {
             [
-                Self.videoStreamID: $0.videoQueue?.count ?? 0,
+                videoStreamID: $0.videoQueue?.count ?? 0,
                 Self.poseStreamID: $0.poseQueue?.count ?? 0,
                 Self.imuStreamID: $0.imuQueue?.count ?? 0,
                 Self.depthStreamID: $0.depthQueue?.count ?? 0,
@@ -1253,7 +1258,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         return appliedConfiguration.streams.compactMap { applied -> IphoneRerun_V1_StreamTelemetry? in
             guard applied.enabled else { return nil }
             switch applied.streamID {
-            case Self.videoStreamID where videoTask != nil:
+            case self.videoStreamID where videoTask != nil:
                 return make(applied.streamID, metrics.video, currentDrops())
             case Self.poseStreamID where poseTask != nil:
                 return make(applied.streamID, metrics.pose, currentPoseDrops())

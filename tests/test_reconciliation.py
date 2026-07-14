@@ -67,7 +67,7 @@ def test_reconciliation_surfaces_stream_with_only_corrupt_payloads(tmp_path: Pat
         schema_id: int = writer.register_schema(
             video_pb2.VideoSample.DESCRIPTOR.full_name, "protobuf", b"",
         )
-        channel_id: int = writer.register_channel("/video", "protobuf", schema_id)
+        channel_id: int = writer.register_channel("video/wide", "protobuf", schema_id)
         writer.add_message(channel_id, log_time=1, data=b"\x80", publish_time=1)
         writer.finish()
 
@@ -75,7 +75,7 @@ def test_reconciliation_surfaces_stream_with_only_corrupt_payloads(tmp_path: Pat
 
     stream = report.streams[0]
     assert stream.node_id == ""
-    assert stream.stream_id == "video/ultrawide"
+    assert stream.stream_id == "video/wide"
     assert stream.epoch == 0
     assert stream.master == 0
     assert stream.corrupt == 1

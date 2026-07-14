@@ -135,8 +135,8 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
         gr.Markdown("# iPhone Rerun")
         status: gr.Markdown = gr.Markdown(runtime.status_markdown())
         with gr.Row():
-            start_button: gr.Button = gr.Button("Start viewing", variant="primary")
-            stop_button: gr.Button = gr.Button("Stop viewing", interactive=False)
+            start_button: gr.Button = gr.Button("Watch live", variant="primary")
+            stop_button: gr.Button = gr.Button("Stop watching", interactive=False)
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
         start_event = start_button.click(

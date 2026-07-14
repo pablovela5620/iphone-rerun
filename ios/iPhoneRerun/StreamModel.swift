@@ -26,13 +26,25 @@ enum ClientState: Equatable {
 enum CaptureMode: String, CaseIterable, Identifiable {
     case ultraWide = "Ultra-wide"
     case arkit = "ARKit"
+    case dual = "Dual camera"
 
     var id: String { rawValue }
-    var cameraName: String { self == .ultraWide ? "rear-ultra-wide" : "arkit-rgb" }
-    /// ARKit picks its own camera (wide on every current iPhone), so the
-    /// advertised video stream must be named for what actually captures.
-    var videoStreamID: String {
-        self == .ultraWide ? NodeRuntimeStream.videoUltraWide : ARKitSource.videoStreamID
+    var cameraName: String {
+        switch self {
+        case .ultraWide: "rear-ultra-wide"
+        case .arkit: "arkit-rgb"
+        case .dual: "rear-dual"
+        }
+    }
+
+    var videoStreamIDs: [String] {
+        switch self {
+        case .ultraWide: [NodeRuntimeStream.videoUltraWide]
+        // ARKit picks its own camera (wide on every current iPhone), so the
+        // advertised video stream must be named for what actually captures.
+        case .arkit: [ARKitSource.videoStreamID]
+        case .dual: [NodeRuntimeStream.videoWide, NodeRuntimeStream.videoUltraWide]
+        }
     }
 }
 
@@ -67,6 +79,7 @@ final class StreamModel {
     private let codecConfigIDs: CodecConfigIDAllocator
     private let ultraWideSource: CaptureEncoder
     private let arkitSource: ARKitSource
+    private let multiCamSource: MultiCamSource
     private let imuSource: ImuSource
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
@@ -77,6 +90,7 @@ final class StreamModel {
         self.codecConfigIDs = codecConfigIDs
         ultraWideSource = CaptureEncoder(codecConfigIDs: codecConfigIDs)
         arkitSource = ARKitSource(codecConfigIDs: codecConfigIDs)
+        multiCamSource = MultiCamSource(codecConfigIDs: codecConfigIDs)
         imuSource = ImuSource()
     }
 
@@ -98,6 +112,7 @@ final class StreamModel {
         }
         ultraWideSource.onCounters = onCounters
         arkitSource.onCounters = onCounters
+        multiCamSource.onCounters = onCounters
 
         let discovery = DiscoveryClient()
         self.discovery = discovery
@@ -111,7 +126,11 @@ final class StreamModel {
     }
 
     private func activeSource() -> any CaptureSource {
-        mode == .ultraWide ? ultraWideSource : arkitSource
+        switch mode {
+        case .ultraWide: ultraWideSource
+        case .arkit: arkitSource
+        case .dual: multiCamSource
+        }
     }
 
     private func connect(host: String, port: Int) async {
@@ -133,12 +152,17 @@ final class StreamModel {
             && ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
         let supportsImu = imuSource.isAvailable
         let unavailableDepth = "no LiDAR/sceneDepth on this device"
-        let capabilities = NodeCapabilities(streams: [
-            NodeStreamCapability(streamID: selectedMode.videoStreamID, supported: true),
+        let poseDetail = selectedMode == .dual
+            ? "requires ARKit capture mode; unavailable while both cameras stream"
+            : "requires ARKit capture mode"
+        let videoCapabilities = selectedMode.videoStreamIDs.map {
+            NodeStreamCapability(streamID: $0, supported: true)
+        }
+        let capabilities = NodeCapabilities(streams: videoCapabilities + [
             NodeStreamCapability(
                 streamID: NodeRuntimeStream.pose,
                 supported: selectedMode == .arkit,
-                detail: selectedMode == .arkit ? "" : "requires ARKit capture mode"
+                detail: selectedMode == .arkit ? "" : poseDetail
             ),
             NodeStreamCapability(
                 streamID: NodeRuntimeStream.imu,
@@ -187,10 +211,12 @@ final class StreamModel {
                     }?.enabled == true
                     await self?.arkitSource.setDepthEnabled(enabled)
                 },
-                onRequestKeyframe: { [weak self] in
-                    guard let self else { return }
-                    if selectedMode == .arkit { self.arkitSource.requestKeyframe() }
-                    else { self.ultraWideSource.requestKeyframe() }
+                onRequestKeyframe: {
+                    source.requestKeyframe()
+                },
+                onProvideCalibration: { [multiCamSource] in
+                    guard selectedMode == .dual else { return [] }
+                    return await multiCamSource.calibrations()
                 }
             )
         )
@@ -203,7 +229,7 @@ final class StreamModel {
             batteryLevel: UIDevice.current.batteryLevel
         )
         appLog.info(
-            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(selectedMode.videoStreamID)"
+            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(selectedMode.videoStreamIDs.joined(separator: ","))"
         )
         await runtime.start()
         guard generation == transitionGeneration else {
@@ -220,6 +246,7 @@ final class StreamModel {
         ultraWideSource.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, config, data in
             guard mode == .ultraWide else { return }
             runtime?.submitVideoSample(
+                streamID: NodeRuntimeStream.videoUltraWide,
                 sourceTimestampNs: ptsNs,
                 keyframe: keyframe,
                 codecConfigId: config,
@@ -246,6 +273,21 @@ final class StreamModel {
                 self?.samplesEncoded += 1
             }
         }
+        multiCamSource.onEncodedSample = {
+            [weak runtime, weak self] streamID, ptsNs, keyframe, config, data in
+            guard mode == .dual else { return }
+            runtime?.submitVideoSample(
+                streamID: streamID,
+                sourceTimestampNs: ptsNs,
+                keyframe: keyframe,
+                codecConfigId: config,
+                payload: data
+            )
+            Task { @MainActor in
+                guard self?.transitionGeneration == generation else { return }
+                self?.samplesEncoded += 1
+            }
+        }
         let onError: @Sendable (String) -> Void = { [weak self] message in
             Task { @MainActor in
                 guard self?.transitionGeneration == generation else { return }
@@ -255,6 +297,7 @@ final class StreamModel {
         }
         ultraWideSource.onError = onError
         arkitSource.onError = onError
+        multiCamSource.onError = onError
         imuSource.onSample = { [weak runtime] timestampNs, accel, gyro in
             runtime?.submitImuSample(
                 sourceTimestampNs: timestampNs,
@@ -328,6 +371,7 @@ final class StreamModel {
         switch value.lowercased() {
         case "arkit": .arkit
         case "ultrawide", "ultra-wide": .ultraWide
+        case "dual": .dual
         default: nil
         }
     }
@@ -346,6 +390,7 @@ final class StreamModel {
 protocol CaptureSource: AnyObject, Sendable {
     func start() async throws
     func stop() async
+    func requestKeyframe()
 }
 
 extension CaptureEncoder: CaptureSource {}

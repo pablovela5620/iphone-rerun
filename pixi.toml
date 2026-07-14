@@ -45,6 +45,10 @@ cmd = "xcrun devicectl device process launch --console --device $(python scripts
 [tasks.ios-launch-arkit]
 cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE -- --capture-mode arkit"
 
+# Dual-camera capture mode selected by launch argument — no phone tap needed.
+[tasks.ios-launch-dual]
+cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE -- --capture-mode dual"
+
 [tasks.ios-terminate]
 cmd = "python scripts/terminate_app.py"
 

@@ -24,6 +24,7 @@ from iphone_rerun.streams import (
     IMU_MOTION,
     POSE_ARKIT,
     VIDEO_ULTRAWIDE,
+    VIDEO_WIDE,
 )
 from iphone_rerun.v1 import (
     capability_pb2,
@@ -51,6 +52,7 @@ class PeerContext:
 @asynccontextmanager
 async def live_control(
     stub: service_pb2_grpc.CoordinatorServiceStub,
+    video_stream_id: str = VIDEO_ULTRAWIDE,
 ) -> AsyncIterator[None]:
     """Keep one valid Control RPC alive for an RPC test."""
     finished: asyncio.Event = asyncio.Event()
@@ -66,7 +68,7 @@ async def live_control(
                     streams=[
                         capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
                         for stream_id in (
-                            VIDEO_ULTRAWIDE, POSE_ARKIT, IMU_MOTION,
+                            video_stream_id, POSE_ARKIT, IMU_MOTION,
                             DEPTH_ARKIT, CONFIDENCE_ARKIT,
                         )
                     ]
@@ -91,12 +93,13 @@ def video_sample(
     epoch: int = 1,
     keyframe: bool = False,
     capture_id: int | None = None,
+    stream_id: str = VIDEO_ULTRAWIDE,
 ) -> video_pb2.VideoSample:
     """Build one complete protobuf sample for transport tests."""
     return video_pb2.VideoSample(
         identity=common_pb2.SampleIdentity(
             node_id="phone-1",
-            stream_id=VIDEO_ULTRAWIDE,
+            stream_id=stream_id,
             session_id=session_id,
             stream_epoch=epoch,
             sequence=sequence,
@@ -508,6 +511,23 @@ async def test_old_session_is_counted_as_drop_but_not_accepted(
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
     assert summary.received_count == 0
     assert events == []
+    assert coordinator.health.observed_drops == 1
+
+
+@pytest.mark.anyio
+async def test_video_acceptance_follows_advertised_stream_id(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """An ARKit-mode hello (video/wide) accepts wide and drops other video ids."""
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, sequence=1, stream_id=VIDEO_WIDE)
+        yield video_sample(coordinator.session_id, sequence=2, stream_id=VIDEO_ULTRAWIDE)
+
+    async with live_control(coordinator_stub, video_stream_id=VIDEO_WIDE):
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+    assert summary.received_count == 1
     assert coordinator.health.observed_drops == 1
 
 

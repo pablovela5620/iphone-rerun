@@ -648,6 +648,10 @@ private actor InProcessClientFactory {
     let serverTask = Task { try await server.serve() }
     let runtime = NodeRuntime(
         identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "arkit-rgb"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoWide, supported: true),
+            NodeStreamCapability(streamID: NodeRuntimeStream.pose, supported: true),
+        ]),
         epochStore: InMemoryEpochStore(),
         transportFactory: { transport.client }
     )
@@ -677,6 +681,7 @@ private actor InProcessClientFactory {
     #expect(video.identity.sequence == 1)
     #expect(pose.identity.sequence == 1)
     #expect(pose.identity.streamID == "pose/arkit")
+    #expect(video.identity.streamID == "video/wide")
     #expect(pose.pose == testPose())
     #expect(pose.intrinsics == testIntrinsics())
 

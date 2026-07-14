@@ -15,7 +15,7 @@ from iphone_rerun.streams import (
     DEPTH_ARKIT,
     IMU_MOTION,
     POSE_ARKIT,
-    VIDEO_ULTRAWIDE,
+    VIDEO_WIDE,
 )
 from iphone_rerun.depth import encode_depth_meters
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples, generate_synthetic_depth
@@ -344,7 +344,7 @@ class SyntheticNode:
     def _protocol_stream_id(stream: str) -> str:
         """Map a CLI stream name to its fixed protocol identifier."""
         return {
-            "video": VIDEO_ULTRAWIDE,
+            "video": VIDEO_WIDE,
             "pose": POSE_ARKIT,
             "imu": IMU_MOTION,
             "depth": DEPTH_ARKIT,
@@ -355,7 +355,7 @@ class SyntheticNode:
     def _short_stream_name(stream_id: str) -> str:
         """Map a fixed protocol identifier to its CLI stream name."""
         return {
-            VIDEO_ULTRAWIDE: "video",
+            VIDEO_WIDE: "video",
             POSE_ARKIT: "pose",
             IMU_MOTION: "imu",
             DEPTH_ARKIT: "depth",
@@ -380,7 +380,7 @@ class SyntheticNode:
                 yield video_pb2.VideoSample(
                     identity=common_pb2.SampleIdentity(
                         node_id=NODE_ID,
-                        stream_id=VIDEO_ULTRAWIDE,
+                        stream_id=VIDEO_WIDE,
                         session_id=self.session_id,
                         stream_epoch=epoch,
                         sequence=sequence,

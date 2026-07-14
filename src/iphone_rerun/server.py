@@ -681,7 +681,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 identity,
                 context,
                 "video",
-                VIDEO_ULTRAWIDE,
+                None,
             )
             if acceptance is None:
                 continue
@@ -929,9 +929,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         identity: common_pb2.SampleIdentity,
         context: Any,
         stream_name: str,
-        expected_stream_id: str,
+        expected_stream_id: str | None,
     ) -> tuple[int, float, str, int] | None:
-        """Apply shared peer, session, epoch, and sequence admission rules."""
+        """Apply shared peer, session, epoch, and sequence admission rules.
+
+        A None expected_stream_id means the hello-advertised video stream:
+        the node names its one video stream for the camera that actually
+        captures it (video/wide in ARKit mode, video/ultrawide otherwise).
+        """
         if context.peer() != self._control_peer:
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -941,6 +946,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             active_node_id: str = self._health.node_id
             admission_camera: str = self._health.camera
             control_generation: int = self._control_generation
+            if expected_stream_id is None:
+                expected_stream_id = next(
+                    (
+                        stream_id
+                        for stream_id in self._health.capabilities
+                        if stream_id.startswith("video/")
+                    ),
+                    VIDEO_ULTRAWIDE,
+                )
             capability: CapabilityHealth | None = self._health.capabilities.get(
                 expected_stream_id
             )

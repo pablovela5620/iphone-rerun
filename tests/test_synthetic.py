@@ -19,7 +19,7 @@ from iphone_rerun.streams import (
     DEPTH_ARKIT,
     IMU_MOTION,
     POSE_ARKIT,
-    VIDEO_ULTRAWIDE,
+    VIDEO_WIDE,
 )
 from iphone_rerun.v1 import control_pb2, video_pb2
 
@@ -74,8 +74,8 @@ def test_coordinator_configuration_ids_are_advertised_by_synthetic_node() -> Non
     }
 
     assert configured_ids <= advertised_ids
-    assert VIDEO_ULTRAWIDE in advertised_ids
-    assert VIDEO_ULTRAWIDE not in configured_ids
+    assert VIDEO_WIDE in advertised_ids
+    assert VIDEO_WIDE not in configured_ids
 
 
 @pytest.mark.anyio
@@ -173,7 +173,7 @@ async def test_synthetic_full_multimodal_lifecycle_over_loopback() -> None:
     )
     await node.start()
     expected_streams: set[str] = {
-        VIDEO_ULTRAWIDE, POSE_ARKIT, IMU_MOTION,
+        VIDEO_WIDE, POSE_ARKIT, IMU_MOTION,
         DEPTH_ARKIT, CONFIDENCE_ARKIT,
     }
     await wait_until(

@@ -110,8 +110,14 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         session.run(configuration)
         let resolution = configuration.videoFormat.imageResolution
         appLog.info(
-            "arkit: started \(Int(resolution.width))x\(Int(resolution.height))@\(configuration.videoFormat.framesPerSecond)"
+            "arkit: started \(Int(resolution.width))x\(Int(resolution.height))@\(configuration.videoFormat.framesPerSecond) device=\(configuration.videoFormat.captureDeviceType.rawValue)"
         )
+        for format in ARWorldTrackingConfiguration.supportedVideoFormats {
+            let size = format.imageResolution
+            appLog.info(
+                "arkit: format \(Int(size.width))x\(Int(size.height))@\(format.framesPerSecond) device=\(format.captureDeviceType.rawValue)"
+            )
+        }
     }
 
     private func makeConfiguration() -> ARWorldTrackingConfiguration {

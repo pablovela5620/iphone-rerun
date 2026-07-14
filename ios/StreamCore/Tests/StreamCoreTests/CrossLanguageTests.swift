@@ -53,25 +53,25 @@ private func canonicalPoseSample() -> IphoneRerun_V1_PoseSample {
     identity.streamID = "pose/arkit"
     identity.sessionID = "sess-0123456789abcdef"
     identity.streamEpoch = 3
-    identity.sequence = 42
+    identity.sequence = UInt64.max
     identity.captureID = 42
     identity.sourceTimestampNs = -123_456_789
     identity.clockDomainID = "mach_absolute"
 
     var pose = IphoneRerun_V1_CameraPose()
-    pose.translationX = 1.5
-    pose.translationY = -2.25
-    pose.translationZ = 0.125
+    pose.translationX = 1.0
+    pose.translationY = 2.0
+    pose.translationZ = 3.0
     pose.quaternionX = 0
     pose.quaternionY = 0.707_106_781_186_547_6
     pose.quaternionZ = 0
     pose.quaternionW = 0.707_106_781_186_547_6
 
     var intrinsics = IphoneRerun_V1_CameraIntrinsics()
-    intrinsics.fx = 1_499.75
-    intrinsics.fy = 1_500.25
-    intrinsics.cx = 959.5
-    intrinsics.cy = 539.5
+    intrinsics.fx = 1_500.0
+    intrinsics.fy = 1_500.0
+    intrinsics.cx = 960.0
+    intrinsics.cy = 540.0
     intrinsics.width = 1_920
     intrinsics.height = 1_080
 

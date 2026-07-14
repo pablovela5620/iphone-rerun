@@ -39,7 +39,7 @@ jobs:
         run: pixi run test
 
   macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: prefix-dev/setup-pixi@v0.10.0

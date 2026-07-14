@@ -1,6 +1,7 @@
 """Supervised OS-daemon mDNS advertisement for the coordinator."""
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -8,13 +9,178 @@ import sys
 import threading
 import time
 from _thread import LockType
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
 SERVICE_TYPE: Final[str] = "_iphone-rerun._tcp"
 SERVICE_NAME: Final[str] = "coordinator"
 RESPAWN_DELAY_SECONDS: Final[float] = 1.0
+BROWSE_SECONDS: Final[float] = 2.0
 NO_ADVERTISE_ENV: Final[str] = "IPHONE_RERUN_NO_ADVERTISE"
+ALLOW_MULTIPLE_COORDINATORS_ENV: Final[str] = "IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS"
+_DNS_SD_SRV_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<owner>\S+)\s+(?:\d+\s+)?(?:IN\s+)?SRV\s+\d+\s+\d+\s+"
+    r"(?P<port>\d+)\s+(?P<host>\S+)"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredCoordinator:
+    """Resolved identity of one coordinator advertisement."""
+
+    service_name: str
+    """mDNS service instance name."""
+    host: str
+    """Resolved mDNS host name or address."""
+    port: int
+    """Resolved coordinator TCP port."""
+
+
+class CoordinatorAlreadyAdvertisingError(RuntimeError):
+    """Raised when another coordinator owns LAN discovery."""
+
+
+def enforce_single_coordinator(
+    discovered: Sequence[DiscoveredCoordinator],
+    *,
+    own: DiscoveredCoordinator,
+) -> None:
+    """Refuse another coordinator advertisement unless explicitly allowed.
+
+    Args:
+        discovered: Coordinator advertisements resolved during the browse window.
+        own: This coordinator's service identity, used to ignore an exact self-match.
+
+    Raises:
+        CoordinatorAlreadyAdvertisingError: If another coordinator exists and the
+            override is not enabled.
+    """
+    other: DiscoveredCoordinator | None = next(
+        (coordinator for coordinator in discovered if coordinator != own),
+        None,
+    )
+    if other is None:
+        return
+    message: str = (
+        f"another coordinator is already advertising at {other.host}:{other.port}; "
+        f"stop it first or set {ALLOW_MULTIPLE_COORDINATORS_ENV}=1"
+    )
+    if os.environ.get(ALLOW_MULTIPLE_COORDINATORS_ENV) == "1":
+        print(f"WARNING: {message}", flush=True)
+        return
+    raise CoordinatorAlreadyAdvertisingError(message)
+
+
+def _captured_text(captured: bytes | str | None) -> str:
+    """Normalize subprocess output captured before a browse timeout."""
+    if captured is None:
+        return ""
+    if isinstance(captured, bytes):
+        return captured.decode("utf-8", errors="replace")
+    return captured
+
+
+def _decode_dns_sd_label(value: str) -> str:
+    """Decode decimal escapes emitted by dns-sd and Avahi."""
+    return re.sub(
+        r"\\(\d{3})",
+        lambda match: chr(int(match.group(1))),
+        value,
+    )
+
+
+def _parse_avahi_browse(output: str) -> list[DiscoveredCoordinator]:
+    """Parse resolved records from ``avahi-browse --parsable`` output."""
+    discovered: list[DiscoveredCoordinator] = []
+    for line in output.splitlines():
+        fields: list[str] = line.split(";")
+        if len(fields) < 9 or fields[0] != "=":
+            continue
+        service_name: str = _decode_dns_sd_label(fields[3])
+        host: str = _decode_dns_sd_label(fields[6]).rstrip(".")
+        try:
+            port: int = int(fields[8])
+        except ValueError:
+            continue
+        coordinator: DiscoveredCoordinator = DiscoveredCoordinator(
+            service_name=service_name,
+            host=host,
+            port=port,
+        )
+        if coordinator not in discovered:
+            discovered.append(coordinator)
+    return discovered
+
+
+def _parse_dns_sd_browse(output: str) -> list[DiscoveredCoordinator]:
+    """Parse SRV records from ``dns-sd -Z`` zone output."""
+    discovered: list[DiscoveredCoordinator] = []
+    service_suffix: str = f".{SERVICE_TYPE}"
+    for line in output.splitlines():
+        match: re.Match[str] | None = _DNS_SD_SRV_PATTERN.match(line.strip())
+        if match is None:
+            continue
+        owner: str = match.group("owner").removesuffix(".local.").rstrip(".")
+        if not owner.endswith(service_suffix):
+            continue
+        service_name: str = _decode_dns_sd_label(owner[: -len(service_suffix)])
+        coordinator: DiscoveredCoordinator = DiscoveredCoordinator(
+            service_name=service_name,
+            host=_decode_dns_sd_label(match.group("host")).rstrip("."),
+            port=int(match.group("port")),
+        )
+        if coordinator not in discovered:
+            discovered.append(coordinator)
+    return discovered
+
+
+def browse_coordinators() -> list[DiscoveredCoordinator]:
+    """Browse and resolve coordinator advertisements for a bounded window.
+
+    Returns:
+        Unique coordinator identities resolved by the host mDNS daemon.
+
+    Raises:
+        RuntimeError: If the platform browse facility is unavailable or fails.
+    """
+    if sys.platform == "darwin":
+        command: list[str] = ["dns-sd", "-Z", SERVICE_TYPE, "local"]
+        parser: Callable[[str], list[DiscoveredCoordinator]] = _parse_dns_sd_browse
+    elif sys.platform.startswith("linux"):
+        if shutil.which("avahi-browse") is None:
+            raise RuntimeError(
+                "single-coordinator discovery requires avahi-browse from the avahi-utils package"
+            )
+        command = ["avahi-browse", "-rp", SERVICE_TYPE]
+        parser = _parse_avahi_browse
+    else:
+        raise RuntimeError(f"no supported mDNS browse tool for platform {sys.platform!r}")
+    output: str
+    try:
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=BROWSE_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        output = _captured_text(error.stdout) + _captured_text(error.stderr)
+    except OSError as error:
+        raise RuntimeError(f"mDNS coordinator browse failed: {error}") from error
+    else:
+        output = result.stdout + result.stderr
+        if result.returncode != 0:
+            detail: str = output.strip() or f"exit code {result.returncode}"
+            raise RuntimeError(f"mDNS coordinator browse failed: {detail}")
+    return parser(output)
+
+
+def local_mdns_host() -> str:
+    """Return this host's conventional local mDNS name."""
+    host: str = socket.gethostname().rstrip(".")
+    return host if "." in host else f"{host}.local"
 
 
 def local_ip_address() -> str:
@@ -89,8 +255,17 @@ class ServiceAdvertiser:
                 self._disabled = True
             print("mDNS advertising DISABLED (synthetic/CI mode)", flush=True)
             return local_ip_address()
+        discovered: list[DiscoveredCoordinator] = browse_coordinators()
+        enforce_single_coordinator(
+            discovered,
+            own=DiscoveredCoordinator(
+                service_name=SERVICE_NAME,
+                host=local_mdns_host(),
+                port=self.port,
+            ),
+        )
         command: list[str] = registration_command(self.port)
-        sweep_pattern: str = " ".join(command[:-1])
+        sweep_pattern: str = " ".join(command)
         subprocess.run(["pkill", "-f", sweep_pattern], check=False, capture_output=True)
         with self._lock:
             self._stopped = False

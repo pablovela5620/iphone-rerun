@@ -386,3 +386,24 @@ def test_main_closes_runtime_on_keyboard_interrupt(
     app_module.main()
 
     assert closed == [True]
+
+
+def test_main_exits_cleanly_when_coordinator_advertisement_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single-coordinator refusal exits with its message and no traceback."""
+    message: str = (
+        "another coordinator is already advertising at studio.local:50051; "
+        "stop it first or set IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS=1"
+    )
+
+    class RefusedRuntime:
+        def __init__(self) -> None:
+            raise app_module.CoordinatorAlreadyAdvertisingError(message)
+
+    monkeypatch.setattr(app_module, "CoordinatorRuntime", RefusedRuntime)
+
+    with pytest.raises(SystemExit) as exit_info:
+        app_module.main()
+
+    assert str(exit_info.value) == message

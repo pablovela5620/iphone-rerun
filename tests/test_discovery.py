@@ -1,5 +1,6 @@
 """Tests for supervised OS-daemon mDNS registration."""
 
+import subprocess
 import sys
 import threading
 import time
@@ -8,7 +9,147 @@ from typing import Any
 import pytest
 
 import iphone_rerun.discovery as discovery
-from iphone_rerun.discovery import SERVICE_NAME, SERVICE_TYPE, ServiceAdvertiser
+from iphone_rerun.discovery import (
+    SERVICE_NAME,
+    SERVICE_TYPE,
+    DiscoveredCoordinator,
+    ServiceAdvertiser,
+    browse_coordinators,
+    enforce_single_coordinator,
+)
+
+
+@pytest.fixture(autouse=True)
+def empty_coordinator_browse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests off the real LAN mDNS browser."""
+    monkeypatch.setattr(discovery, "browse_coordinators", lambda: [])
+
+
+def test_single_coordinator_guard_refuses_discovered_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS", raising=False)
+    discovered: list[DiscoveredCoordinator] = [
+        DiscoveredCoordinator(service_name=SERVICE_NAME, host="studio.local", port=50051)
+    ]
+
+    with pytest.raises(RuntimeError, match="studio\\.local:50051"):
+        enforce_single_coordinator(
+            discovered,
+            own=DiscoveredCoordinator(
+                service_name=SERVICE_NAME,
+                host="laptop.local",
+                port=50051,
+            ),
+        )
+
+
+def test_single_coordinator_guard_override_warns_and_proceeds(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS", "1")
+    discovered: list[DiscoveredCoordinator] = [
+        DiscoveredCoordinator(service_name=SERVICE_NAME, host="studio.local", port=50052)
+    ]
+
+    enforce_single_coordinator(
+        discovered,
+        own=DiscoveredCoordinator(
+            service_name=SERVICE_NAME,
+            host="laptop.local",
+            port=50051,
+        ),
+    )
+
+    warning: str = capsys.readouterr().out
+    assert "WARNING: another coordinator is already advertising" in warning
+    assert "studio.local:50052" in warning
+
+
+def test_single_coordinator_guard_allows_empty_browse_result(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS", raising=False)
+
+    enforce_single_coordinator(
+        [],
+        own=DiscoveredCoordinator(
+            service_name=SERVICE_NAME,
+            host="laptop.local",
+            port=50051,
+        ),
+    )
+
+    assert capsys.readouterr().out == ""
+
+
+def test_single_coordinator_guard_ignores_exact_own_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS", raising=False)
+    own: DiscoveredCoordinator = DiscoveredCoordinator(
+        service_name=SERVICE_NAME,
+        host="laptop.local",
+        port=50051,
+    )
+
+    enforce_single_coordinator([own], own=own)
+
+    assert capsys.readouterr().out == ""
+
+
+def test_macos_browse_resolves_host_and_port_from_fake_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output: str = (
+        "_iphone-rerun._tcp PTR coordinator._iphone-rerun._tcp\n"
+        "coordinator._iphone-rerun._tcp SRV 0 0 50051 studio.local.\n"
+    )
+    result: subprocess.CompletedProcess[str] = subprocess.CompletedProcess(
+        args=["dns-sd"],
+        returncode=0,
+        stdout=output,
+        stderr="",
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(discovery.subprocess, "run", lambda *_args, **_kwargs: result)
+
+    assert browse_coordinators() == [
+        DiscoveredCoordinator(
+            service_name=SERVICE_NAME,
+            host="studio.local",
+            port=50051,
+        )
+    ]
+
+
+def test_linux_browse_resolves_host_and_port_from_fake_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output: str = (
+        "=;eth0;IPv4;coordinator;_iphone-rerun._tcp;local;"
+        "studio.local;192.168.1.4;50052;\"\"\n"
+    )
+    result: subprocess.CompletedProcess[str] = subprocess.CompletedProcess(
+        args=["avahi-browse"],
+        returncode=0,
+        stdout=output,
+        stderr="",
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(discovery.shutil, "which", lambda _name: "/usr/bin/avahi-browse")
+    monkeypatch.setattr(discovery.subprocess, "run", lambda *_args, **_kwargs: result)
+
+    assert browse_coordinators() == [
+        DiscoveredCoordinator(
+            service_name=SERVICE_NAME,
+            host="studio.local",
+            port=50052,
+        )
+    ]
 
 
 def test_registration_command_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -45,9 +186,40 @@ def test_no_advertise_is_explicit_and_does_not_spawn(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("IPHONE_RERUN_NO_ADVERTISE", "1")
+    monkeypatch.setattr(
+        discovery,
+        "browse_coordinators",
+        lambda: pytest.fail("browsed"),
+    )
     monkeypatch.setattr(discovery.subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("spawned"))
     ServiceAdvertiser(port=59999).register()
     assert "mDNS advertising DISABLED (synthetic/CI mode)" in capsys.readouterr().out
+
+
+def test_advertiser_refuses_discovered_other_before_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("IPHONE_RERUN_NO_ADVERTISE", raising=False)
+    monkeypatch.delenv("IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS", raising=False)
+    monkeypatch.setattr(
+        discovery,
+        "browse_coordinators",
+        lambda: [
+            DiscoveredCoordinator(
+                service_name=SERVICE_NAME,
+                host="studio.local",
+                port=50051,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        discovery.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: pytest.fail("registered"),
+    )
+
+    with pytest.raises(RuntimeError, match="studio\\.local:50051"):
+        ServiceAdvertiser(port=59999).register()
 
 
 def test_advertiser_respawns_after_unexpected_exit(monkeypatch: pytest.MonkeyPatch) -> None:

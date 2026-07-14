@@ -16,7 +16,11 @@ import gradio_rerun
 from serde.json import to_json
 
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
+from iphone_rerun.discovery import (
+    SERVICE_TYPE,
+    CoordinatorAlreadyAdvertisingError,
+    ServiceAdvertiser,
+)
 from iphone_rerun.fanout import ChunkFanout, stream_from
 from iphone_rerun.rerun_stream import (
     DisposableEventQueue,
@@ -594,6 +598,8 @@ def main() -> None:
         app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)
     except KeyboardInterrupt:
         pass
+    except CoordinatorAlreadyAdvertisingError as error:
+        raise SystemExit(str(error)) from None
     finally:
         if runtime is not None:
             runtime.close()

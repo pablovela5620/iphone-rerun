@@ -1,0 +1,109 @@
+// Reliable control/status contract between a sensor node and the coordinator.
+//
+// The node opens one long-lived bidirectional Control RPC on its single gRPC
+// channel. Commands and acknowledgements are reliable and never treated as
+// disposable samples. Exactly one protocol version exists; a mismatch fails
+// the handshake with a clear error instead of negotiating.
+
+syntax = "proto3";
+
+package iphone_rerun.v1;
+
+// The single supported protocol version, carried in NodeHello and Welcome.
+// Bump in lockstep on both sides; there is no capability negotiation in V1.
+// (An enum so the value lives in generated code for both languages.)
+enum ProtocolVersion {
+  PROTOCOL_VERSION_UNSPECIFIED = 0;
+  PROTOCOL_VERSION_1 = 1;
+}
+
+// Node lifecycle states as reported by the node itself. The coordinator
+// additionally derives "stalled" (connected but samples not advancing) and
+// "disconnected" from its own observations.
+enum NodeState {
+  NODE_STATE_UNSPECIFIED = 0;
+  // Channel and handshake complete; capture idle, awaiting Start.
+  NODE_STATE_READY = 1;
+  // Capture, encoder, and sender pipelines running.
+  NODE_STATE_STREAMING = 2;
+  // Terminal capture failure; requires Stop/Start or app restart.
+  NODE_STATE_ERROR = 3;
+}
+
+// First message on the Control stream, node -> coordinator.
+message NodeHello {
+  ProtocolVersion protocol_version = 1;
+  // Stable identifier for this node (device-scoped UUID).
+  string node_id = 2;
+  // Device model for display, e.g. "iPhone".
+  string model = 3;
+  // Capture source description for display, e.g. "rear-ultra-wide".
+  string camera = 4;
+}
+
+// Coordinator's handshake reply accepting the node.
+message Welcome {
+  ProtocolVersion protocol_version = 1;
+  // Coordinator session identifier: one per coordinator process lifetime.
+  // Nodes stamp every sample with it. A new session id after reconnect
+  // means the coordinator restarted.
+  string session_id = 2;
+}
+
+// Commands are explicit, idempotent, and identified so their outcome is
+// observable: a repeated Start while streaming acks the current state
+// without stacking capture/encoder/sender pipelines.
+enum CommandType {
+  COMMAND_TYPE_UNSPECIFIED = 0;
+  COMMAND_TYPE_START = 1;
+  COMMAND_TYPE_STOP = 2;
+}
+
+message Command {
+  // Unique id echoed by the matching CommandAck.
+  string command_id = 1;
+  CommandType type = 2;
+}
+
+// Node -> coordinator acknowledgement of an applied (or failed) command.
+message CommandAck {
+  // Command this acknowledges.
+  string command_id = 1;
+  // State actually in effect after applying the command.
+  NodeState applied_state = 2;
+  // Nonempty when the command could not be applied.
+  string error = 3;
+}
+
+// Periodic node-side health, sent roughly once per second while connected.
+message NodeStatus {
+  NodeState state = 1;
+  // Epoch of the currently active (or most recent) video stream.
+  uint64 stream_epoch = 2;
+  // Last sequence number handed to the sender for the video stream.
+  uint64 last_sequence = 3;
+  // Samples dropped locally by the bounded send queue (drop-oldest),
+  // cumulative for this epoch.
+  uint64 local_drops = 4;
+  // Nanoseconds between capture callback and gRPC send for the most
+  // recently sent sample, both on the node's clock (capture-to-send
+  // latency component).
+  int64 last_capture_to_send_ns = 5;
+  // Most recent capture/encoder error, empty when healthy.
+  string last_error = 6;
+}
+
+message NodeMessage {
+  oneof msg {
+    NodeHello hello = 1;
+    CommandAck ack = 2;
+    NodeStatus status = 3;
+  }
+}
+
+message CoordinatorMessage {
+  oneof msg {
+    Welcome welcome = 1;
+    Command command = 2;
+  }
+}

@@ -1,0 +1,26 @@
+// The coordinator's gRPC surface. Sensor nodes are clients; the coordinator
+// is the only server. Each node keeps exactly one gRPC/HTTP2 channel and
+// runs independent RPCs on it: a reliable bidirectional control stream plus
+// one typed client-streaming RPC per live sensor stream. Future modalities
+// (pose, depth, IMU) add their own typed RPCs here in the protocol version
+// that introduces them.
+
+syntax = "proto3";
+
+package iphone_rerun.v1;
+
+import "iphone_rerun/v1/control.proto";
+import "iphone_rerun/v1/video.proto";
+
+service CoordinatorService {
+  // Long-lived control/status stream. The node speaks first with NodeHello;
+  // the coordinator replies Welcome (or fails the RPC on version mismatch),
+  // then issues Start/Stop commands which the node acknowledges. The node
+  // sends NodeStatus roughly once per second while connected.
+  rpc Control(stream NodeMessage) returns (stream CoordinatorMessage);
+
+  // Live video samples, one Annex-B access unit per message. Opened after
+  // the node applies Start and closed on Stop, disconnect, or error. A new
+  // stream (after reconnect or restart) always begins a new stream epoch.
+  rpc StreamVideo(stream VideoSample) returns (VideoStreamSummary);
+}

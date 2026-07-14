@@ -550,7 +550,16 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             outputs=[capture_start, capture_stop],
             show_progress="hidden",
         )
-        timer.tick(fn=runtime.status_markdown, outputs=status, show_progress="hidden")
+        def refresh() -> "tuple[str, gr.Button, gr.Button]":
+            """Status text plus truthful button states for reloads/auto-start."""
+            capturing: bool = runtime.server.health.state == "streaming"
+            return (runtime.status_markdown(), *_set_capturing(capturing))
+
+        timer.tick(
+            fn=refresh,
+            outputs=[status, capture_start, capture_stop],
+            show_progress="hidden",
+        )
     return blocks
 
 

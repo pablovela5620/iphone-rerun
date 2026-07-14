@@ -36,6 +36,12 @@ jobs:
 
   macos-arm64:
     runs-on: macos-26
+    env:
+      # SwiftPM clones foxglove/mcap (pinned revision); that monorepo carries
+      # git-LFS test data whose objects are missing on the remote, which
+      # fails the smudge filter during checkout. The Swift package needs
+      # none of it — keep LFS pointers as pointers.
+      GIT_LFS_SKIP_SMUDGE: "1"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0

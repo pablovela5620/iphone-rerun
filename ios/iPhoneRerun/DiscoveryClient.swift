@@ -79,6 +79,21 @@ final class DiscoveryClient: @unchecked Sendable {
         resolve(endpoint)
     }
 
+    /// Renders a resolved host in a form the gRPC dialer accepts. Network
+    /// framework attaches the resolving interface as a "%en0" scope suffix,
+    /// which is meaningless for same-subnet IPv4 routing and unparseable as
+    /// a DNS target.
+    static func dialableHost(_ host: NWEndpoint.Host) -> String {
+        switch host {
+        case .ipv4(let address):
+            address.rawValue.map(String.init).joined(separator: ".")
+        case .name(let name, _):
+            name
+        default:
+            String(describing: host)
+        }
+    }
+
     private func resolve(_ endpoint: NWEndpoint) {
         resolver?.cancel()
         retryPending = false
@@ -102,7 +117,7 @@ final class DiscoveryClient: @unchecked Sendable {
                         return
                     }
                     self.backoff.reset()
-                    let hostString = String(describing: host)
+                    let hostString = Self.dialableHost(host)
                     appLog.info("discovery: resolved \(endpoint) to \(hostString):\(port.rawValue)")
                     self.onResolved?(hostString, Int(port.rawValue))
                     connection.cancel()

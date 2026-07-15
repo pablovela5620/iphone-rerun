@@ -1,8 +1,28 @@
 """Smoke tests for camera-mode-specific Rerun layouts."""
 
+import pytest
 import rerun.blueprint as rrb
 
 from iphone_rerun.blueprint import make_node_blueprint
+from iphone_rerun.streams import dual_rig_entity
+
+
+@pytest.mark.parametrize(
+    ("camera", "transform_entity"),
+    [
+        ("rear-dual", dual_rig_entity("phone")),
+        ("arkit-rgb", "phone/world/camera"),
+    ],
+)
+def test_pose_transform_is_strict_descendant_of_spatial_view_origin(
+    camera: str,
+    transform_entity: str,
+) -> None:
+    """A spatial view contains, rather than originates at, its pose transform."""
+    blueprint: rrb.Blueprint = make_node_blueprint("phone", camera)
+    spatial_view: rrb.Spatial3DView = blueprint.root_container.contents[0].contents[0]
+
+    assert transform_entity.startswith(f"{spatial_view.origin}/")
 
 
 def test_dual_camera_blueprint_places_two_camera_views_over_imu() -> None:
@@ -16,10 +36,11 @@ def test_dual_camera_blueprint_places_two_camera_views_over_imu() -> None:
     assert isinstance(top.contents[0], rrb.Spatial3DView)
     assert [view.name for view in top.contents] == ["rig", "wide", "ultrawide"]
     assert [view.origin for view in top.contents] == [
-        "video/phone",
+        "video",
         "video/phone/wide/pinhole",
         "video/phone/ultrawide/pinhole",
     ]
+    assert top.contents[0].contents == ["+ video/phone/**"]
     assert isinstance(bottom, rrb.Horizontal)
     assert [view.name for view in bottom.contents] == ["gyro", "accel"]
 

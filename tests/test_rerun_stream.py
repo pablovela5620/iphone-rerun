@@ -1,13 +1,23 @@
 """Tests for mapping coordinator domain events into one Rerun recording."""
 
 from dataclasses import replace
+import json
+import math
+from pathlib import Path
 from threading import Lock
 from typing import Any, TypedDict
 
 import pytest
 import rerun as rr
 
-from iphone_rerun.rerun_stream import DisposableEventQueue, LoggingEnvelope, VideoLogger
+from iphone_rerun.rerun_stream import (
+    C_DEVICE_FROM_RIG_XYZW,
+    DisposableEventQueue,
+    LoggingEnvelope,
+    VideoLogger,
+    _mode_application_id,
+    _motion_rig_quaternion,
+)
 from iphone_rerun.samples import (
     AssociatedFrame,
     CalibrationEvent,
@@ -24,6 +34,7 @@ from iphone_rerun.streams import (
     DUAL_CAMERA,
     IMU_MOTION,
     POSE_ARKIT,
+    POSE_MOTION,
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
@@ -415,6 +426,172 @@ def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
     )
 
 
+def rotate_vector(
+    quaternion_xyzw: tuple[float, float, float, float],
+    vector_xyz: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """Rotate a vector by an xyzw quaternion."""
+    x: float
+    y: float
+    z: float
+    w: float
+    x, y, z, w = quaternion_xyzw
+    vx: float
+    vy: float
+    vz: float
+    vx, vy, vz = vector_xyz
+    tx: float = 2.0 * (y * vz - z * vy)
+    ty: float = 2.0 * (z * vx - x * vz)
+    tz: float = 2.0 * (x * vy - y * vx)
+    return (
+        vx + w * tx + y * tz - z * ty,
+        vy + w * ty + z * tx - x * tz,
+        vz + w * tz + x * ty - y * tx,
+    )
+
+
+@pytest.mark.parametrize(
+    ("attitude_xyzw", "gravity_device_xyz", "expected_gravity_rig_xyz"),
+    [
+        # Flat, screen up: device gravity and rig gravity are both -Z.
+        ((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0)),
+        # Portrait upright reports reference_from_device = Rx(+90 degrees).
+        ((2**-0.5, 0.0, 0.0, 2**-0.5), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0)),
+    ],
+)
+def test_motion_attitude_maps_device_gravity_through_rig_to_world_down(
+    attitude_xyzw: tuple[float, float, float, float],
+    gravity_device_xyz: tuple[float, float, float],
+    expected_gravity_rig_xyz: tuple[float, float, float],
+) -> None:
+    """CoreMotion attitude maps physically measured gravity to world -Y."""
+    device_from_rig_xyzw: tuple[float, float, float, float] = C_DEVICE_FROM_RIG_XYZW
+    rig_from_device_xyzw: tuple[float, float, float, float] = (
+        -device_from_rig_xyzw[0], -device_from_rig_xyzw[1],
+        -device_from_rig_xyzw[2], device_from_rig_xyzw[3],
+    )
+    gravity_rig_xyz: tuple[float, float, float] = rotate_vector(
+        rig_from_device_xyzw, gravity_device_xyz
+    )
+    assert gravity_rig_xyz == pytest.approx(expected_gravity_rig_xyz)
+    assert rotate_vector(_motion_rig_quaternion(attitude_xyzw), gravity_rig_xyz) == pytest.approx(
+        (0.0, -1.0, 0.0), abs=1e-12
+    )
+
+
+def test_motion_attitude_probe_maps_measured_gravity_to_world_down() -> None:
+    """Bench-phone attitude and acceleration agree within three degrees."""
+    fixture: Path = Path("tests/fixtures/attitude_gravity_probe.jsonl")
+    records: list[dict[str, object]] = [json.loads(line) for line in fixture.read_text().splitlines()]
+    poses: list[tuple[float, float, float, float]] = [tuple(record["q"]) for record in records if record["kind"] == "pose"]  # type: ignore[arg-type]
+    accelerations: list[tuple[float, float, float]] = [tuple(record["a"]) for record in records if record["kind"] == "imu"]  # type: ignore[arg-type]
+    mean_device_xyz: tuple[float, float, float] = tuple(
+        sum(sample[axis] for sample in accelerations) / len(accelerations) for axis in range(3)
+    )  # type: ignore[assignment]
+    c: tuple[float, float, float, float] = C_DEVICE_FROM_RIG_XYZW
+    gravity_rig_xyz: tuple[float, float, float] = rotate_vector((-c[0], -c[1], -c[2], c[3]), mean_device_xyz)
+    world_directions: list[tuple[float, float, float]] = [
+        rotate_vector(_motion_rig_quaternion(pose), gravity_rig_xyz) for pose in poses
+    ]
+    mean_world_xyz: tuple[float, float, float] = tuple(
+        sum(direction[axis] for direction in world_directions) / len(world_directions) for axis in range(3)
+    )  # type: ignore[assignment]
+    norm: float = math.sqrt(sum(value * value for value in mean_world_xyz))
+    angle_degrees: float = math.degrees(math.acos(max(-1.0, min(1.0, -mean_world_xyz[1] / norm))))
+    assert angle_degrees < 3.0
+
+
+@pytest.mark.parametrize("attitude_xyzw", [(0.0, 0.0, 0.0, 0.0), (math.nan, 0.0, 0.0, 1.0), (math.inf, 0.0, 0.0, 1.0)])
+def test_motion_attitude_rejects_invalid_quaternion(
+    attitude_xyzw: tuple[float, float, float, float],
+) -> None:
+    """Invalid motion attitudes never reach the displayed rig."""
+    with pytest.raises(ValueError):
+        _motion_rig_quaternion(attitude_xyzw)
+
+
+def test_motion_pose_logs_rotation_only_coordinates_once_and_replays() -> None:
+    """Dual attitude poses the rig without claiming translation or trajectory."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    sample: PoseSampleEvent = PoseSampleEvent(
+        node_id="phone", stream_id=POSE_MOTION, session_id="session",
+        stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1_000_000_000,
+        clock_domain_id="mach_absolute", receive_monotonic=1.0,
+        admission_camera=DUAL_CAMERA, control_generation=1,
+        translation=None, quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+        intrinsics_fx_fy_cx_cy=None, resolution_wh=None,
+    )
+
+    logger.log_pose(sample)
+    logger.log_pose(replace(sample, sequence=2, source_timestamp_ns=2_000_000_000))
+    logger.log_pose(
+        replace(
+            sample,
+            node_id="tablet",
+            sequence=1,
+            source_timestamp_ns=1_000_000_000,
+        )
+    )
+
+    coordinate_logs: list[tuple[str, Any, bool]] = [
+        log for log in recording.logs
+        if type(log[1]) is type(rr.ViewCoordinates.RIGHT_HAND_Y_UP)
+    ]
+    transforms: list[rr.Transform3D] = [
+        archetype for path, archetype, _static in recording.logs
+        if path == "video/phone" and isinstance(archetype, rr.Transform3D)
+    ]
+    assert len(coordinate_logs) == 1
+    assert coordinate_logs[0][0] == "video"
+    assert coordinate_logs[0][2] is True
+    assert len(transforms) == 2
+    assert transforms[-1].translation is None
+    assert not any(isinstance(log[1], rr.LineStrips3D) for log in recording.logs)
+
+    recording.logs.clear()
+    logger.replay_static_state()
+    replay_paths: list[str] = [path for path, _archetype, _static in recording.logs]
+    assert replay_paths == ["video", "video/phone", "video/tablet"]
+
+
+def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -> None:
+    """Dual attitude replay never survives a fallback mode transition."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    motion: PoseSampleEvent = PoseSampleEvent(
+        node_id="synthetic-cam", stream_id=POSE_MOTION, session_id="session",
+        stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1_000_000_000,
+        clock_domain_id="mach_absolute", receive_monotonic=1.0,
+        admission_camera=DUAL_CAMERA, control_generation=1,
+        translation=None, quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+        intrinsics_fx_fy_cx_cy=None, resolution_wh=None,
+    )
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=0.5,
+    )
+    fallback_video: VideoSampleEvent = event(encoded[0], epoch=1, timestamp_ns=2_000_000_000)
+
+    logger.log_pose(motion)
+    assert "synthetic-cam" in logger._motion_replay_by_node
+    logger.log_video(fallback_video, camera="rear-ultra-wide")
+    assert "synthetic-cam" not in logger._motion_replay_by_node
+
+    logger.log_pose(replace(
+        motion,
+        sequence=2,
+        capture_id=2,
+        source_timestamp_ns=3_000_000_000,
+        quaternion_xyzw=(0.0, 0.0, 2**-0.5, 2**-0.5),
+    ))
+    rebuilt: tuple[float, float, float, float] = logger._motion_replay_by_node[
+        "synthetic-cam"
+    ].quaternion_xyzw
+    assert rebuilt == pytest.approx(_motion_rig_quaternion((0.0, 0.0, 2**-0.5, 2**-0.5)))
+
+
 def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None:
     """Dual cameras keep sibling paths while explicit frames connect the rig."""
     logger: VideoLogger
@@ -796,19 +973,24 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
     assert logger.drain()
 
 
-def test_rotate_recording_uses_recording_scoped_application_id() -> None:
-    """Each viewer recording retains an independent application blueprint."""
+def test_mode_application_id_maps_capture_mode_with_base_fallback() -> None:
+    """Application layouts are stable per capture mode with a base fallback."""
+    assert _mode_application_id("iphone-rerun", "arkit-rgb") == "iphone-rerun-arkit"
+    assert _mode_application_id("iphone-rerun", "rear-dual") == "iphone-rerun-dual"
+    assert _mode_application_id("iphone-rerun", "unknown") == "iphone-rerun"
+    assert _mode_application_id("iphone-rerun", None) == "iphone-rerun"
+
+
+def test_rotations_in_same_mode_share_application_id_with_fresh_recording_ids() -> None:
+    """Same-mode captures reuse layout scope while retaining recording identity."""
     logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-test")
-    original_recording: rr.RecordingStream = logger.recording
-    original_application_id: str = original_recording.get_application_id()
+    first_recording_id: str = logger.rotate_recording("rear-dual")
+    first_application_id: str = logger.recording.get_application_id()
+    second_recording_id: str = logger.rotate_recording("rear-dual")
 
-    rotated_recording_id: str = logger.rotate_recording()
-    rotated_recording: rr.RecordingStream = logger.recording
-
-    assert rotated_recording.get_application_id() != original_application_id
-    assert rotated_recording.get_application_id() == (
-        f"iphone-rerun-test-{rotated_recording_id}"
-    )
+    assert first_application_id == "iphone-rerun-test-dual"
+    assert logger.recording.get_application_id() == first_application_id
+    assert second_recording_id != first_recording_id
 
 
 def test_epoch_change_keeps_original_node_time_base_and_recording() -> None:

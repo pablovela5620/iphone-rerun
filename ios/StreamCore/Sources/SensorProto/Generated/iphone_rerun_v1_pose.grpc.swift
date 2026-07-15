@@ -1,8 +1,12 @@
-// ARKit camera pose and intrinsics stream (V2). Pose samples are their own
-// logical stream on the node's single channel; association with video is
-// exclusively by (node_id, stream_epoch, capture_id) — the exact same
-// ARFrame stamps one capture id onto both its VideoSample and PoseSample.
-// Never associate by arrival order or nearest wall time.
+// Per-stream pose semantics:
+// - "pose/arkit" is the full world_from_camera transform, with intrinsics
+//   from the same ARFrame. Association with video is exclusively by
+//   (node_id, stream_epoch, capture_id); never by arrival order or wall time.
+// - "pose/motion" is ORIENTATION-ONLY CoreMotion device attitude using
+//   xArbitraryZVertical: reference Z is up opposite gravity while yaw is
+//   arbitrary and may drift. Translation is identically zero and meaningless,
+//   and intrinsics are absent. It has its own capture ids and no video
+//   association.
 
 // DO NOT EDIT.
 // swift-format-ignore-file

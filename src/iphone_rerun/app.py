@@ -47,6 +47,7 @@ from iphone_rerun.streams import (
     DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
+    POSE_MOTION,
 )
 from iphone_rerun.status import (
     AppliedStreamStatus,
@@ -283,13 +284,11 @@ class CoordinatorRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def _rotate_recording(self) -> None:
+    def _rotate_recording(self, camera_mode: str) -> bool:
         """Open a fresh viewer recording for the next capture."""
         with self._logging_boundary:
             stuck_generation: int = self._logging_generation
             self._logging_rotating = True
-            self._logging_generation += 1
-            self._logging_queue.discard_all()
             drained: bool = self._logging_boundary.wait_for(
                 lambda: self._logging_in_flight == 0,
                 timeout=2.0,
@@ -301,17 +300,20 @@ class CoordinatorRuntime:
                 )
                 self._logging_rotating = False
                 self._logging_boundary.notify_all()
-                return
+                return False
             try:
                 try:
-                    recording_id: str = self.logger.rotate_recording()
+                    recording_id: str = self.logger.rotate_recording(camera_mode)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
-                    return
+                    return False
+                self._logging_generation += 1
+                self._logging_queue.discard_all()
             finally:
                 self._logging_rotating = False
                 self._logging_boundary.notify_all()
         print(f"viewer recording: {recording_id}", flush=True)
+        return True
 
     def _on_video(self, event: VideoSampleEvent) -> None:
         """Admit accepted video to the disposable live-logging queue."""
@@ -403,7 +405,11 @@ class CoordinatorRuntime:
         elif isinstance(event, PoseSampleEvent):
             if self._is_current_logging_generation(envelope):
                 self.logger.log_pose(event)
-            associated: AssociatedFrame | None = self.associator.add_pose(event)
+            associated: AssociatedFrame | None = (
+                self.associator.add_pose(event)
+                if event.stream_id == POSE_ARKIT
+                else None
+            )
             if (
                 associated is not None
                 and associated.depth is not None

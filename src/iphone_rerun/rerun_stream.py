@@ -3,6 +3,7 @@
 from _thread import LockType
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
+import math
 from threading import Condition, Lock
 from time import monotonic
 from typing import Any, Final, Protocol, Self, TypeAlias, runtime_checkable
@@ -23,8 +24,10 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
+    ARKIT_CAMERA,
     DEPTH_LIDAR,
     DUAL_CAMERA,
+    POSE_MOTION,
     VIDEO_WIDE,
     arkit_pinhole_entity,
     arkit_pinhole_lowres_entity,
@@ -32,6 +35,7 @@ from iphone_rerun.streams import (
     dual_depth_entity,
     dual_pinhole_entity,
     dual_pinhole_lowres_entity,
+    dual_rig_entity,
     dual_video_entity,
 )
 
@@ -54,10 +58,76 @@ RerunLogEvent: TypeAlias = (
 )
 Pinhole: TypeAlias = tuple[float, float, float, float, int, int]
 
+# The unrotated AVFoundation buffers retain the rear sensor's native axes:
+# rig +X (image right) is device -Y, rig +Y (image up) is device +X, and rig
+# +Z is device +Z. This sensor-native mapping was fixed against measured
+# device-frame gravity from a stationary, landscape port-right bench phone.
+C_DEVICE_FROM_RIG_XYZW: Final[tuple[float, float, float, float]] = (
+    0.0,
+    0.0,
+    -(2**-0.5),
+    2**-0.5,
+)
+# -90 degrees about +X: takes CoreMotion's Z-up xArbitraryZVertical reference
+# frame into Rerun's right-handed Y-up world ((x, y, z) -> (x, z, -y)).
+B_YUP_FROM_ZUP_XYZW: Final[tuple[float, float, float, float]] = (
+    -(2**-0.5),
+    0.0,
+    0.0,
+    2**-0.5,
+)
 
-def _recording_application_id(application_id: str, recording_id: str) -> str:
-    """Return the application identifier scoped to one viewer recording."""
-    return f"{application_id}-{recording_id}"
+
+def _quaternion_multiply(
+    lhs_xyzw: tuple[float, float, float, float],
+    rhs_xyzw: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Compose xyzw quaternions as lhs-from-middle times middle-from-rhs."""
+    lx: float = lhs_xyzw[0]
+    ly: float = lhs_xyzw[1]
+    lz: float = lhs_xyzw[2]
+    lw: float = lhs_xyzw[3]
+    rx: float = rhs_xyzw[0]
+    ry: float = rhs_xyzw[1]
+    rz: float = rhs_xyzw[2]
+    rw: float = rhs_xyzw[3]
+    return (
+        lw * rx + lx * rw + ly * rz - lz * ry,
+        lw * ry - lx * rz + ly * rw + lz * rx,
+        lw * rz + lx * ry - ly * rx + lz * rw,
+        lw * rw - lx * rx - ly * ry - lz * rz,
+    )
+
+
+def _motion_rig_quaternion(
+    attitude_xyzw: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Map CoreMotion reference-from-device attitude into Y-up world-from-rig."""
+    if not all(math.isfinite(value) for value in attitude_xyzw):
+        raise ValueError("motion attitude quaternion must be finite")
+    composed_xyzw: tuple[float, float, float, float] = _quaternion_multiply(
+        _quaternion_multiply(B_YUP_FROM_ZUP_XYZW, attitude_xyzw),
+        C_DEVICE_FROM_RIG_XYZW,
+    )
+    norm: float = sum(value * value for value in composed_xyzw) ** 0.5
+    if norm == 0.0:
+        raise ValueError("motion attitude quaternion has zero norm")
+    return (
+        composed_xyzw[0] / norm,
+        composed_xyzw[1] / norm,
+        composed_xyzw[2] / norm,
+        composed_xyzw[3] / norm,
+    )
+
+
+def _mode_application_id(application_id: str, camera_mode: str | None) -> str:
+    """Return the stable viewer application identifier for a capture mode."""
+    suffix_by_mode: dict[str, str] = {
+        ARKIT_CAMERA: "arkit",
+        DUAL_CAMERA: "dual",
+    }
+    suffix: str | None = suffix_by_mode.get(camera_mode or "")
+    return application_id if suffix is None else f"{application_id}-{suffix}"
 
 
 def _calibration_key(pinhole: Pinhole) -> CalibrationKey:
@@ -245,6 +315,18 @@ class ReplaySnapshot:
     """Current bounded camera trajectory strip."""
 
 
+@dataclass(frozen=True, slots=True)
+class MotionReplaySnapshot:
+    """Latest orientation-only dual-rig state for one node and epoch."""
+
+    epoch: int
+    """Capture epoch owning the attitude."""
+    time_seconds: float
+    """Latest logged node time at which the attitude must be replayed."""
+    quaternion_xyzw: tuple[float, float, float, float]
+    """Latest mapped world-from-rig rotation in xyzw order."""
+
+
 @runtime_checkable
 class RecordingSink(Protocol):
     """Rerun recording operations used by the coordinator mapping."""
@@ -278,7 +360,7 @@ class VideoLogger:
     _lock: LockType
     """Lock serializing the ingest producer and viewer consumer."""
     application_id: str
-    """Stable base used to derive each recording's Rerun application identifier."""
+    """Stable base used to derive mode-scoped Rerun application identifiers."""
     _recording_id: str
     """Identifier of the recording currently receiving log events."""
     _pending_bytes: bytes = b""
@@ -307,6 +389,10 @@ class VideoLogger:
     """Pose sample counts for trajectory log cadence per world."""
     _replay_by_node: dict[str, ReplaySnapshot] = field(default_factory=dict)
     """Complete current ARKit replay state, isolated by node."""
+    _motion_replay_by_node: dict[str, MotionReplaySnapshot] = field(default_factory=dict)
+    """Latest dual-rig attitude replay state, isolated by node."""
+    _motion_coordinates_logged: bool = False
+    """Whether the global dual rig root coordinate system was logged."""
     _mode_by_node: dict[str, tuple[str, int, str]] = field(default_factory=dict)
     """Latest session, epoch, and camera mode observed for each node."""
     _blueprint_camera_by_node: dict[str, tuple[str, bool]] = field(default_factory=dict)
@@ -336,14 +422,14 @@ class VideoLogger:
         """Create a recording backed by a readable binary stream.
 
         Args:
-            application_id: Stable base for recording-scoped Rerun application identifiers.
+            application_id: Stable base for mode-scoped Rerun application identifiers.
 
         Returns:
             Ready-to-use video logger.
         """
         recording_id: str = uuid4().hex
         recording: rr.RecordingStream = rr.RecordingStream(
-            application_id=_recording_application_id(application_id, recording_id),
+            application_id=application_id,
             recording_id=recording_id,
         )
         stream: BinaryStream = recording.binary_stream()
@@ -361,7 +447,7 @@ class VideoLogger:
         with self._lock:
             return self._recording_id
 
-    def rotate_recording(self) -> str:
+    def rotate_recording(self, camera_mode: str | None = None) -> str:
         """Start a fresh viewer recording while preserving unread old bytes."""
         with self._lock:
             old_tail: bytes | None = self.stream.read(flush_timeout_sec=2.0)
@@ -369,9 +455,7 @@ class VideoLogger:
                 self._pending_bytes += old_tail
             recording_id: str = uuid4().hex
             recording: rr.RecordingStream = rr.RecordingStream(
-                application_id=_recording_application_id(
-                    self.application_id, recording_id
-                ),
+                application_id=_mode_application_id(self.application_id, camera_mode),
                 recording_id=recording_id,
             )
             self.recording = recording
@@ -390,6 +474,8 @@ class VideoLogger:
         self._trajectory_by_world.clear()
         self._trajectory_pose_count_by_world.clear()
         self._replay_by_node.clear()
+        self._motion_replay_by_node.clear()
+        self._motion_coordinates_logged = False
         self._mode_by_node.clear()
         self._blueprint_camera_by_node.clear()
         self._latest_time_seconds_by_node.clear()
@@ -514,8 +600,12 @@ class VideoLogger:
         """Log one pose sample immediately at its own source timestamp."""
         with self._lock:
             self._set_time(sample)
-            self._record_mode(sample, "arkit-rgb")
-            self._log_pose(sample)
+            if sample.stream_id == POSE_MOTION:
+                self._record_mode(sample, DUAL_CAMERA)
+                self._log_motion_pose(sample)
+            else:
+                self._record_mode(sample, "arkit-rgb")
+                self._log_pose(sample)
 
     def log_imu(self, sample: ImuSampleEvent) -> None:
         """Log raw acceleration and angular velocity as scalar components."""
@@ -686,10 +776,20 @@ class VideoLogger:
     ) -> None:
         """Track node mode and discard snapshots invalidated by transitions."""
         previous: tuple[str, int, str] | None = self._mode_by_node.get(sample.node_id)
-        if camera != "arkit-rgb":
+        if camera == DUAL_CAMERA:
             self._replay_by_node.pop(sample.node_id, None)
-        elif previous is not None and previous[:2] != (sample.session_id, sample.stream_epoch):
-            self._replay_by_node.pop(sample.node_id, None)
+            if previous is not None and previous[:2] != (
+                sample.session_id,
+                sample.stream_epoch,
+            ):
+                self._motion_replay_by_node.pop(sample.node_id, None)
+        else:
+            self._motion_replay_by_node.pop(sample.node_id, None)
+            if previous is not None and previous[:2] != (
+                sample.session_id,
+                sample.stream_epoch,
+            ):
+                self._replay_by_node.pop(sample.node_id, None)
         self._mode_by_node[sample.node_id] = (sample.session_id, sample.stream_epoch, camera)
         existing: tuple[str, bool] | None = self._blueprint_camera_by_node.get(sample.node_id)
         has_depth: bool = existing[1] if existing is not None and existing[0] == camera else False
@@ -715,6 +815,12 @@ class VideoLogger:
 
     def _log_pose(self, sample: PoseSampleEvent) -> None:
         """Log one camera transform, calibration, and bounded trajectory."""
+        if (
+            sample.translation is None
+            or sample.intrinsics_fx_fy_cx_cy is None
+            or sample.resolution_wh is None
+        ):
+            raise ValueError("pose/arkit requires translation and camera intrinsics")
         previous_snapshot: ReplaySnapshot | None = self._replay_by_node.get(sample.node_id)
         prefix: str = f"{sample.node_id}/world"
         if sample.node_id not in self._world_logged_by_node:
@@ -776,6 +882,29 @@ class VideoLogger:
                 lowres_pinhole=lowres_pinhole,
                 trajectory=tuple(trajectory),
             )
+
+    def _log_motion_pose(self, sample: PoseSampleEvent) -> None:
+        """Log one mapped dual-rig rotation without a translation measurement."""
+        rig_path: str = dual_rig_entity(sample.node_id)
+        if not self._motion_coordinates_logged:
+            self.recording.log(
+                "video",
+                rr.ViewCoordinates.RIGHT_HAND_Y_UP,
+                static=True,
+            )
+            self._motion_coordinates_logged = True
+        rig_quaternion_xyzw: tuple[float, float, float, float] = (
+            _motion_rig_quaternion(sample.quaternion_xyzw)
+        )
+        self.recording.log(
+            rig_path,
+            rr.Transform3D(quaternion=rr.Quaternion(xyzw=list(rig_quaternion_xyzw))),
+        )
+        self._motion_replay_by_node[sample.node_id] = MotionReplaySnapshot(
+            epoch=sample.stream_epoch,
+            time_seconds=self._latest_time_seconds_by_node[sample.node_id],
+            quaternion_xyzw=rig_quaternion_xyzw,
+        )
 
     def _ensure_lowres_pinhole(
         self,
@@ -923,6 +1052,21 @@ class VideoLogger:
                 if snapshot.lowres_pinhole is not None:
                     self._log_lowres_pinhole(node_id, snapshot.lowres_pinhole)
                 self._log_trajectory(prefix, snapshot.trajectory)
+            if self._motion_coordinates_logged:
+                self.recording.log(
+                    "video",
+                    rr.ViewCoordinates.RIGHT_HAND_Y_UP,
+                    static=True,
+                )
+            for node_id, snapshot in sorted(self._motion_replay_by_node.items()):
+                rig_path: str = dual_rig_entity(node_id)
+                self.recording.set_time("video", duration=snapshot.time_seconds)
+                self.recording.log(
+                    rig_path,
+                    rr.Transform3D(
+                        quaternion=rr.Quaternion(xyzw=list(snapshot.quaternion_xyzw))
+                    ),
+                )
             for calibration in self._calibrations_by_stream.values():
                 if not calibration.stream_id.startswith("video/"):
                     continue

@@ -2,6 +2,7 @@ import AVFoundation
 import ARKit
 import Foundation
 import Observation
+import SensorProto
 import StreamCore
 import UIKit
 
@@ -146,42 +147,14 @@ final class StreamModel {
         let supportsLidarDepth = selectedMode == .dual
             && MultiCamSource.lidarCapabilityAvailable()
         let supportsImu = imuSource.isAvailable
-        let unavailableDepth = "no LiDAR/sceneDepth on this device"
-        let poseDetail = selectedMode == .dual
-            ? "requires ARKit capture mode; unavailable while both cameras stream"
-            : "requires ARKit capture mode"
-        let videoCapabilities = selectedMode.videoStreamIDs.map {
-            NodeStreamCapability(streamID: $0, supported: true)
-        }
-        var optionalCapabilities = [
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.pose,
-                supported: selectedMode == .arkit,
-                detail: selectedMode == .arkit ? "" : poseDetail
-            ),
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.imu,
-                supported: supportsImu,
-                detail: supportsImu ? "" : "accelerometer or gyroscope unavailable"
-            ),
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.depth,
-                supported: supportsArkitDepth,
-                detail: supportsArkitDepth ? "" : unavailableDepth
-            ),
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.confidence,
-                supported: supportsArkitDepth,
-                detail: supportsArkitDepth ? "" : unavailableDepth
-            ),
-        ]
-        if supportsLidarDepth {
-            optionalCapabilities.append(NodeStreamCapability(
-                streamID: NodeRuntimeStream.depthLidar,
-                supported: true
-            ))
-        }
-        let capabilities = NodeCapabilities(streams: videoCapabilities + optionalCapabilities)
+        let capabilities = NodeCapabilities.captureMode(
+            camera: selectedMode.cameraName,
+            videoStreamIDs: selectedMode.videoStreamIDs,
+            supportsImu: supportsImu,
+            supportsMotionAttitude: supportsImu && imuSource.isAttitudeAvailable,
+            supportsArkitDepth: supportsArkitDepth,
+            supportsLidarDepth: supportsLidarDepth
+        )
         let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
         let runtime = NetworkNodeRuntime(
             target: target,
@@ -194,7 +167,7 @@ final class StreamModel {
             callbacks: NodeRuntimeCallbacks(
                 onStartCapture: { [imuSource] in
                     try await source.start()
-                    imuSource.start()
+                    imuSource.start(includeAttitude: selectedMode == .dual)
                 },
                 onStopCapture: { [imuSource] in
                     imuSource.stop()
@@ -310,6 +283,18 @@ final class StreamModel {
                 sourceTimestampNs: timestampNs,
                 accel: accel,
                 gyro: gyro
+            )
+        }
+        imuSource.onAttitude = { [weak runtime] timestampNs, quaternion in
+            guard mode == .dual else { return }
+            var attitude = IphoneRerun_V1_CameraPose()
+            attitude.quaternionX = quaternion.x
+            attitude.quaternionY = quaternion.y
+            attitude.quaternionZ = quaternion.z
+            attitude.quaternionW = quaternion.w
+            runtime?.submitMotionPose(
+                sourceTimestampNs: timestampNs,
+                attitude: attitude
             )
         }
     }

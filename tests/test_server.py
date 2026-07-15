@@ -1,6 +1,7 @@
 """Behavioral tests for the V4 gRPC coordinator."""
 
 import asyncio
+import math
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -27,6 +28,7 @@ from iphone_rerun.streams import (
     DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
+    POSE_MOTION,
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
@@ -137,12 +139,14 @@ def pose_sample(
     sequence: int = 1,
     epoch: int = 1,
     capture_id: int | None = None,
+    stream_id: str = POSE_ARKIT,
 ) -> pose_pb2.PoseSample:
-    """Build one complete ARKit pose sample for transport tests."""
+    """Build one complete pose sample for transport tests."""
+    is_motion: bool = stream_id == POSE_MOTION
     return pose_pb2.PoseSample(
         identity=common_pb2.SampleIdentity(
             node_id="phone-1",
-            stream_id=POSE_ARKIT,
+            stream_id=stream_id,
             session_id=session_id,
             stream_epoch=epoch,
             sequence=sequence,
@@ -151,9 +155,9 @@ def pose_sample(
             clock_domain_id="test-clock",
         ),
         pose=pose_pb2.CameraPose(
-            translation_x=1.0,
-            translation_y=2.0,
-            translation_z=3.0,
+            translation_x=0.0 if is_motion else 1.0,
+            translation_y=0.0 if is_motion else 2.0,
+            translation_z=0.0 if is_motion else 3.0,
             quaternion_y=2**-0.5,
             quaternion_w=2**-0.5,
         ),
@@ -252,6 +256,48 @@ async def test_video_from_peer_superseded_by_new_control_is_rejected(
 
 
 @pytest.mark.anyio
+async def test_video_rpc_is_fenced_when_same_channel_replaces_control(
+    coordinator: CoordinatorServer,
+) -> None:
+    """A same-peer replacement Control generation aborts the old data RPC."""
+    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{coordinator.port}")
+    stub = service_pb2_grpc.CoordinatorServiceStub(channel)
+    first_seen: asyncio.Event = asyncio.Event()
+    coordinator._on_sample = lambda _event: first_seen.set()
+
+    async def open_control(camera: str) -> Any:
+        call: Any = stub.Control()
+        await call.write(control_pb2.NodeMessage(hello=control_pb2.NodeHello(
+            protocol_version=control_pb2.PROTOCOL_VERSION_5,
+            node_id="phone-1",
+            camera=camera,
+            capabilities=capability_pb2.NodeCapabilities(streams=[
+                capability_pb2.StreamCapability(stream_id=VIDEO_WIDE, supported=True),
+                capability_pb2.StreamCapability(stream_id=VIDEO_ULTRAWIDE, supported=True),
+            ]),
+        )))
+        assert (await call.read()).WhichOneof("msg") == "welcome"
+        return call
+
+    first_control: Any = await open_control("arkit-rgb")
+    video_call: Any = stub.StreamVideo()
+    second_control: Any | None = None
+    try:
+        await video_call.write(video_sample(coordinator.session_id, sequence=1, stream_id=VIDEO_WIDE))
+        await asyncio.wait_for(first_seen.wait(), timeout=1.0)
+        second_control = await open_control("rear-dual")
+        await video_call.write(video_sample(coordinator.session_id, sequence=2, stream_id=VIDEO_WIDE))
+        await video_call.done_writing()
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await video_call
+        assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    finally:
+        first_control.cancel()
+        if second_control is not None:
+            second_control.cancel()
+        video_call.cancel()
+        await channel.close()
+@pytest.mark.anyio
 async def test_control_handshake_returns_process_session_and_auto_start(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
@@ -321,10 +367,12 @@ async def test_control_handshake_does_not_start_capture_by_default() -> None:
 @pytest.mark.anyio
 async def test_start_capture_fires_capture_start_callback_once_per_command() -> None:
     """Every explicit START invokes its capture-boundary callback exactly once."""
-    capture_starts: list[None] = []
-    coordinator: CoordinatorServer = CoordinatorServer(
-        on_capture_start=lambda: capture_starts.append(None)
-    )
+    capture_starts: list[str] = []
+    def prepare_capture(camera: str) -> bool:
+        capture_starts.append(camera)
+        return True
+
+    coordinator: CoordinatorServer = CoordinatorServer(on_capture_start=prepare_capture)
     requests_finished: asyncio.Event = asyncio.Event()
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
@@ -332,6 +380,7 @@ async def test_start_capture_fires_capture_start_callback_once_per_command() -> 
             hello=control_pb2.NodeHello(
                 protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
+                camera="rear-dual",
             )
         )
         await requests_finished.wait()
@@ -348,6 +397,7 @@ async def test_start_capture_fires_capture_start_callback_once_per_command() -> 
             assert command.command.command_id == command_id
             assert command.command.type == control_pb2.COMMAND_TYPE_START
             assert len(capture_starts) == expected_count
+            assert capture_starts[-1] == "rear-dual"
     finally:
         requests_finished.set()
         await responses.aclose()
@@ -359,9 +409,10 @@ async def test_slow_capture_start_callback_does_not_block_event_loop() -> None:
     callback_started: threading.Event = threading.Event()
     callback_release: threading.Event = threading.Event()
 
-    def slow_capture_start() -> None:
+    def slow_capture_start(_camera: str) -> bool:
         callback_started.set()
         callback_release.wait(timeout=1.0)
+        return True
 
     coordinator: CoordinatorServer = CoordinatorServer(
         on_capture_start=slow_capture_start
@@ -390,9 +441,10 @@ async def test_start_fails_retryably_when_control_changes_during_rotation() -> N
     """Manual START never enters a queue superseded during its executor await."""
     coordinator: CoordinatorServer
 
-    def supersede_connection() -> None:
+    def supersede_connection(_camera: str) -> bool:
         coordinator._connection_token = "new-connection"
         coordinator._command_queue = asyncio.Queue()
+        return True
 
     coordinator = CoordinatorServer(on_capture_start=supersede_connection)
     old_queue: asyncio.Queue[control_pb2.CoordinatorMessage] = asyncio.Queue()
@@ -403,6 +455,56 @@ async def test_start_fails_retryably_when_control_changes_during_rotation() -> N
     with pytest.raises(RuntimeError, match="connection changed.*retry"):
         await coordinator.start_capture()
     assert old_queue.empty()
+
+
+@pytest.mark.anyio
+async def test_failed_capture_preparation_does_not_enqueue_start_and_can_retry() -> None:
+    """A failed recording boundary surfaces a retry and a healthy retry starts."""
+    outcomes: list[bool] = [False, True]
+
+    def prepare_capture(_camera: str) -> bool:
+        return outcomes.pop(0)
+
+    coordinator: CoordinatorServer = CoordinatorServer(on_capture_start=prepare_capture)
+    command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] = asyncio.Queue()
+    coordinator._connection_token = "connection"
+    coordinator._command_queue = command_queue
+    coordinator._pending_commands["connection"] = set()
+
+    with pytest.raises(RuntimeError, match="preparation failed.*retry"):
+        await coordinator.start_capture()
+    assert command_queue.empty()
+    assert coordinator._pending_commands["connection"] == set()
+
+    command_id: str = await coordinator.start_capture()
+    command: control_pb2.CoordinatorMessage = command_queue.get_nowait()
+    assert command.command.command_id == command_id
+    assert command.command.type == control_pb2.COMMAND_TYPE_START
+
+
+@pytest.mark.anyio
+async def test_failed_auto_start_preparation_does_not_enqueue_command() -> None:
+    """Auto-start closes after failed preparation without sending START."""
+    coordinator: CoordinatorServer = CoordinatorServer(
+        on_capture_start=lambda _camera: False,
+        auto_start=True,
+    )
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(hello=control_pb2.NodeHello(
+            protocol_version=control_pb2.PROTOCOL_VERSION_5,
+            node_id="phone-1",
+            camera="rear-dual",
+        ))
+        await asyncio.Event().wait()
+
+    responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
+        messages(), PeerContext("same-peer")
+    )
+    assert (await anext(responses)).WhichOneof("msg") == "welcome"
+    with pytest.raises(StopAsyncIteration):
+        await anext(responses)
+    assert all(not pending for pending in coordinator._pending_commands.values())
 
 
 @pytest.mark.anyio
@@ -866,7 +968,7 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
         yield pose_sample(coordinator.session_id, sequence=1)
         yield pose_sample(coordinator.session_id, sequence=3)
 
-    async with live_control(coordinator_stub):
+    async with live_control(coordinator_stub, camera="arkit-rgb"):
         summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
             samples()
         )
@@ -889,6 +991,140 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
     assert health.streams[POSE_ARKIT].sample_count == 2
     assert health.streams[POSE_ARKIT].last_sequence == 3
     assert health.streams[POSE_ARKIT].observed_drops == 1
+
+
+@pytest.mark.anyio
+async def test_dual_motion_pose_is_admitted_without_intrinsics(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Dual mode admits its advertised orientation-only CoreMotion stream."""
+    events: list[PoseSampleEvent] = []
+    coordinator._on_pose = events.append
+
+    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        sample: pose_pb2.PoseSample = pose_sample(
+            coordinator.session_id,
+            stream_id=POSE_MOTION,
+        )
+        sample.ClearField("intrinsics")
+        yield sample
+
+    async with live_control(
+        coordinator_stub,
+        camera="rear-dual",
+        video_stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+        extra_stream_ids=(POSE_MOTION,),
+    ):
+        summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(samples())
+
+    assert summary.received_count == 1
+    assert events[0].stream_id == POSE_MOTION
+    assert events[0].translation is None
+    assert events[0].intrinsics_fx_fy_cx_cy is None
+    assert events[0].resolution_wh is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "invalid_case",
+    [
+        "motion_translation",
+        "motion_zero_quaternion",
+        "motion_nonfinite_quaternion",
+        "motion_intrinsics",
+        "arkit_missing_intrinsics",
+        "arkit_invalid_intrinsics",
+        "arkit_invalid_resolution",
+    ],
+)
+async def test_pose_validation_rejects_before_identity_state_is_committed(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+    invalid_case: str,
+) -> None:
+    """Malformed per-stream pose measurements abort without consuming sequence."""
+    is_motion: bool = invalid_case.startswith("motion_")
+    stream_id: str = POSE_MOTION if is_motion else POSE_ARKIT
+    camera: str = "rear-dual" if is_motion else "arkit-rgb"
+    sample: pose_pb2.PoseSample = pose_sample(coordinator.session_id, stream_id=stream_id)
+    if is_motion:
+        sample.ClearField("intrinsics")
+    if invalid_case == "motion_translation":
+        sample.pose.translation_x = 1.0
+    elif invalid_case == "motion_zero_quaternion":
+        sample.pose.ClearField("quaternion_y")
+        sample.pose.ClearField("quaternion_w")
+    elif invalid_case == "motion_nonfinite_quaternion":
+        sample.pose.quaternion_x = math.nan
+    elif invalid_case == "motion_intrinsics":
+        sample.intrinsics.CopyFrom(pose_pb2.CameraIntrinsics(fx=1.0, fy=1.0, width=1, height=1))
+    elif invalid_case == "arkit_missing_intrinsics":
+        sample.ClearField("intrinsics")
+    elif invalid_case == "arkit_invalid_intrinsics":
+        sample.intrinsics.fx = math.inf
+    elif invalid_case == "arkit_invalid_resolution":
+        sample.intrinsics.width = 0
+
+    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield sample
+
+    extra_stream_ids: tuple[str, ...] = (POSE_MOTION,) if is_motion else ()
+    async with live_control(
+        coordinator_stub,
+        camera=camera,
+        video_stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE) if is_motion else (VIDEO_WIDE,),
+        extra_stream_ids=extra_stream_ids,
+    ):
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await coordinator_stub.StreamPoses(samples())
+        assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+        healthy: pose_pb2.PoseSample = pose_sample(coordinator.session_id, stream_id=stream_id)
+        if is_motion:
+            healthy.ClearField("intrinsics")
+
+        async def healthy_samples() -> AsyncIterator[pose_pb2.PoseSample]:
+            yield healthy
+
+        summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(healthy_samples())
+    assert summary.received_count == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("camera", "stream_id", "extra_stream_ids"),
+    [
+        ("rear-dual", POSE_ARKIT, ()),
+        ("arkit-rgb", POSE_MOTION, (POSE_MOTION,)),
+    ],
+)
+async def test_pose_admission_rejects_camera_stream_mismatches(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+    camera: str,
+    stream_id: str,
+    extra_stream_ids: tuple[str, ...],
+) -> None:
+    """Advertised pose IDs cannot cross the exact capture-mode boundary."""
+    events: list[PoseSampleEvent] = []
+    coordinator._on_pose = events.append
+
+    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        sample: pose_pb2.PoseSample = pose_sample(coordinator.session_id, stream_id=stream_id)
+        if stream_id == POSE_MOTION:
+            sample.ClearField("intrinsics")
+        yield sample
+
+    async with live_control(
+        coordinator_stub,
+        camera=camera,
+        extra_stream_ids=extra_stream_ids,
+    ):
+        summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(samples())
+
+    assert summary.received_count == 0
+    assert events == []
 
 
 @pytest.mark.anyio
@@ -1084,7 +1320,7 @@ async def test_epoch_and_sequence_state_persists_across_pose_rpcs(
     async def one_sample(epoch: int, sequence: int) -> AsyncIterator[pose_pb2.PoseSample]:
         yield pose_sample(coordinator.session_id, epoch=epoch, sequence=sequence)
 
-    async with live_control(coordinator_stub):
+    async with live_control(coordinator_stub, camera="arkit-rgb", video_stream_id=VIDEO_WIDE):
         first: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
             one_sample(epoch=2, sequence=2)
         )
@@ -1133,15 +1369,19 @@ async def test_capture_ids_must_be_nonzero_and_increase_per_stream_epoch(
     coordinator._on_pose = poses.append
 
     async def video_samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(coordinator.session_id, sequence=1, capture_id=0)
-        yield video_sample(coordinator.session_id, sequence=2, capture_id=5)
-        yield video_sample(coordinator.session_id, sequence=3, capture_id=5)
+        yield video_sample(coordinator.session_id, sequence=1, capture_id=0, stream_id=VIDEO_WIDE)
+        yield video_sample(coordinator.session_id, sequence=2, capture_id=5, stream_id=VIDEO_WIDE)
+        yield video_sample(coordinator.session_id, sequence=3, capture_id=5, stream_id=VIDEO_WIDE)
 
     async def pose_samples() -> AsyncIterator[pose_pb2.PoseSample]:
         yield pose_sample(coordinator.session_id, sequence=1, capture_id=7)
         yield pose_sample(coordinator.session_id, sequence=2, capture_id=6)
 
-    async with live_control(coordinator_stub):
+    async with live_control(
+        coordinator_stub,
+        camera="arkit-rgb",
+        video_stream_id=VIDEO_WIDE,
+    ):
         video_summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
             video_samples()
         )
@@ -1343,6 +1583,64 @@ async def test_depth_admission_rejects_camera_stream_mismatches(
 
     assert summary.received_count == 0
     assert depth_events == []
+
+
+@pytest.mark.anyio
+async def test_known_camera_modes_enforce_video_and_confidence_contracts(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Advertised capabilities cannot bypass known-mode exact stream sets."""
+    async def confidence_samples() -> AsyncIterator[depth_pb2.ConfidenceSample]:
+        yield depth_pb2.ConfidenceSample(
+            identity=sample_identity(coordinator.session_id, CONFIDENCE_ARKIT),
+            width=1, height=1, row_stride_bytes=1, data=b"\x01",
+        )
+
+    async with live_control(
+        coordinator_stub,
+        camera="rear-dual",
+        video_stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+    ):
+        confidence: depth_pb2.ConfidenceStreamSummary = await coordinator_stub.StreamConfidence(
+            confidence_samples()
+        )
+    assert confidence.received_count == 0
+
+    async def ultrawide_samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, stream_id=VIDEO_ULTRAWIDE)
+
+    async with live_control(
+        coordinator_stub,
+        camera="arkit-rgb",
+        video_stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+    ):
+        video: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(ultrawide_samples())
+    assert video.received_count == 0
+
+
+@pytest.mark.anyio
+async def test_unknown_camera_fallback_allows_only_advertised_video_and_imu(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Legacy camera strings cannot self-advertise pose or depth admission."""
+    async def pose_samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id)
+
+    async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
+        yield depth_pb2.DepthSample(
+            identity=sample_identity(coordinator.session_id, DEPTH_ARKIT),
+            width=1, height=1, row_stride_bytes=2,
+            encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+            unit_scale=0.001, data=b"\x01\x00",
+        )
+
+    async with live_control(coordinator_stub, camera="rear-ultra-wide"):
+        pose: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(pose_samples())
+        depth: depth_pb2.DepthStreamSummary = await coordinator_stub.StreamDepth(depth_samples())
+    assert pose.received_count == 0
+    assert depth.received_count == 0
 
 
 @pytest.mark.anyio

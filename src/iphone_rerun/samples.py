@@ -100,16 +100,16 @@ class VideoSampleEvent(SampleEventBase):
 
 @dataclass(slots=True, frozen=True)
 class PoseSampleEvent(SampleEventBase):
-    """One accepted ARKit camera pose and calibration sample."""
+    """One accepted full ARKit pose or orientation-only motion sample."""
 
-    translation: tuple[float, float, float]
-    """Camera position in the node-local ARKit world, in meters."""
+    translation: tuple[float, float, float] | None
+    """Measured ARKit camera position in meters; absent for motion attitude."""
     quaternion_xyzw: tuple[float, float, float, float]
     """Camera-to-world rotation quaternion in xyzw order."""
-    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float]
-    """Focal lengths and top-left-origin principal point, in pixels."""
-    resolution_wh: tuple[int, int]
-    """Native capture resolution as width and height."""
+    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float] | None
+    """ARKit focal lengths and principal point, absent for motion attitude."""
+    resolution_wh: tuple[int, int] | None
+    """ARKit capture resolution, absent for motion attitude."""
 
 
 @dataclass(slots=True, frozen=True)

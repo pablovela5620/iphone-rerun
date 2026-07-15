@@ -118,16 +118,28 @@ def domain_event(message: Message) -> MasterEvent | None:
     if isinstance(generated, pose_pb2.PoseSample):
         return PoseSampleEvent(
             **common,
-            translation=(generated.pose.translation_x, generated.pose.translation_y, generated.pose.translation_z),
+            translation=(
+                None
+                if identity.stream_id == "pose/motion"
+                else (generated.pose.translation_x, generated.pose.translation_y, generated.pose.translation_z)
+            ),
             quaternion_xyzw=(
                 generated.pose.quaternion_x, generated.pose.quaternion_y,
                 generated.pose.quaternion_z, generated.pose.quaternion_w,
             ),
             intrinsics_fx_fy_cx_cy=(
-                generated.intrinsics.fx, generated.intrinsics.fy,
-                generated.intrinsics.cx, generated.intrinsics.cy,
+                (
+                    generated.intrinsics.fx, generated.intrinsics.fy,
+                    generated.intrinsics.cx, generated.intrinsics.cy,
+                )
+                if generated.HasField("intrinsics")
+                else None
             ),
-            resolution_wh=(generated.intrinsics.width, generated.intrinsics.height),
+            resolution_wh=(
+                (generated.intrinsics.width, generated.intrinsics.height)
+                if generated.HasField("intrinsics")
+                else None
+            ),
         )
     if isinstance(generated, imu_pb2.ImuSample):
         return ImuSampleEvent(

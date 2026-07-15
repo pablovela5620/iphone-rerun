@@ -25,6 +25,35 @@ private func sample(
     )
 }
 
+@Test func recorderIngestsMotionPoseAsGenericTopic() async throws {
+    let root = try temporaryDirectory()
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: "motion-pose", nodeID: "node", clockID: "mach_absolute"
+    )
+    try await recorder.start()
+    var pose = IphoneRerun_V1_PoseSample()
+    pose.identity.streamID = "pose/motion"
+    pose.identity.sequence = 1
+    pose.pose.quaternionW = 1
+    await recorder.record(RecordedSample(
+        streamID: "pose/motion",
+        protoName: IphoneRerun_V1_PoseSample.protoMessageName,
+        sessionID: "session-1",
+        epoch: 1,
+        sequence: 1,
+        data: try pose.serializedData(),
+        ingestTimeNs: 1
+    ))
+    await recorder.finish()
+
+    let manifest = await recorder.currentManifest()
+    let channel = try #require(manifest.segments.first?.channels.first)
+    #expect(channel.streamID == "pose/motion")
+    #expect(channel.count == 1)
+    #expect(channel.sequenceRange.first == 1)
+    #expect(channel.sequenceRange.last == 1)
+}
+
 @Test func eachVideoChannelWaitsForItsOwnFirstKeyframe() async throws {
     let root = try temporaryDirectory()
     let recorder = try RecorderActor(

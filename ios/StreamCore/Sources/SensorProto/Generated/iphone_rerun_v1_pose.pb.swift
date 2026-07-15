@@ -8,11 +8,15 @@
 // For information on using the generated types, please see the documentation:
 //   https://github.com/apple/swift-protobuf/
 
-// ARKit camera pose and intrinsics stream (V2). Pose samples are their own
-// logical stream on the node's single channel; association with video is
-// exclusively by (node_id, stream_epoch, capture_id) — the exact same
-// ARFrame stamps one capture id onto both its VideoSample and PoseSample.
-// Never associate by arrival order or nearest wall time.
+// Per-stream pose semantics:
+// - "pose/arkit" is the full world_from_camera transform, with intrinsics
+//   from the same ARFrame. Association with video is exclusively by
+//   (node_id, stream_epoch, capture_id); never by arrival order or wall time.
+// - "pose/motion" is ORIENTATION-ONLY CoreMotion device attitude using
+//   xArbitraryZVertical: reference Z is up opposite gravity while yaw is
+//   arbitrary and may drift. Translation is identically zero and meaningless,
+//   and intrinsics are absent. It has its own capture ids and no video
+//   association.
 
 import SwiftProtobuf
 
@@ -26,7 +30,8 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
   typealias Version = _2
 }
 
-/// Camera pose in the node-local ARKit world frame.
+/// Full ARKit camera pose or orientation-only CoreMotion attitude. Interpret
+/// every field according to PoseSample.identity.stream_id as defined above.
 ///
 /// Conventions (see docs/arkit-conventions.md):
 /// - Source: ARCamera.transform (simd_float4x4, column-major memory order).
@@ -93,9 +98,9 @@ public nonisolated struct IphoneRerun_V1_CameraIntrinsics: Sendable {
   public init() {}
 }
 
-/// One camera pose + intrinsics sample from a single ARFrame.
-/// identity.capture_id equals the capture id of the VideoSample produced
-/// from the same ARFrame; identity.stream_id is "pose/arkit".
+/// One stream-specific pose sample. "pose/arkit" includes intrinsics and shares
+/// its capture id with video from the same ARFrame. "pose/motion" has no
+/// intrinsics and uses a pose-stream-local capture id.
 public nonisolated struct IphoneRerun_V1_PoseSample: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for

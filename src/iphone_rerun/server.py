@@ -1,6 +1,7 @@
 """Async gRPC coordinator for the V4 sensor protocol."""
 
 import asyncio
+import math
 import time
 from _thread import LockType
 from collections import deque
@@ -37,6 +38,9 @@ from iphone_rerun.streams import (
     DUAL_CAMERA,
     IMU_MOTION,
     POSE_ARKIT,
+    POSE_MOTION,
+    VIDEO_ULTRAWIDE,
+    VIDEO_WIDE,
 )
 from iphone_rerun.transfer_server import TransferServicer
 from iphone_rerun.v1 import (
@@ -61,6 +65,38 @@ THERMAL_STATE_NAMES: Final[dict[int, ThermalStatus]] = {
     capability_pb2.THERMAL_STATE_SERIOUS: "serious",
     capability_pb2.THERMAL_STATE_CRITICAL: "critical",
 }
+
+# Exact camera-mode -> stream-id admission contract for camera-specific RPCs.
+_ALLOWED_STREAMS_BY_CAMERA: Final[dict[str, dict[str, frozenset[str]]]] = {
+    "video": {
+        ARKIT_CAMERA: frozenset({VIDEO_WIDE}),
+        DUAL_CAMERA: frozenset({VIDEO_WIDE, VIDEO_ULTRAWIDE}),
+    },
+    "pose": {
+        ARKIT_CAMERA: frozenset({POSE_ARKIT}),
+        DUAL_CAMERA: frozenset({POSE_MOTION}),
+    },
+    "depth": {
+        ARKIT_CAMERA: frozenset({DEPTH_ARKIT}),
+        DUAL_CAMERA: frozenset({DEPTH_LIDAR}),
+    },
+    "confidence": {
+        ARKIT_CAMERA: frozenset({CONFIDENCE_ARKIT}),
+        DUAL_CAMERA: frozenset(),
+    },
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ControlFence:
+    """Immutable Control ownership captured when a data RPC starts."""
+
+    connection_token: str
+    """Opaque token identifying the owning Control RPC."""
+    generation: int
+    """Monotonic generation of the owning Control RPC."""
+    camera: str
+    """Camera mode advertised by the owning Control hello."""
 
 HealthState: TypeAlias = Literal[
     "disconnected", "connected", "ready", "streaming", "stalled", "error"
@@ -300,7 +336,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         on_depth: Callable[[DepthSampleEvent], None] | None = None,
         on_confidence: Callable[[ConfidenceSampleEvent], None] | None = None,
         on_calibration: Callable[[CalibrationEvent], None] | None = None,
-        on_capture_start: Callable[[], None] | None = None,
+        on_capture_start: Callable[[str], bool] | None = None,
         auto_start: bool = False,
         transfer_root: Path = Path("coordinator-recordings"),
     ) -> None:
@@ -315,7 +351,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             on_depth: Synchronous callback for each accepted depth event.
             on_confidence: Synchronous callback for each accepted confidence event.
             on_calibration: Synchronous callback for each valid camera calibration.
-            on_capture_start: Synchronous callback immediately before each START.
+            on_capture_start: Synchronous callback receiving the current camera
+                mode immediately before each START.
             auto_start: Whether a valid hello is immediately followed by START.
             transfer_root: Durable staging and accepted-segment root.
         """
@@ -328,7 +365,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._on_depth: Callable[[DepthSampleEvent], None] = on_depth or (lambda _event: None)
         self._on_confidence: Callable[[ConfidenceSampleEvent], None] = on_confidence or (lambda _event: None)
         self._on_calibration: Callable[[CalibrationEvent], None] = on_calibration or (lambda _event: None)
-        self._on_capture_start: Callable[[], None] = on_capture_start or (lambda: None)
+        self._on_capture_start: Callable[[str], bool] = on_capture_start or (
+            lambda _camera: True
+        )
         self.auto_start: bool = auto_start
         self.transfer: TransferServicer = TransferServicer(transfer_root)
         self._observation_root: Path = transfer_root / "observations"
@@ -523,10 +562,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         if pending_commands is None:
             raise RuntimeError("no node is connected")
         if command_type == control_pb2.COMMAND_TYPE_START:
-            await asyncio.get_running_loop().run_in_executor(
+            camera_mode: str = self.camera
+            prepared: bool = await asyncio.get_running_loop().run_in_executor(
                 None,
                 self._on_capture_start,
+                camera_mode,
             )
+            if not prepared:
+                raise RuntimeError("capture preparation failed; retry START")
             if (
                 self._connection_token != connection_token
                 or self._command_queue is not command_queue
@@ -634,10 +677,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 )
             )
             if self.auto_start and self._connection_token == connection_token:
-                await asyncio.get_running_loop().run_in_executor(
+                camera_mode: str = self.camera
+                prepared: bool = await asyncio.get_running_loop().run_in_executor(
                     None,
                     self._on_capture_start,
+                    camera_mode,
                 )
+                if not prepared:
+                    return
                 if (
                     self._connection_token != connection_token
                     or self._command_queue is not command_queue
@@ -863,7 +910,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> video_pb2.VideoStreamSummary:
         """Accept one ordered client-streaming video RPC."""
-        await self._require_active_peer(context, "video")
+        fence: ControlFence = await self._require_active_peer(context, "video")
         received_count: int = 0
         async for sample in request_iterator:
             identity: common_pb2.SampleIdentity = sample.identity
@@ -871,7 +918,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 identity,
                 context,
                 "video",
-                None,
+                fence,
             )
             if acceptance is None:
                 continue
@@ -911,16 +958,17 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         request_iterator: AsyncIterator[pose_pb2.PoseSample],
         context: Any,
     ) -> pose_pb2.PoseStreamSummary:
-        """Accept one ordered client-streaming ARKit pose RPC."""
-        await self._require_active_peer(context, "pose")
+        """Accept one ordered client-streaming full-pose or attitude RPC."""
+        fence: ControlFence = await self._require_active_peer(context, "pose")
         received_count: int = 0
         async for sample in request_iterator:
             identity: common_pb2.SampleIdentity = sample.identity
+            await self._validate_pose_sample(sample, context)
             acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
                 identity,
                 context,
                 "pose",
-                POSE_ARKIT,
+                fence,
             )
             if acceptance is None:
                 continue
@@ -936,9 +984,13 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 source_timestamp_ns=identity.source_timestamp_ns,
                 clock_domain_id=identity.clock_domain_id,
                 translation=(
-                    sample.pose.translation_x,
-                    sample.pose.translation_y,
-                    sample.pose.translation_z,
+                    None
+                    if identity.stream_id == POSE_MOTION
+                    else (
+                        sample.pose.translation_x,
+                        sample.pose.translation_y,
+                        sample.pose.translation_z,
+                    )
                 ),
                 quaternion_xyzw=(
                     sample.pose.quaternion_x,
@@ -947,12 +999,20 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     sample.pose.quaternion_w,
                 ),
                 intrinsics_fx_fy_cx_cy=(
-                    sample.intrinsics.fx,
-                    sample.intrinsics.fy,
-                    sample.intrinsics.cx,
-                    sample.intrinsics.cy,
+                    (
+                        sample.intrinsics.fx,
+                        sample.intrinsics.fy,
+                        sample.intrinsics.cx,
+                        sample.intrinsics.cy,
+                    )
+                    if sample.HasField("intrinsics")
+                    else None
                 ),
-                resolution_wh=(sample.intrinsics.width, sample.intrinsics.height),
+                resolution_wh=(
+                    (sample.intrinsics.width, sample.intrinsics.height)
+                    if sample.HasField("intrinsics")
+                    else None
+                ),
                 receive_monotonic=receive_monotonic,
                 admission_camera=acceptance[2],
                 control_generation=acceptance[3],
@@ -972,12 +1032,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> imu_pb2.ImuStreamSummary:
         """Accept one ordered client-streaming raw IMU RPC."""
-        await self._require_active_peer(context, "imu")
+        fence: ControlFence = await self._require_active_peer(context, "imu")
         received_count: int = 0
         async for sample in request_iterator:
             identity: common_pb2.SampleIdentity = sample.identity
             acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity, context, "imu", IMU_MOTION
+                identity, context, "imu", fence
             )
             if acceptance is None:
                 continue
@@ -1007,13 +1067,13 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> depth_pb2.DepthStreamSummary:
         """Accept one ordered client-streaming uint16 millimeter depth RPC."""
-        await self._require_active_peer(context, "depth")
+        fence: ControlFence = await self._require_active_peer(context, "depth")
         received_count: int = 0
         async for sample in request_iterator:
             await self._validate_depth_sample(sample, context)
             identity: common_pb2.SampleIdentity = sample.identity
             acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity, context, "depth", (DEPTH_ARKIT, DEPTH_LIDAR)
+                identity, context, "depth", fence
             )
             if acceptance is None:
                 continue
@@ -1048,7 +1108,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> depth_pb2.ConfidenceStreamSummary:
         """Accept one ordered client-streaming ARKit confidence RPC."""
-        await self._require_active_peer(context, "confidence")
+        fence: ControlFence = await self._require_active_peer(context, "confidence")
         received_count: int = 0
         async for sample in request_iterator:
             if not _validate_image_layout(
@@ -1061,7 +1121,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid confidence image layout")
             identity: common_pb2.SampleIdentity = sample.identity
             acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity, context, "confidence", CONFIDENCE_ARKIT
+                identity, context, "confidence", fence
             )
             if acceptance is None:
                 continue
@@ -1105,66 +1165,109 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         ):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid V4 depth image")
 
-    async def _require_active_peer(self, context: Any, stream_name: str) -> None:
-        """Require a data RPC to share the current Control transport peer."""
+    @staticmethod
+    async def _validate_pose_sample(sample: pose_pb2.PoseSample, context: Any) -> None:
+        """Reject poses that violate their stream-specific measurement contract."""
+        identity: common_pb2.SampleIdentity = sample.identity
+        quaternion_xyzw: tuple[float, float, float, float] = (
+            sample.pose.quaternion_x,
+            sample.pose.quaternion_y,
+            sample.pose.quaternion_z,
+            sample.pose.quaternion_w,
+        )
+        if not all(math.isfinite(value) for value in quaternion_xyzw) or sum(
+            value * value for value in quaternion_xyzw
+        ) == 0.0:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "pose quaternion must be finite and nonzero")
+        if identity.stream_id == POSE_MOTION:
+            translation_xyz: tuple[float, float, float] = (
+                sample.pose.translation_x,
+                sample.pose.translation_y,
+                sample.pose.translation_z,
+            )
+            if any(value != 0.0 for value in translation_xyz):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "motion pose translation must be zero")
+            if sample.HasField("intrinsics"):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "motion pose must not include intrinsics")
+        elif identity.stream_id == POSE_ARKIT:
+            if not sample.HasField("intrinsics"):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "ARKit pose requires intrinsics")
+            intrinsics: pose_pb2.CameraIntrinsics = sample.intrinsics
+            values: tuple[float, float, float, float] = (
+                intrinsics.fx,
+                intrinsics.fy,
+                intrinsics.cx,
+                intrinsics.cy,
+            )
+            if (
+                not all(math.isfinite(value) for value in values)
+                or intrinsics.fx <= 0.0
+                or intrinsics.fy <= 0.0
+                or intrinsics.width == 0
+                or intrinsics.height == 0
+            ):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "ARKit pose intrinsics and resolution must be valid")
+
+    async def _require_active_peer(self, context: Any, stream_name: str) -> ControlFence:
+        """Capture the Control owner of a data RPC sharing its transport peer."""
         active_peer: str | None = self._control_peer
-        if active_peer is None or context.peer() != active_peer:
+        connection_token: str | None = self._connection_token
+        if active_peer is None or connection_token is None or context.peer() != active_peer:
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
                 f"{stream_name} RPC must share the active Control connection",
             )
+        return ControlFence(
+            connection_token=connection_token,
+            generation=self._control_generation,
+            camera=self.camera,
+        )
 
     async def _accept_identity(
         self,
         identity: common_pb2.SampleIdentity,
         context: Any,
         stream_name: str,
-        expected_stream_id: str | tuple[str, ...] | None,
+        fence: ControlFence,
     ) -> tuple[int, float, str, int] | None:
-        """Apply shared peer, session, epoch, and sequence admission rules.
-
-        A None expected stream accepts any advertised video. A tuple admits
-        the advertised member matching the sample, as used by ARKit/LiDAR depth.
-        """
-        if context.peer() != self._control_peer:
+        """Apply generation, mode, capability, identity, and ordering rules."""
+        if (
+            context.peer() != self._control_peer
+            or self._connection_token != fence.connection_token
+            or self._control_generation != fence.generation
+        ):
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
-                f"{stream_name} RPC no longer shares the active Control connection",
+                f"{stream_name} RPC belongs to a superseded Control generation",
             )
         with self._health_lock:
             active_node_id: str = self._health.node_id
-            admission_camera: str = self._health.camera
+            admission_camera: str = fence.camera
             recording_id: str = self._health.recording.recording_id
-            control_generation: int = self._control_generation
-            admitted_stream_id: str = (
-                identity.stream_id
-                if expected_stream_id is None or isinstance(expected_stream_id, tuple)
-                else expected_stream_id
+            control_generation: int = fence.generation
+            admitted_stream_id: str = identity.stream_id
+            known_camera: bool = admission_camera in (ARKIT_CAMERA, DUAL_CAMERA)
+            allowed_for_known_camera: frozenset[str] = (
+                frozenset({IMU_MOTION})
+                if stream_name == "imu"
+                else _ALLOWED_STREAMS_BY_CAMERA[stream_name].get(admission_camera, frozenset())
             )
-            expected_matches: bool = (
-                expected_stream_id is None
-                or identity.stream_id == expected_stream_id
-                or (
-                    isinstance(expected_stream_id, tuple)
-                    and identity.stream_id in expected_stream_id
+            # Legacy/pre-V4.5 unknown camera strings retain advertised video/*
+            # and imu/motion only. Camera-specific depth and pose stay fenced.
+            stream_matches: bool = (
+                identity.stream_id in allowed_for_known_camera
+                if known_camera
+                else (
+                    (stream_name == "video" and identity.stream_id.startswith("video/"))
+                    or (stream_name == "imu" and identity.stream_id == IMU_MOTION)
                 )
-            )
-            expected_depth_by_camera: dict[str, str] = {
-                ARKIT_CAMERA: DEPTH_ARKIT,
-                DUAL_CAMERA: DEPTH_LIDAR,
-            }
-            camera_matches: bool = (
-                not isinstance(expected_stream_id, tuple)
-                or expected_depth_by_camera.get(admission_camera) == identity.stream_id
             )
             capability: CapabilityHealth | None = self._health.capabilities.get(
                 admitted_stream_id
             )
             if (
                 identity.node_id != active_node_id
-                or not expected_matches
-                or not camera_matches
-                or (expected_stream_id is None and not identity.stream_id.startswith("video/"))
+                or not stream_matches
                 or capability is None
                 or not capability.supported
             ):

@@ -1,5 +1,6 @@
 """Lifecycle contract checks for iOS capture sources outside SwiftPM."""
 
+import plistlib
 from pathlib import Path
 
 
@@ -72,19 +73,50 @@ def test_dual_encoded_callback_does_not_spawn_one_main_actor_task_per_frame() ->
 def test_imu_callbacks_reject_samples_queued_by_a_previous_capture() -> None:
     """A stopped CoreMotion callback cannot enter the next capture's epoch."""
     source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
-    start: str = source.split("func start()", maxsplit=1)[1]
+    start: str = source.split("func start(includeAttitude: Bool = false)", maxsplit=1)[1]
     start = start.split("func stop()", maxsplit=1)[0]
     stop: str = source.split("func stop()", maxsplit=1)[1]
 
     assert "state.generation &+= 1" in start
     assert "let generation = state.generation" in start
-    assert "guard state.active, state.generation == generation" in start
+    assert start.count("CaptureLifecycleGuard.isCurrent(") >= 2
     callback_index: int = start.index("callback(")
     lock_index: int = start.rindex("self.state.withLock", 0, callback_index)
     assert lock_index < callback_index
     assert "let values:" not in start
     assert "state.active = false" in stop
     assert "state.generation &+= 1" in stop
+
+
+def test_motion_attitude_uses_guarded_generation_and_in_flight_barrier() -> None:
+    """CoreMotion attitude cannot escape stop or a superseding capture."""
+    source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
+    motion: str = source.split("manager.startDeviceMotionUpdates", maxsplit=1)[1]
+    motion = motion.split("func stop()", maxsplit=1)[0]
+
+    assert "using: .xArbitraryZVertical" in motion
+    assert "CaptureLifecycleGuard.isCurrent(" in motion
+    assert "callbackGeneration: generation" in motion
+    callback_index: int = motion.index("callback(")
+    lock_index: int = motion.rindex("self.state.withLock", 0, callback_index)
+    assert lock_index < callback_index
+    assert "manager.stopDeviceMotionUpdates()" in source
+
+
+def test_core_motion_sources_have_a_truthful_bundle_usage_description() -> None:
+    """Starting any CoreMotion service requires the app's motion disclosure."""
+    source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
+    core_motion_starts: tuple[str, ...] = (
+        "startAccelerometerUpdates",
+        "startGyroUpdates",
+        "startDeviceMotionUpdates",
+    )
+    assert any(start in source for start in core_motion_starts)
+    with Path("ios/iPhoneRerun/Info.plist").open("rb") as plist_file:
+        info: dict[str, object] = plistlib.load(plist_file)
+    description: object | None = info.get("NSMotionUsageDescription")
+    assert isinstance(description, str)
+    assert "orients the camera rig" in description
 
 
 def test_video_payload_serialization_runs_outside_capture_mutex() -> None:

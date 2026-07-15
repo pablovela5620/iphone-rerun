@@ -32,6 +32,7 @@ targets:
       properties:
         NSCameraUsageDescription: Streams the rear ultra-wide camera to the Rerun coordinator on your Mac.
         NSLocalNetworkUsageDescription: Finds and connects to the Rerun coordinator on your local network.
+        NSMotionUsageDescription: Motion data orients the camera rig in the live 3D view.
         NSBonjourServices:
           - _iphone-rerun._tcp
         UIApplicationSupportsIndirectInputEvents: true

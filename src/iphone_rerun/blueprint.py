@@ -51,7 +51,11 @@ def _camera_views(node_id: str, camera: str, *, has_depth: bool) -> rrb.Containe
     if camera == DUAL_CAMERA:
         views: list[rrb.Spatial2DView | rrb.Spatial3DView] = [
             # The static rig also hosts dual-mode LiDAR when that stream lands.
-            rrb.Spatial3DView(name="rig", origin=dual_rig_entity(node_id)),
+            rrb.Spatial3DView(
+                name="rig",
+                origin="video",
+                contents=[f"+ {dual_rig_entity(node_id)}/**"],
+            ),
             rrb.Spatial2DView(name="wide", origin=dual_pinhole_entity(node_id, "wide")),
             rrb.Spatial2DView(name="ultrawide", origin=dual_pinhole_entity(node_id, "ultrawide")),
         ]

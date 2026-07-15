@@ -110,6 +110,7 @@ private struct VideoStreamState {
 
 private struct CaptureState: ~Copyable {
     var active = false
+    var poseEnabled = false
     var imuEnabled = false
     var depthEnabled = false
     var confidenceEnabled = false
@@ -117,6 +118,7 @@ private struct CaptureState: ~Copyable {
     var sessionID = ""
     var epoch: UInt64 = 0
     var nextPoseSequence: UInt64 = 1
+    var nextPoseCaptureID: UInt64 = 1
     var nextImuSequence: UInt64 = 1
     var nextImuCaptureID: UInt64 = 1
     var nextDepthSequence: UInt64 = 1
@@ -256,6 +258,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
     public nonisolated let primaryVideoStreamID: String
     /// Advertised depth stream for this capture mode.
     public nonisolated let activeDepthStreamID: String
+    /// Advertised pose stream for this capture mode.
+    public nonisolated let activePoseStreamID: String
 
     private let identity: NodeIdentity
     private let capabilities: NodeCapabilities
@@ -325,6 +329,15 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let resolvedCapabilities = capabilities ?? defaultCapabilities
         let videoStreamIDs = resolvedCapabilities.videoStreamIDs
         let primaryVideoStreamID = videoStreamIDs.first ?? NodeRuntimeStream.videoUltraWide
+        let supportedPoseStreams = resolvedCapabilities.streams.filter {
+            $0.supported && $0.streamID.hasPrefix(NodeRuntimeStream.posePrefix)
+        }
+        precondition(
+            supportedPoseStreams.count <= 1,
+            "capture mode advertised multiple supported pose streams"
+        )
+        let activePoseStreamID = supportedPoseStreams.first?.streamID
+            ?? (identity.camera == "rear-dual" ? NodeRuntimeStream.poseMotion : NodeRuntimeStream.pose)
         let supportedDepthStreams = resolvedCapabilities.streams.filter {
             $0.supported && $0.streamID.hasPrefix(NodeRuntimeStream.depthPrefix)
         }
@@ -339,6 +352,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         self.videoStreamIDs = videoStreamIDs
         self.primaryVideoStreamID = primaryVideoStreamID
         self.activeDepthStreamID = activeDepthStreamID
+        self.activePoseStreamID = activePoseStreamID
         self.videoCapacity = videoCapacity
         self.poseCapacity = poseCapacity
         self.imuCapacity = imuCapacity
@@ -508,6 +522,40 @@ public actor NodeRuntime<Transport: ClientTransport> {
         metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
     }
 
+    /// Enqueues one orientation-only CoreMotion attitude on the pose RPC.
+    public nonisolated func submitMotionPose(
+        sourceTimestampNs: Int64,
+        attitude: IphoneRerun_V1_CameraPose
+    ) {
+        captureState.withLock { state in
+            guard state.active, state.poseEnabled,
+                  activePoseStreamID == NodeRuntimeStream.poseMotion
+            else { return }
+            let sequence = state.nextPoseSequence
+            let captureID = state.nextPoseCaptureID
+            state.nextPoseSequence += 1
+            state.nextPoseCaptureID += 1
+            var sample = IphoneRerun_V1_PoseSample()
+            sample.identity = Self.sampleIdentity(
+                state: state,
+                streamID: activePoseStreamID,
+                sequence: sequence,
+                captureID: captureID,
+                sourceTimestampNs: sourceTimestampNs
+            )
+            sample.pose = attitude
+            if let data = try? sample.serializedData() {
+                self.submitRecorded(
+                    sample.identity,
+                    protoName: IphoneRerun_V1_PoseSample.protoMessageName,
+                    data: data
+                )
+            }
+            state.poseQueue?.enqueue(sample)
+        }
+        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
+    }
+
     /// Enqueues one independently delivered AVFoundation LiDAR depth frame.
     public nonisolated func submitDepthSample(
         sourceTimestampNs: Int64,
@@ -582,7 +630,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             video.payload = payload
 
             var poseIdentity = videoIdentity
-            poseIdentity.streamID = Self.poseStreamID
+            poseIdentity.streamID = activePoseStreamID
             poseIdentity.sequence = poseSequence
             var poseSample = IphoneRerun_V1_PoseSample()
             poseSample.identity = poseIdentity
@@ -814,7 +862,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             updated.streams[index].supported = capability?.supported ?? false
             updated.streams[index].detail = capability?.detail ?? "unknown stream"
             let isRequiredCaptureStream = videoStreamIDs.contains(request.streamID)
-                || request.streamID == Self.poseStreamID
+                || request.streamID == activePoseStreamID
             updated.streams[index].enabled = (isRequiredCaptureStream || request.enabled)
                 && (capability?.supported ?? false)
             if isRequiredCaptureStream, capability?.supported == true {
@@ -988,6 +1036,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 captureSubmissionBarrier.activate()
                 captureState.withLock { state in
                     state.active = true
+                    state.poseEnabled = isStreamEnabled(activePoseStreamID)
                     state.imuEnabled = isStreamEnabled(Self.imuStreamID)
                     state.depthEnabled = isStreamEnabled(activeDepthStreamID)
                     state.confidenceEnabled = state.depthEnabled
@@ -995,6 +1044,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     state.sessionID = sessionID
                     state.epoch = epoch
                     state.nextPoseSequence = 1
+                    state.nextPoseCaptureID = 1
                     state.nextCaptureID = 1
                     state.nextImuSequence = 1
                     state.nextImuCaptureID = 1
@@ -1053,7 +1103,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                         startVideoSender(client: client, streamID: streamID, queue: queue)
                     }
                 }
-                if identity.camera == "arkit-rgb" {
+                if isStreamEnabled(activePoseStreamID) {
                     startPoseSender(client: client, queue: poseQueue)
                 }
                 if isStreamEnabled(Self.imuStreamID) {
@@ -1484,7 +1534,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let depths = captureState.withLock {
             var values = $0.videoStates.mapValues { $0.queue.count }
             values.merge([
-                Self.poseStreamID: $0.poseQueue?.count ?? 0,
+                activePoseStreamID: $0.poseQueue?.count ?? 0,
                 Self.imuStreamID: $0.imuQueue?.count ?? 0,
                 activeDepthStreamID: $0.depthQueue?.count ?? 0,
                 Self.confidenceStreamID: $0.confidenceQueue?.count ?? 0,
@@ -1509,7 +1559,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             switch applied.streamID {
             case let streamID where videoTasks[streamID] != nil:
                 return make(streamID, metrics.videos[streamID] ?? 0, currentVideoDrops(streamID: streamID))
-            case Self.poseStreamID where poseTask != nil:
+            case activePoseStreamID where poseTask != nil:
                 return make(applied.streamID, metrics.pose, currentPoseDrops())
             case Self.imuStreamID where imuTask != nil:
                 return make(applied.streamID, metrics.imu, currentImuDrops())

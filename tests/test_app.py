@@ -244,7 +244,7 @@ def test_rotation_discards_queued_and_in_flight_events_from_previous_recording()
             self.recording_id: str = "recording-1"
             self.imu_timestamps: list[int] = []
 
-        def rotate_recording(self) -> str:
+        def rotate_recording(self, _camera_mode: str | None = None) -> str:
             self.recording_id = "recording-2"
             return self.recording_id
 
@@ -277,7 +277,7 @@ def test_rotation_discards_queued_and_in_flight_events_from_previous_recording()
         old, ARKIT_CAMERA, 1, recording_generation=0
     )
 
-    runtime._rotate_recording()
+    runtime._rotate_recording("arkit-rgb")
     runtime._log_event(in_flight)
     assert runtime._logging_queue.get(timeout=0.0) is None
 
@@ -301,7 +301,7 @@ def test_rotation_is_skipped_when_previous_generation_logging_is_stuck(
     """A wedged logging call cannot indefinitely block a capture boundary."""
 
     class BoundaryLogger(RecordingLogger):
-        def rotate_recording(self) -> str:
+        def rotate_recording(self, _camera_mode: str | None = None) -> str:
             self.recording_id = "recording-2"
             return self.recording_id
 
@@ -315,10 +315,12 @@ def test_rotation_is_skipped_when_previous_generation_logging_is_stuck(
     runtime._logging_queue = DisposableEventQueue(capacity=2)
 
     started_at: float = time.monotonic()
-    runtime._rotate_recording()
+    rotated: bool = runtime._rotate_recording("rear-dual")
     elapsed: float = time.monotonic() - started_at
 
     assert elapsed < 2.5
+    assert rotated is False
+    assert runtime._logging_generation == 7
     assert logger.recording_id == "recording-test"
     assert "generation 7 is stuck" in capsys.readouterr().out
 
@@ -329,7 +331,7 @@ def test_rotation_failure_keeps_current_recording(
     """A failed finite stream flush degrades START without replacing the sink."""
 
     class FailingLogger(RecordingLogger):
-        def rotate_recording(self) -> str:
+        def rotate_recording(self, _camera_mode: str | None = None) -> str:
             raise RuntimeError("flush timed out")
 
     runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
@@ -341,8 +343,10 @@ def test_rotation_failure_keeps_current_recording(
     runtime._logging_rotating = False
     runtime._logging_queue = DisposableEventQueue(capacity=2)
 
-    runtime._rotate_recording()
+    rotated: bool = runtime._rotate_recording("arkit-rgb")
 
+    assert rotated is False
+    assert runtime._logging_generation == 1
     assert logger.recording_id == "recording-test"
     assert "viewer rotation failed: flush timed out" in capsys.readouterr().out
 

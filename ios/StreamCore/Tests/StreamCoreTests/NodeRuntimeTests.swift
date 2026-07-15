@@ -444,6 +444,81 @@ private actor InProcessClientFactory {
     _ = await serverTask.result
 }
 
+@Test func captureModeCapabilitiesAdvertiseOnlyTheirPoseStreamEnabled() {
+    let dual = NodeCapabilities.captureMode(
+        camera: "rear-dual",
+        videoStreamIDs: [NodeRuntimeStream.videoWide, NodeRuntimeStream.videoUltraWide],
+        supportsImu: true,
+        supportsMotionAttitude: true,
+        supportsArkitDepth: false,
+        supportsLidarDepth: false
+    )
+    let arkit = NodeCapabilities.captureMode(
+        camera: "arkit-rgb",
+        videoStreamIDs: [NodeRuntimeStream.videoWide],
+        supportsImu: true,
+        supportsMotionAttitude: true,
+        supportsArkitDepth: false,
+        supportsLidarDepth: false
+    )
+
+    #expect(dual.capability(for: NodeRuntimeStream.poseMotion)?.supported == true)
+    #expect(dual.capability(for: NodeRuntimeStream.pose) == nil)
+    #expect(dual.initialAppliedConfiguration().streams.first {
+        $0.streamID == NodeRuntimeStream.poseMotion
+    }?.enabled == true)
+    #expect(arkit.capability(for: NodeRuntimeStream.pose)?.supported == true)
+    #expect(arkit.capability(for: NodeRuntimeStream.poseMotion) == nil)
+}
+
+@Test func dualMotionAttitudeUsesPoseSenderWithOwnCaptureIdentity() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator()
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-dual", model: "iPhone", camera: "rear-dual"),
+        capabilities: NodeCapabilities.captureMode(
+            camera: "rear-dual",
+            videoStreamIDs: [NodeRuntimeStream.videoWide, NodeRuntimeStream.videoUltraWide],
+            supportsImu: false,
+            supportsMotionAttitude: true,
+            supportsArkitDepth: false,
+            supportsLidarDepth: false
+        ),
+        epochStore: InMemoryEpochStore(),
+        transportFactory: { transport.client }
+    )
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "start")
+    try await eventually("streaming") { await runtime.snapshot().state == .streaming }
+
+    var attitude = IphoneRerun_V1_CameraPose()
+    attitude.quaternionW = 1
+    runtime.submitMotionPose(sourceTimestampNs: 100, attitude: attitude)
+    runtime.submitMotionPose(sourceTimestampNs: 200, attitude: attitude)
+    try await eventually("motion attitudes delivered") { await service.poses().count == 2 }
+
+    let poses = await service.poses()
+    #expect(poses.map(\.identity.streamID) == ["pose/motion", "pose/motion"])
+    #expect(poses.map(\.identity.sequence) == [1, 2])
+    #expect(poses.map(\.identity.captureID) == [1, 2])
+    #expect(poses.allSatisfy { $0.identity.streamEpoch == 1 })
+    #expect(poses.allSatisfy { !$0.hasIntrinsics })
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+@Test func lifecycleGuardRejectsCallbacksFromStoppedGeneration() {
+    #expect(CaptureLifecycleGuard.isCurrent(active: true, generation: 4, callbackGeneration: 4))
+    #expect(!CaptureLifecycleGuard.isCurrent(active: false, generation: 5, callbackGeneration: 4))
+    #expect(!CaptureLifecycleGuard.isCurrent(active: true, generation: 6, callbackGeneration: 4))
+}
+
 @Test func calibrationIsReportedAfterStartAckAndResentForNewEpoch() async throws {
     let transport = InProcessTransport()
     let service = MockCoordinator(sessionID: "calibration-session")

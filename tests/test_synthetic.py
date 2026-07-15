@@ -17,6 +17,7 @@ from iphone_rerun.synthetic_client import SyntheticNode
 from iphone_rerun.streams import (
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
+    DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
     VIDEO_WIDE,
@@ -73,7 +74,8 @@ def test_coordinator_configuration_ids_are_advertised_by_synthetic_node() -> Non
         for stream in ("video", "pose", "imu", "depth", "confidence")
     }
 
-    assert configured_ids <= advertised_ids
+    assert configured_ids - {DEPTH_LIDAR} <= advertised_ids
+    assert DEPTH_LIDAR in configured_ids
     assert VIDEO_WIDE in advertised_ids
     assert VIDEO_WIDE not in configured_ids
 

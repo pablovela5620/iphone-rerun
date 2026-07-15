@@ -86,6 +86,137 @@ import Testing
     #expect(converted.data == Data([1, 0, 2, 0, 232, 3, 196, 9]))
 }
 
+@Test func float16DepthExpandsToTightlyPackedFloat32Rows() {
+    let source: [Float16] = [1.0, 2.5, 99.0, 3.25, 4.0, 99.0]
+    let result = source.withUnsafeBufferPointer {
+        DepthConversion.float32Meters(values: $0, width: 2, height: 2, sourceRowStride: 3)
+    }
+    #expect(result == [1.0, 2.5, 3.25, 4.0])
+}
+
+@Test func float16DirectDepthPackingMatchesTwoPassReferenceForStridedValues() {
+    let source: [Float16] = [
+        .nan, .infinity, -.infinity, 99,
+        -1, 0, 0.0015, 99,
+        65.5, 65.56, Float16.greatestFiniteMagnitude, 99,
+    ]
+    let direct = source.withUnsafeBufferPointer {
+        DepthConversion.uint16MillimetersLE(
+            values: $0, width: 3, height: 3, sourceRowStride: 4
+        )
+    }
+    let float32 = source.withUnsafeBufferPointer {
+        DepthConversion.float32Meters(
+            values: $0, width: 3, height: 3, sourceRowStride: 4
+        )
+    }
+    let reference = float32.withUnsafeBufferPointer {
+        DepthConversion.uint16MillimetersLE(
+            values: $0, width: 3, height: 3, sourceRowStride: 3
+        )
+    }
+
+    #expect(direct == reference)
+}
+
+@Test func lidarMulticamSelectionRequiresPairingAndDepthFormat() {
+    let eligible = MultiCamDepthCandidate(
+        isLidar: true, pairedWithUltraWide: true, width: 1280, height: 720,
+        supports30FPS: true, isMultiCamSupported: true,
+        depthFloat16PixelCounts: [256 * 192, 320 * 240]
+    )
+    #expect(MultiCamDepthSelection.eligible(eligible))
+    #expect(!MultiCamDepthSelection.eligible(MultiCamDepthCandidate(
+        isLidar: true, pairedWithUltraWide: false, width: 1280, height: 720,
+        supports30FPS: true, isMultiCamSupported: true,
+        depthFloat16PixelCounts: [256 * 192]
+    )))
+    #expect(!MultiCamDepthSelection.eligible(MultiCamDepthCandidate(
+        isLidar: true, pairedWithUltraWide: true, width: 1280, height: 720,
+        supports30FPS: true, isMultiCamSupported: true,
+        depthFloat16PixelCounts: []
+    )))
+    #expect(MultiCamDepthSelection.largestDepthFormatIndex(
+        pixelCounts: eligible.depthFloat16PixelCounts
+    ) == 1)
+}
+
+@Test func depthOutputWiringIsRequestedOnlyForEligibleRunningCapture() {
+    #expect(MultiCamDepthSelection.shouldWireDepthOutput(
+        depthEnabled: true, sessionRunning: true, lidarActive: true, hasDepthOutput: false
+    ))
+    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+        depthEnabled: false, sessionRunning: true, lidarActive: true, hasDepthOutput: false
+    ))
+    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+        depthEnabled: true, sessionRunning: false, lidarActive: true, hasDepthOutput: false
+    ))
+    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+        depthEnabled: true, sessionRunning: true, lidarActive: false, hasDepthOutput: false
+    ))
+    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+        depthEnabled: true, sessionRunning: true, lidarActive: true, hasDepthOutput: true
+    ))
+}
+
+@Test func replacementDualRuntimeResetsDepthAfterDualArkitDualLifecycle() {
+    let dualCapabilities = NodeCapabilities(streams: [
+        NodeStreamCapability(streamID: NodeRuntimeStream.videoWide, supported: true),
+        NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
+        NodeStreamCapability(streamID: NodeRuntimeStream.depthLidar, supported: true),
+    ])
+    var firstDual = dualCapabilities.initialAppliedConfiguration()
+    firstDual.streams[firstDual.streams.firstIndex {
+        $0.streamID == NodeRuntimeStream.depthLidar
+    }!].enabled = true
+    #expect(MultiCamDepthSelection.depthEnabled(
+        in: firstDual,
+        streamID: NodeRuntimeStream.depthLidar
+    ))
+
+    let arkit = NodeCapabilities(streams: [
+        NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
+        NodeStreamCapability(streamID: NodeRuntimeStream.depth, supported: true),
+    ]).initialAppliedConfiguration()
+    #expect(!MultiCamDepthSelection.depthEnabled(
+        in: arkit,
+        streamID: NodeRuntimeStream.depth
+    ))
+
+    let replacementDual = dualCapabilities.initialAppliedConfiguration()
+    let replacementDepthEnabled = MultiCamDepthSelection.depthEnabled(
+        in: replacementDual,
+        streamID: NodeRuntimeStream.depthLidar
+    )
+    #expect(!replacementDepthEnabled)
+    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+        depthEnabled: replacementDepthEnabled,
+        sessionRunning: false,
+        lidarActive: true,
+        hasDepthOutput: false
+    ))
+}
+
+@Test func dualLidarCapabilityAdvertisesDisabledDepthWithoutConfidence() {
+    let noLidar = NodeCapabilities(streams: [
+        NodeStreamCapability(streamID: NodeRuntimeStream.videoWide, supported: true),
+        NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
+        NodeStreamCapability(streamID: NodeRuntimeStream.depth, supported: false),
+        NodeStreamCapability(streamID: NodeRuntimeStream.confidence, supported: false),
+    ])
+    #expect(noLidar.protobuf.streams.map(\.streamID) == [
+        "video/wide", "video/ultrawide", "depth/arkit", "confidence/arkit",
+    ])
+
+    let lidar = NodeCapabilities(streams: noLidar.streams + [
+        NodeStreamCapability(streamID: NodeRuntimeStream.depthLidar, supported: true),
+    ])
+    let applied = lidar.initialAppliedConfiguration()
+    #expect(lidar.protobuf.streams.last?.streamID == "depth/lidar")
+    #expect(applied.streams.first { $0.streamID == "depth/lidar" }?.enabled == false)
+    #expect(!lidar.streams.contains { $0.streamID == "confidence/lidar" })
+}
+
 // MARK: - Backoff
 
 @Test func backoffDoublesToCapWithoutJitter() {

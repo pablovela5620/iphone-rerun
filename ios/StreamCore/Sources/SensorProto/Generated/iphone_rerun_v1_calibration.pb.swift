@@ -29,16 +29,18 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
   typealias Version = _2
 }
 
-/// Calibration for one video stream, valid for one stream epoch.
+/// Calibration for one camera-bearing stream, valid for one stream epoch.
 public nonisolated struct IphoneRerun_V1_CameraCalibration: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The video stream this calibration describes, e.g. "video/wide".
+  /// The stream this calibration describes, e.g. "video/wide" or "depth/lidar".
   public var streamID: String = String()
 
-  /// Pinhole intrinsics at the streamed resolution.
+  /// Pinhole intrinsics at the declared reference dimensions. For depth/lidar,
+  /// these are AVCameraCalibrationData.intrinsicMatrixReferenceDimensions and
+  /// consumers scale them to the delivered depth-map dimensions.
   public var intrinsics: IphoneRerun_V1_CameraIntrinsics {
     get {_intrinsics ?? IphoneRerun_V1_CameraIntrinsics()}
     set {_intrinsics = newValue}

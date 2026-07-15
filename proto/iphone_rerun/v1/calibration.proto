@@ -13,11 +13,13 @@ package iphone_rerun.v1;
 
 import "iphone_rerun/v1/pose.proto";
 
-// Calibration for one video stream, valid for one stream epoch.
+// Calibration for one camera-bearing stream, valid for one stream epoch.
 message CameraCalibration {
-  // The video stream this calibration describes, e.g. "video/wide".
+  // The stream this calibration describes, e.g. "video/wide" or "depth/lidar".
   string stream_id = 1;
-  // Pinhole intrinsics at the streamed resolution.
+  // Pinhole intrinsics at the declared reference dimensions. For depth/lidar,
+  // these are AVCameraCalibrationData.intrinsicMatrixReferenceDimensions and
+  // consumers scale them to the delivered depth-map dimensions.
   CameraIntrinsics intrinsics = 2;
   // Stream id of the reference camera the extrinsic is relative to;
   // empty for the reference camera itself.

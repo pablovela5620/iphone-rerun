@@ -11,6 +11,7 @@ ULTRAWIDE_CAMERA: Final[str] = "rear-ultra-wide"
 POSE_ARKIT: Final[str] = "pose/arkit"
 IMU_MOTION: Final[str] = "imu/motion"
 DEPTH_ARKIT: Final[str] = "depth/arkit"
+DEPTH_LIDAR: Final[str] = "depth/lidar"
 CONFIDENCE_ARKIT: Final[str] = "confidence/arkit"
 
 
@@ -36,4 +37,19 @@ def dual_camera_entity(node_id: str, camera: str) -> str:
 
 def dual_video_entity(node_id: str, camera: str) -> str:
     """Return one encoded-video entity below a dual camera."""
-    return f"{dual_camera_entity(node_id, camera)}/video"
+    return f"{dual_pinhole_entity(node_id, camera)}/video"
+
+
+def dual_pinhole_entity(node_id: str, camera: str) -> str:
+    """Return one calibrated pinhole below a dual camera transform."""
+    return f"{dual_camera_entity(node_id, camera)}/pinhole"
+
+
+def dual_pinhole_lowres_entity(node_id: str) -> str:
+    """Return the LiDAR-resolution pinhole below the dual wide camera."""
+    return f"{dual_camera_entity(node_id, 'wide')}/pinhole_lowres"
+
+
+def dual_depth_entity(node_id: str) -> str:
+    """Return dual-mode LiDAR depth below its scaled wide pinhole."""
+    return f"{dual_pinhole_lowres_entity(node_id)}/depth"

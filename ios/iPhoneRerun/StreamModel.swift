@@ -141,8 +141,10 @@ final class StreamModel {
 
         let source = activeSource()
         let selectedMode = mode
-        let supportsDepth = selectedMode == .arkit
+        let supportsArkitDepth = selectedMode == .arkit
             && ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+        let supportsLidarDepth = selectedMode == .dual
+            && MultiCamSource.lidarCapabilityAvailable()
         let supportsImu = imuSource.isAvailable
         let unavailableDepth = "no LiDAR/sceneDepth on this device"
         let poseDetail = selectedMode == .dual
@@ -151,7 +153,7 @@ final class StreamModel {
         let videoCapabilities = selectedMode.videoStreamIDs.map {
             NodeStreamCapability(streamID: $0, supported: true)
         }
-        let capabilities = NodeCapabilities(streams: videoCapabilities + [
+        var optionalCapabilities = [
             NodeStreamCapability(
                 streamID: NodeRuntimeStream.pose,
                 supported: selectedMode == .arkit,
@@ -164,15 +166,22 @@ final class StreamModel {
             ),
             NodeStreamCapability(
                 streamID: NodeRuntimeStream.depth,
-                supported: supportsDepth,
-                detail: supportsDepth ? "" : unavailableDepth
+                supported: supportsArkitDepth,
+                detail: supportsArkitDepth ? "" : unavailableDepth
             ),
             NodeStreamCapability(
                 streamID: NodeRuntimeStream.confidence,
-                supported: supportsDepth,
-                detail: supportsDepth ? "" : unavailableDepth
+                supported: supportsArkitDepth,
+                detail: supportsArkitDepth ? "" : unavailableDepth
             ),
-        ])
+        ]
+        if supportsLidarDepth {
+            optionalCapabilities.append(NodeStreamCapability(
+                streamID: NodeRuntimeStream.depthLidar,
+                supported: true
+            ))
+        }
+        let capabilities = NodeCapabilities(streams: videoCapabilities + optionalCapabilities)
         let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
         let runtime = NetworkNodeRuntime(
             target: target,
@@ -198,11 +207,17 @@ final class StreamModel {
                     }
                 },
                 onConfigurationChange: { [weak self] applied in
-                    guard selectedMode == .arkit else { return }
-                    let enabled = applied.streams.first {
-                        $0.streamID == NodeRuntimeStream.depth
-                    }?.enabled == true
-                    await self?.arkitSource.setDepthEnabled(enabled)
+                    let depthStreamID = selectedMode == .arkit
+                        ? NodeRuntimeStream.depth : NodeRuntimeStream.depthLidar
+                    let enabled = MultiCamDepthSelection.depthEnabled(
+                        in: applied,
+                        streamID: depthStreamID
+                    )
+                    if selectedMode == .arkit {
+                        await self?.arkitSource.setDepthEnabled(enabled)
+                    } else {
+                        await self?.multiCamSource.setDepthEnabled(enabled)
+                    }
                 },
                 onRequestKeyframe: {
                     source.requestKeyframe()
@@ -217,6 +232,17 @@ final class StreamModel {
         self.runtime = runtime
         currentTarget = target
         configureCaptureCallbacks(runtime: runtime, mode: selectedMode, generation: generation)
+        let initialApplied = await runtime.appliedConfigurationSnapshot()
+        let initialDepthEnabled = MultiCamDepthSelection.depthEnabled(
+            in: initialApplied,
+            streamID: selectedMode == .arkit
+                ? NodeRuntimeStream.depth : NodeRuntimeStream.depthLidar
+        )
+        if selectedMode == .arkit {
+            await arkitSource.setDepthEnabled(initialDepthEnabled)
+        } else {
+            await multiCamSource.setDepthEnabled(initialDepthEnabled)
+        }
         runtime.updateHealth(
             thermalState: Self.currentThermalState(),
             batteryLevel: UIDevice.current.batteryLevel
@@ -262,6 +288,13 @@ final class StreamModel {
                 codecConfigId: config,
                 payload: data
             )
+        }
+        multiCamSource.onDepthSample = { [weak runtime] ptsNs, depth in
+            guard mode == .dual else { return }
+            runtime?.submitDepthSample(sourceTimestampNs: ptsNs, packed: depth)
+        }
+        multiCamSource.onCalibrationAvailable = { [weak runtime] in
+            Task { await runtime?.reportCalibration() }
         }
         let onError: @Sendable (String) -> Void = { [weak self] message in
             Task { @MainActor in

@@ -30,8 +30,11 @@ from iphone_rerun.samples import (
 )
 from iphone_rerun.status import ThermalStatus
 from iphone_rerun.streams import (
+    ARKIT_CAMERA,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
+    DEPTH_LIDAR,
+    DUAL_CAMERA,
     IMU_MOTION,
     POSE_ARKIT,
 )
@@ -721,8 +724,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             events: list[CalibrationEvent] = []
             for camera in report.cameras:
                 capability: CapabilityHealth | None = self._health.capabilities.get(camera.stream_id)
+                calibration_stream_matches: bool = (
+                    camera.stream_id.startswith("video/")
+                    or (
+                        camera.stream_id == DEPTH_LIDAR
+                        and self._health.camera == DUAL_CAMERA
+                    )
+                )
                 if (
-                    not camera.stream_id.startswith("video/")
+                    not calibration_stream_matches
                     or capability is None
                     or not capability.supported
                 ):
@@ -1003,7 +1013,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await self._validate_depth_sample(sample, context)
             identity: common_pb2.SampleIdentity = sample.identity
             acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity, context, "depth", DEPTH_ARKIT
+                identity, context, "depth", (DEPTH_ARKIT, DEPTH_LIDAR)
             )
             if acceptance is None:
                 continue
@@ -1109,12 +1119,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         identity: common_pb2.SampleIdentity,
         context: Any,
         stream_name: str,
-        expected_stream_id: str | None,
+        expected_stream_id: str | tuple[str, ...] | None,
     ) -> tuple[int, float, str, int] | None:
         """Apply shared peer, session, epoch, and sequence admission rules.
 
-        A None expected_stream_id accepts any supported video stream advertised
-        by the hello. This covers both single-camera and dual-camera nodes.
+        A None expected stream accepts any advertised video. A tuple admits
+        the advertised member matching the sample, as used by ARKit/LiDAR depth.
         """
         if context.peer() != self._control_peer:
             await context.abort(
@@ -1126,13 +1136,34 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             admission_camera: str = self._health.camera
             recording_id: str = self._health.recording.recording_id
             control_generation: int = self._control_generation
-            admitted_stream_id: str = identity.stream_id if expected_stream_id is None else expected_stream_id
+            admitted_stream_id: str = (
+                identity.stream_id
+                if expected_stream_id is None or isinstance(expected_stream_id, tuple)
+                else expected_stream_id
+            )
+            expected_matches: bool = (
+                expected_stream_id is None
+                or identity.stream_id == expected_stream_id
+                or (
+                    isinstance(expected_stream_id, tuple)
+                    and identity.stream_id in expected_stream_id
+                )
+            )
+            expected_depth_by_camera: dict[str, str] = {
+                ARKIT_CAMERA: DEPTH_ARKIT,
+                DUAL_CAMERA: DEPTH_LIDAR,
+            }
+            camera_matches: bool = (
+                not isinstance(expected_stream_id, tuple)
+                or expected_depth_by_camera.get(admission_camera) == identity.stream_id
+            )
             capability: CapabilityHealth | None = self._health.capabilities.get(
                 admitted_stream_id
             )
             if (
                 identity.node_id != active_node_id
-                or identity.stream_id != admitted_stream_id
+                or not expected_matches
+                or not camera_matches
                 or (expected_stream_id is None and not identity.stream_id.startswith("video/"))
                 or capability is None
                 or not capability.supported

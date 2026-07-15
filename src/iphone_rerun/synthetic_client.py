@@ -11,6 +11,7 @@ import tyro
 
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT
 from iphone_rerun.streams import (
+    ARKIT_CAMERA,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
     IMU_MOTION,
@@ -146,7 +147,7 @@ class SyntheticNode:
                     protocol_version=control_pb2.PROTOCOL_VERSION_5,
                     node_id=NODE_ID,
                     model="synthetic",
-                    camera="pattern",
+                    camera=ARKIT_CAMERA,
                     capabilities=capability_pb2.NodeCapabilities(
                         streams=[
                             capability_pb2.StreamCapability(

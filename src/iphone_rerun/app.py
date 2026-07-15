@@ -44,6 +44,7 @@ from iphone_rerun.streams import (
     ARKIT_CAMERA,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
+    DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
 )
@@ -73,6 +74,7 @@ def build_configuration_request(
         POSE_ARKIT: True,
         IMU_MOTION: imu_enabled,
         DEPTH_ARKIT: depth_enabled,
+        DEPTH_LIDAR: depth_enabled,
         CONFIDENCE_ARKIT: confidence_enabled,
     }
 
@@ -540,14 +542,13 @@ class CoordinatorRuntime:
         confidence_enabled: bool,
     ) -> str:
         """Thread-safely request the fixed V3 stream configuration."""
+        streams: dict[str, bool] = build_configuration_request(
+            imu_enabled,
+            depth_enabled,
+            confidence_enabled,
+        )
         future: Future[str] = asyncio.run_coroutine_threadsafe(
-            self.server.request_configuration(
-                build_configuration_request(
-                    imu_enabled,
-                    depth_enabled,
-                    confidence_enabled,
-                )
-            ),
+            self.server.request_configuration(streams),
             self.loop,
         )
         return future.result(timeout=10.0)

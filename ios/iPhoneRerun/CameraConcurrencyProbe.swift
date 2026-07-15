@@ -10,12 +10,14 @@ import Synchronization
 /// AVCaptureMultiCamSession run within the hardware budget? Every finding is
 /// logged with a "probe:" prefix; nothing here ships in normal capture.
 final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
-    AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    AVCaptureVideoDataOutputSampleBufferDelegate,
+    AVCaptureDepthDataOutputDelegate, @unchecked Sendable {
     enum Mode: String {
         case inventory
         case arkitThenUltrawide = "arkit-then-ultrawide"
         case ultrawideThenArkit = "ultrawide-then-arkit"
         case multicam
+        case multicamDepth = "multicam-depth"
         case calibration
     }
 
@@ -24,6 +26,7 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
         var single = 0
         var multiWide = 0
         var multiUltra = 0
+        var multiDepth = 0
         var intrinsicsLogged: Set<ObjectIdentifier> = []
     }
 
@@ -61,6 +64,8 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
             await runArkitPlusUltrawide(arkitFirst: false)
         case .multicam:
             await runMultiCam()
+        case .multicamDepth:
+            await runMultiCamDepth()
         case .calibration:
             await runCalibration()
         }
@@ -74,7 +79,10 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
             "probe: isMultiCamSupported=\(AVCaptureMultiCamSession.isMultiCamSupported)"
         )
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInDualWideCamera],
+            deviceTypes: [
+                .builtInWideAngleCamera, .builtInUltraWideCamera,
+                .builtInDualWideCamera, .builtInLiDARDepthCamera,
+            ],
             mediaType: .video,
             position: .back
         )
@@ -87,8 +95,12 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
                 let fps = format.videoSupportedFrameRateRanges
                     .map { "\(Int($0.minFrameRate))-\(Int($0.maxFrameRate))" }
                     .joined(separator: ",")
+                let depthSizes = format.supportedDepthDataFormats.map { depth in
+                    let dims = CMVideoFormatDescriptionGetDimensions(depth.formatDescription)
+                    return "\(dims.width)x\(dims.height)"
+                }.joined(separator: ",")
                 appLog.info(
-                    "probe: multicam-format \(device.deviceType.rawValue) \(size.width)x\(size.height) fps=\(fps) binned=\(format.isVideoBinned)"
+                    "probe: multicam-format \(device.deviceType.rawValue) \(size.width)x\(size.height) fps=\(fps) binned=\(format.isVideoBinned) depth=[\(depthSizes)]"
                 )
             }
         }
@@ -199,6 +211,151 @@ final class CameraConcurrencyProbe: NSObject, ARSessionDelegate,
                 "probe: multicam final hardwareCost=\(session.hardwareCost) pressureCost=\(session.systemPressureCost) running=\(session.isRunning)"
             )
             session.stopRunning()
+        }
+    }
+
+    // MARK: - MultiCam LiDAR depth + ultrawide
+
+    /// Can the LiDAR depth camera (wide video + depth) share a multicam
+    /// session with the ultrawide — i.e. is dual-camera depth possible?
+    private func runMultiCamDepth() async {
+        enum ProbeError: Error { case noDevice, cannotAdd }
+        do {
+            guard let lidar = AVCaptureDevice.default(
+                .builtInLiDARDepthCamera, for: .video, position: .back
+            ) else {
+                appLog.error("probe: multicam-depth no LiDAR depth camera on this device")
+                return
+            }
+            guard let ultra = AVCaptureDevice.default(
+                .builtInUltraWideCamera, for: .video, position: .back
+            ) else { throw ProbeError.noDevice }
+
+            let session = AVCaptureMultiCamSession()
+            observe(session, label: "multicam-depth-session")
+            session.beginConfiguration()
+            try addLidarCamera(lidar, to: session)
+            appLog.info(
+                "probe: multicam-depth after-lidar hardwareCost=\(session.hardwareCost) pressureCost=\(session.systemPressureCost)"
+            )
+            try addCamera(ultra, kind: .multiUltra, to: session)
+            appLog.info(
+                "probe: multicam-depth after-ultrawide hardwareCost=\(session.hardwareCost) pressureCost=\(session.systemPressureCost)"
+            )
+            session.commitConfiguration()
+            guard session.hardwareCost <= 1.0 else {
+                appLog.error("probe: multicam-depth hardwareCost exceeds budget — not runnable")
+                return
+            }
+            multiCamSession = session
+            queue.async { session.startRunning() }
+        } catch {
+            appLog.error("probe: multicam-depth setup failed: \(error)")
+            return
+        }
+        await observeDeliveries(seconds: 10) { counts in
+            [
+                ("wide", counts.multiWide),
+                ("ultrawide", counts.multiUltra),
+                ("depth", counts.multiDepth),
+            ]
+        }
+        if let session = multiCamSession {
+            appLog.info(
+                "probe: multicam-depth final hardwareCost=\(session.hardwareCost) pressureCost=\(session.systemPressureCost) running=\(session.isRunning)"
+            )
+            session.stopRunning()
+        }
+    }
+
+    private func addLidarCamera(
+        _ device: AVCaptureDevice,
+        to session: AVCaptureMultiCamSession
+    ) throws {
+        enum ProbeError: Error { case noFormat, noDepthFormat, noPort, cannotAdd }
+        let target = device.formats.first { format in
+            guard format.isMultiCamSupported,
+                  !format.supportedDepthDataFormats.isEmpty else { return false }
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return size.width == 1280 && size.height == 720
+                && format.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= 30 && 30 <= $0.maxFrameRate
+                }
+        } ?? device.formats.first { format in
+            format.isMultiCamSupported && !format.supportedDepthDataFormats.isEmpty
+        }
+        guard let format = target else { throw ProbeError.noFormat }
+        let depthFormat = format.supportedDepthDataFormats.last { depth in
+            CMFormatDescriptionGetMediaSubType(depth.formatDescription)
+                == kCVPixelFormatType_DepthFloat16
+        } ?? format.supportedDepthDataFormats.last
+        guard let depthFormat else { throw ProbeError.noDepthFormat }
+        try device.lockForConfiguration()
+        device.activeFormat = format
+        device.activeDepthDataFormat = depthFormat
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+        device.unlockForConfiguration()
+        let videoSize = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        let depthSize = CMVideoFormatDescriptionGetDimensions(depthFormat.formatDescription)
+        appLog.info(
+            "probe: multicam-depth lidar video=\(videoSize.width)x\(videoSize.height) depth=\(depthSize.width)x\(depthSize.height)"
+        )
+
+        let input = try AVCaptureDeviceInput(device: device)
+        guard session.canAddInput(input) else { throw ProbeError.cannotAdd }
+        session.addInputWithNoConnections(input)
+        for port in input.ports {
+            appLog.info(
+                "probe: multicam-depth lidar port media=\(port.mediaType.rawValue) sourceType=\(port.sourceDeviceType?.rawValue ?? "nil")"
+            )
+        }
+        guard let videoPort = input.ports.first(where: { $0.mediaType == .video })
+        else { throw ProbeError.noPort }
+        let videoOutput = makeVideoOutput(kind: .multiWide)
+        guard session.canAddOutput(videoOutput) else { throw ProbeError.cannotAdd }
+        session.addOutputWithNoConnections(videoOutput)
+        let videoConnection = AVCaptureConnection(inputPorts: [videoPort], output: videoOutput)
+        guard session.canAddConnection(videoConnection) else { throw ProbeError.cannotAdd }
+        session.addConnection(videoConnection)
+        if videoConnection.isCameraIntrinsicMatrixDeliverySupported {
+            videoConnection.isCameraIntrinsicMatrixDeliveryEnabled = true
+        }
+
+        guard let depthPort = input.ports.first(where: { $0.mediaType == .depthData })
+        else {
+            appLog.error("probe: multicam-depth lidar input vends NO depth port")
+            throw ProbeError.noPort
+        }
+        let depthOutput = AVCaptureDepthDataOutput()
+        depthOutput.isFilteringEnabled = false
+        depthOutput.alwaysDiscardsLateDepthData = true
+        depthOutput.setDelegate(self, callbackQueue: queue)
+        guard session.canAddOutput(depthOutput) else { throw ProbeError.cannotAdd }
+        session.addOutputWithNoConnections(depthOutput)
+        let depthConnection = AVCaptureConnection(inputPorts: [depthPort], output: depthOutput)
+        guard session.canAddConnection(depthConnection) else { throw ProbeError.cannotAdd }
+        session.addConnection(depthConnection)
+        appLog.info(
+            "probe: multicam-depth added \(device.deviceType.rawValue) video+depth connections intrinsics=\(videoConnection.isCameraIntrinsicMatrixDeliveryEnabled)"
+        )
+    }
+
+    func depthDataOutput(
+        _ output: AVCaptureDepthDataOutput,
+        didOutput depthData: AVDepthData,
+        timestamp: CMTime,
+        connection: AVCaptureConnection
+    ) {
+        let isFirst = counts.withLock { counts -> Bool in
+            counts.multiDepth += 1
+            return counts.multiDepth == 1
+        }
+        if isFirst {
+            let map = depthData.depthDataMap
+            appLog.info(
+                "probe: multicam-depth first-depth type=\(depthData.depthDataType) \(CVPixelBufferGetWidth(map))x\(CVPixelBufferGetHeight(map)) quality=\(depthData.depthDataQuality.rawValue) accuracy=\(depthData.depthDataAccuracy.rawValue) calibration=\(depthData.cameraCalibrationData != nil)"
+            )
         }
     }
 

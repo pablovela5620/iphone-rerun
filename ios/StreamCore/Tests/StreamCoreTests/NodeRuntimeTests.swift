@@ -67,6 +67,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
     private var videoRPCEnds = 0
     private var poseRPCStarts = 0
     private var poseRPCEnds = 0
+    private var depthRPCStarts = 0
 
     init(
         sessionID: String = "session-1",
@@ -126,6 +127,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
     func hellos() -> Int { helloCount }
     func videoRPCCounts() -> (starts: Int, ends: Int) { (videoRPCStarts, videoRPCEnds) }
     func poseRPCCounts() -> (starts: Int, ends: Int) { (poseRPCStarts, poseRPCEnds) }
+    func depthRPCStartCount() -> Int { depthRPCStarts }
 
     func control(
         request: RPCAsyncSequence<IphoneRerun_V1_NodeMessage, any Error>,
@@ -212,6 +214,7 @@ private actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServicePr
         request: RPCAsyncSequence<IphoneRerun_V1_DepthSample, any Error>,
         context: ServerContext
     ) async throws -> IphoneRerun_V1_DepthStreamSummary {
+        depthRPCStarts += 1
         if blockDepthRPC {
             try await Task.sleep(for: .seconds(10))
         }
@@ -665,6 +668,61 @@ private actor InProcessClientFactory {
     #expect(depth.invalidValue == 0)
     #expect(depth.rowStrideBytes == 4)
     #expect(confidence.rowStrideBytes == 2)
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+@Test func supportedLidarDepthWinsOverEarlierUnsupportedArkitDepth() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator(sessionID: "session-lidar")
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let configuredDepth = Mutex(false)
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "rear-dual"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: "video/wide", supported: true),
+            NodeStreamCapability(streamID: "video/ultrawide", supported: true),
+            NodeStreamCapability(streamID: "pose/arkit", supported: false),
+            NodeStreamCapability(streamID: "imu/motion", supported: true),
+            NodeStreamCapability(streamID: "depth/arkit", supported: false),
+            NodeStreamCapability(streamID: "confidence/arkit", supported: false),
+            NodeStreamCapability(streamID: "depth/lidar", supported: true),
+        ]),
+        epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(onConfigurationChange: { applied in
+            configuredDepth.withLock { value in
+                value = applied.streams.first { $0.streamID == "depth/lidar" }?.enabled == true
+            }
+        }),
+        transportFactory: { transport.client }
+    )
+    #expect(runtime.activeDepthStreamID == "depth/lidar")
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.configure([("depth/lidar", true)], id: "lidar-on")
+    try await eventually("LiDAR configuration applied") {
+        configuredDepth.withLock { $0 }
+    }
+    service.send(.start, id: "start")
+    try await eventually("streaming") { await runtime.snapshot().state == .streaming }
+    try await eventually("depth sender started") { await service.depthRPCStartCount() == 1 }
+
+    runtime.submitDepthSample(
+        sourceTimestampNs: 123,
+        packed: PackedDepthBuffer(
+            width: 2,
+            height: 1,
+            rowStrideBytes: 4,
+            data: Data([1, 0, 2, 0])
+        )
+    )
+    try await eventually("LiDAR depth delivered") { await service.depths().count == 1 }
+    let depth = try #require(await service.depths().first)
+    #expect(depth.identity.streamID == "depth/lidar")
 
     service.endControl()
     await runtime.stop()
@@ -1550,6 +1608,54 @@ private actor InProcessClientFactory {
         }
     }
     #expect(attempts.withLock { $0 } >= 2)
+
+    service.endControl()
+    await runtime.stop()
+    server.beginGracefulShutdown()
+    _ = await serverTask.result
+}
+
+@Test func calibrationCanBeRereportedWhenDepthCalibrationArrivesLate() async throws {
+    let transport = InProcessTransport()
+    let service = MockCoordinator()
+    let server = GRPCServer(transport: transport.server, services: [service])
+    let serverTask = Task { try await server.serve() }
+    let includeDepth = Mutex(false)
+    let runtime = NodeRuntime(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "rear-dual"),
+        capabilities: NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoWide, supported: true),
+            NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
+            NodeStreamCapability(streamID: NodeRuntimeStream.depthLidar, supported: true),
+        ]),
+        epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(onProvideCalibration: {
+            var calibrations = [testCalibration(streamID: NodeRuntimeStream.videoWide)]
+            if includeDepth.withLock({ $0 }) {
+                calibrations.append(testCalibration(streamID: NodeRuntimeStream.depthLidar))
+            }
+            return calibrations
+        }),
+        transportFactory: { transport.client }
+    )
+    await runtime.start()
+    try await eventually("ready") { await runtime.snapshot().state == .ready }
+    service.send(.start, id: "start")
+    try await eventually("initial video calibration") {
+        await service.messages().contains { message in
+            message.calibration.cameras.map(\.streamID) == [NodeRuntimeStream.videoWide]
+        }
+    }
+
+    includeDepth.withLock { $0 = true }
+    await runtime.reportCalibration()
+    try await eventually("late depth calibration rereported") {
+        await service.messages().contains { message in
+            message.calibration.cameras.contains {
+                $0.streamID == NodeRuntimeStream.depthLidar
+            }
+        }
+    }
 
     service.endControl()
     await runtime.stop()

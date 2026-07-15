@@ -1,5 +1,6 @@
 """Tests for mapping coordinator domain events into one Rerun recording."""
 
+from dataclasses import replace
 from threading import Lock
 from typing import Any, TypedDict
 
@@ -19,9 +20,12 @@ from iphone_rerun.samples import (
 from iphone_rerun.streams import (
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
+    DEPTH_LIDAR,
+    DUAL_CAMERA,
     IMU_MOTION,
     POSE_ARKIT,
     VIDEO_ULTRAWIDE,
+    VIDEO_WIDE,
 )
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
 
@@ -87,6 +91,7 @@ def pose_event(
 
 def depth_event(
     *,
+    stream_id: str = DEPTH_ARKIT,
     width: int = 256,
     height: int = 192,
     capture_id: int = 1,
@@ -95,7 +100,7 @@ def depth_event(
     """Build a canonical tightly packed ARKit depth event."""
     return DepthSampleEvent(
         node_id="synthetic-cam",
-        stream_id=DEPTH_ARKIT,
+        stream_id=stream_id,
         session_id="session",
         stream_epoch=1,
         sequence=capture_id,
@@ -341,6 +346,17 @@ def test_unassociated_depth_uses_standalone_node_path() -> None:
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
+    logger.on_calibration(CalibrationEvent(
+        node_id="synthetic-cam",
+        session_id="session",
+        stream_epoch=1,
+        stream_id=VIDEO_WIDE,
+        intrinsics_fx_fy_cx_cy=(640.0, 600.0, 640.0, 360.0),
+        resolution_wh=(1280, 720),
+        parent_stream_id="",
+        parent_from_camera=(),
+        calibration_id=1,
+    ))
     logger.log_depth(
         DepthSampleEvent(
             node_id="phone", stream_id=DEPTH_ARKIT, session_id="session",
@@ -432,11 +448,14 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
     ultrawide_logs: list[tuple[Any, bool]] = [
         (archetype, static)
         for path, archetype, static in recording.logs
-        if path == "video/synthetic-cam/ultrawide"
+        if path == "video/synthetic-cam/ultrawide/pinhole"
     ]
     assert any(isinstance(archetype, rr.Pinhole) and not static for archetype, static in ultrawide_logs)
     rig_transform: rr.Transform3D = next(
-        archetype for archetype, _static in ultrawide_logs if isinstance(archetype, rr.Transform3D)
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "video/synthetic-cam/ultrawide"
+        and isinstance(archetype, rr.Transform3D)
     )
     assert rig_transform.translation.as_arrow_array().to_pylist()[0] == pytest.approx(
         [-0.014, 0.0, 0.0]
@@ -452,9 +471,130 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
     video_logs: list[Any] = [
         archetype
         for path, archetype, _static in recording.logs
-        if path == "video/synthetic-cam/ultrawide/video"
+        if path == "video/synthetic-cam/ultrawide/pinhole/video"
     ]
     assert any(isinstance(archetype, rr.VideoStream) for archetype in video_logs)
+
+
+def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layout() -> None:
+    """Depth is visible immediately without claiming geometry before calibration."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.log_depth(
+        depth_event(stream_id=DEPTH_LIDAR, width=256, height=192),
+        associated_with_pose=False,
+    )
+
+    paths: list[str] = [path for path, _archetype, _static in recording.logs]
+    assert "video/synthetic-cam/wide/pinhole_lowres" not in paths
+    assert paths.count("video/synthetic-cam/wide/pinhole_lowres/depth") == 1
+    assert len(recording.blueprints) == 1
+    assert logger._blueprint_camera_by_node["synthetic-cam"] == (DUAL_CAMERA, True)
+
+    recording.logs.clear()
+    recording.blueprints.clear()
+    logger.replay_static_state()
+
+    assert recording.logs == []
+    assert len(recording.blueprints) == 1
+
+
+def test_dual_lidar_calibration_backfills_scaled_pinhole_at_depth_timestamp() -> None:
+    """Late depth calibration scales its reference geometry to the remembered map."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    sample: DepthSampleEvent = depth_event(
+        stream_id=DEPTH_LIDAR,
+        width=320,
+        height=240,
+        timestamp_ns=12_000_000_000,
+    )
+    logger.log_depth(sample, associated_with_pose=False)
+    logger.on_calibration(CalibrationEvent(
+        node_id="synthetic-cam",
+        session_id="session",
+        stream_epoch=1,
+        stream_id=DEPTH_LIDAR,
+        intrinsics_fx_fy_cx_cy=(1000.0, 900.0, 731.25, 411.5),
+        resolution_wh=(1600, 1200),
+        parent_stream_id="",
+        parent_from_camera=(),
+        calibration_id=7,
+    ))
+
+    paths: list[str] = [path for path, _archetype, _static in recording.logs]
+    assert paths.count("video/synthetic-cam/wide/pinhole_lowres") == 1
+    pinhole: rr.Pinhole = next(
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "video/synthetic-cam/wide/pinhole_lowres"
+    )
+    assert pinhole.image_from_camera.as_arrow_array().to_pylist()[0] == pytest.approx([
+        200.0, 0.0, 0.0, 0.0, 180.0, 0.0, 146.25, 82.3, 1.0,
+    ])
+    assert pinhole.resolution.as_arrow_array().to_pylist() == [[320.0, 240.0]]
+    assert recording.times[-1] == ("video", 0.0)
+
+
+def test_interleaved_dual_video_preserves_depth_blueprint_upgrade() -> None:
+    """Dual video after depth does not downgrade and resend the blueprint."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.on_calibration(CalibrationEvent(
+        node_id="synthetic-cam", session_id="session", stream_epoch=1,
+        stream_id=VIDEO_WIDE, intrinsics_fx_fy_cx_cy=(640.0, 600.0, 640.0, 360.0),
+        resolution_wh=(1280, 720), parent_stream_id="", parent_from_camera=(),
+        calibration_id=1,
+    ))
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=0.5,
+    )
+    video: VideoSampleEvent = replace(
+        event(encoded[0], epoch=1, timestamp_ns=10_000_000_000),
+        stream_id=VIDEO_WIDE,
+    )
+
+    logger.log_video(video, camera=DUAL_CAMERA)
+    logger.log_depth(depth_event(stream_id=DEPTH_LIDAR), associated_with_pose=False)
+    logger.log_video(replace(video, sequence=2, capture_id=2), camera=DUAL_CAMERA)
+    logger.log_video(replace(video, sequence=3, capture_id=3), camera=DUAL_CAMERA)
+
+    assert len(recording.blueprints) == 2
+    assert logger._blueprint_camera_by_node["synthetic-cam"] == (DUAL_CAMERA, True)
+
+
+def test_dual_lidar_replay_resends_lowres_pinhole_and_depth_layout() -> None:
+    """Late join restores dual LiDAR calibration and its upgraded blueprint."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.on_calibration(CalibrationEvent(
+        node_id="synthetic-cam", session_id="session", stream_epoch=1,
+        stream_id=DEPTH_LIDAR, intrinsics_fx_fy_cx_cy=(640.0, 600.0, 640.0, 360.0),
+        resolution_wh=(1280, 720), parent_stream_id="", parent_from_camera=(),
+        calibration_id=1,
+    ))
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=0.5,
+    )
+    wide_sample: VideoSampleEvent = event(
+        encoded[0], epoch=1, timestamp_ns=10_000_000_000
+    )
+    wide_sample = replace(wide_sample, stream_id=VIDEO_WIDE)
+    logger.log_video(wide_sample, camera="rear-dual")
+    logger.log_depth(depth_event(stream_id=DEPTH_LIDAR), associated_with_pose=False)
+    recording.logs.clear()
+    recording.blueprints.clear()
+
+    logger.replay_static_state()
+
+    assert [path for path, _archetype, _static in recording.logs] == [
+        "video/synthetic-cam/wide/pinhole_lowres",
+    ]
+    assert len(recording.blueprints) == 1
 
 
 def test_subpixel_autofocus_jitter_does_not_relog_pinhole() -> None:
@@ -639,7 +779,7 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
         camera="ultrawide",
     )
     original_recording_id: str = logger.recording_id
-    assert logger._blueprint_camera_by_node == {"synthetic-cam": "ultrawide"}
+    assert logger._blueprint_camera_by_node == {"synthetic-cam": ("ultrawide", False)}
 
     rotated_recording_id: str = logger.rotate_recording()
 
@@ -652,8 +792,23 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
         event(encoded[1], epoch=1, timestamp_ns=10_500_000_000),
         camera="ultrawide",
     )
-    assert logger._blueprint_camera_by_node == {"synthetic-cam": "ultrawide"}
+    assert logger._blueprint_camera_by_node == {"synthetic-cam": ("ultrawide", False)}
     assert logger.drain()
+
+
+def test_rotate_recording_uses_recording_scoped_application_id() -> None:
+    """Each viewer recording retains an independent application blueprint."""
+    logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-test")
+    original_recording: rr.RecordingStream = logger.recording
+    original_application_id: str = original_recording.get_application_id()
+
+    rotated_recording_id: str = logger.rotate_recording()
+    rotated_recording: rr.RecordingStream = logger.recording
+
+    assert rotated_recording.get_application_id() != original_application_id
+    assert rotated_recording.get_application_id() == (
+        f"iphone-rerun-test-{rotated_recording_id}"
+    )
 
 
 def test_epoch_change_keeps_original_node_time_base_and_recording() -> None:

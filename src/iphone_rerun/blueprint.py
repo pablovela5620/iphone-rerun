@@ -14,6 +14,8 @@ from iphone_rerun.streams import (
     arkit_pinhole_entity,
     arkit_pinhole_lowres_entity,
     dual_camera_entity,
+    dual_pinhole_entity,
+    dual_pinhole_lowres_entity,
     dual_rig_entity,
 )
 
@@ -30,7 +32,7 @@ def _imu_axis() -> rrb.archetypes.TimeAxis:
     return rrb.archetypes.TimeAxis(view_range=window)
 
 
-def _camera_views(node_id: str, camera: str) -> rrb.ContainerLike:
+def _camera_views(node_id: str, camera: str, *, has_depth: bool) -> rrb.ContainerLike:
     """Camera-mode-specific top row: world + posed views, or flat 2D views."""
     if camera == "arkit-rgb":
         pinhole: str = arkit_pinhole_entity(node_id)
@@ -47,13 +49,21 @@ def _camera_views(node_id: str, camera: str) -> rrb.ContainerLike:
             column_shares=[2.0, 1.6, 1.0],
         )
     if camera == DUAL_CAMERA:
-        return rrb.Horizontal(
+        views: list[rrb.Spatial2DView | rrb.Spatial3DView] = [
             # The static rig also hosts dual-mode LiDAR when that stream lands.
             rrb.Spatial3DView(name="rig", origin=dual_rig_entity(node_id)),
-            rrb.Spatial2DView(name="wide", origin=dual_camera_entity(node_id, "wide")),
-            rrb.Spatial2DView(name="ultrawide", origin=dual_camera_entity(node_id, "ultrawide")),
-            column_shares=[2.0, 1.6, 1.6],
-        )
+            rrb.Spatial2DView(name="wide", origin=dual_pinhole_entity(node_id, "wide")),
+            rrb.Spatial2DView(name="ultrawide", origin=dual_pinhole_entity(node_id, "ultrawide")),
+        ]
+        if has_depth:
+            views.append(
+                rrb.Spatial2DView(
+                    name="depth",
+                    origin=dual_pinhole_lowres_entity(node_id),
+                    contents=["$origin/depth"],
+                )
+            )
+        return rrb.Horizontal(*views, column_shares=[2.0] + [1.6] * (len(views) - 1))
     # Retained for replaying pre-V4.5 single-ultrawide recordings.
     return rrb.Horizontal(
         rrb.Spatial2DView(name="camera", origin=dual_camera_entity(node_id, "ultrawide")),
@@ -65,11 +75,13 @@ def _camera_views(node_id: str, camera: str) -> rrb.ContainerLike:
     )
 
 
-def make_node_blueprint(node_id: str, camera: str) -> rrb.Blueprint:
+def make_node_blueprint(
+    node_id: str, camera: str, *, has_depth: bool = False
+) -> rrb.Blueprint:
     """Build the camera-over-IMU layout for one node's streams."""
     return rrb.Blueprint(
         rrb.Vertical(
-            _camera_views(node_id, camera),
+            _camera_views(node_id, camera, has_depth=has_depth),
             rrb.Horizontal(
                 rrb.TimeSeriesView(name="gyro", origin="imu/gyro", axis_x=_imu_axis()),
                 rrb.TimeSeriesView(name="accel", origin="imu/accel", axis_x=_imu_axis()),

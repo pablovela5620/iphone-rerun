@@ -17,11 +17,27 @@ def test_dual_camera_blueprint_places_two_camera_views_over_imu() -> None:
     assert [view.name for view in top.contents] == ["rig", "wide", "ultrawide"]
     assert [view.origin for view in top.contents] == [
         "video/phone",
-        "video/phone/wide",
-        "video/phone/ultrawide",
+        "video/phone/wide/pinhole",
+        "video/phone/ultrawide/pinhole",
     ]
     assert isinstance(bottom, rrb.Horizontal)
     assert [view.name for view in bottom.contents] == ["gyro", "accel"]
+
+
+def test_dual_camera_blueprint_adds_depth_only_when_seen() -> None:
+    """Dual LiDAR upgrades the layout without an empty non-LiDAR pane."""
+    without_depth = make_node_blueprint("phone", "rear-dual")
+    with_depth = make_node_blueprint("phone", "rear-dual", has_depth=True)
+
+    assert [view.name for view in without_depth.root_container.contents[0].contents] == [
+        "rig", "wide", "ultrawide"
+    ]
+    assert [view.name for view in with_depth.root_container.contents[0].contents] == [
+        "rig", "wide", "ultrawide", "depth"
+    ]
+    assert with_depth.root_container.contents[0].contents[-1].origin == (
+        "video/phone/wide/pinhole_lowres"
+    )
 
 
 def test_arkit_blueprint_uses_lowres_depth_camera() -> None:

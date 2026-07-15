@@ -52,7 +52,7 @@ public struct NodeCapabilities: Sendable, Equatable {
             applied.supported = capability.supported
             applied.detail = capability.detail
             applied.enabled = capability.supported
-                && capability.streamID != NodeRuntimeStream.depth
+                && !capability.streamID.hasPrefix(NodeRuntimeStream.depthPrefix)
                 && capability.streamID != NodeRuntimeStream.confidence
             return applied
         }
@@ -66,11 +66,21 @@ public enum NodeRuntimeStream {
     public static let videoWide = "video/wide"
     public static let pose = "pose/arkit"
     public static let imu = "imu/motion"
+    public static let depthPrefix = "depth/"
     public static let depth = "depth/arkit"
+    public static let depthLidar = "depth/lidar"
     public static let confidence = "confidence/arkit"
 
     public static func calibrationStreamID(forVideo id: String) -> String {
         precondition(id.hasPrefix(videoPrefix))
         return "calibration/" + id.dropFirst(videoPrefix.count)
+    }
+
+    public static func calibrationStreamID(for streamID: String) -> String {
+        if streamID.hasPrefix(videoPrefix) {
+            return calibrationStreamID(forVideo: streamID)
+        }
+        precondition(streamID.hasPrefix(depthPrefix))
+        return "calibration/" + streamID.dropFirst(depthPrefix.count)
     }
 }

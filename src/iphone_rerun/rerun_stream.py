@@ -23,9 +23,15 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
+    DEPTH_LIDAR,
+    DUAL_CAMERA,
+    VIDEO_WIDE,
     arkit_pinhole_entity,
     arkit_pinhole_lowres_entity,
     dual_camera_entity,
+    dual_depth_entity,
+    dual_pinhole_entity,
+    dual_pinhole_lowres_entity,
     dual_video_entity,
 )
 
@@ -47,6 +53,11 @@ RerunLogEvent: TypeAlias = (
     | ConfidenceSampleEvent
 )
 Pinhole: TypeAlias = tuple[float, float, float, float, int, int]
+
+
+def _recording_application_id(application_id: str, recording_id: str) -> str:
+    """Return the application identifier scoped to one viewer recording."""
+    return f"{application_id}-{recording_id}"
 
 
 def _calibration_key(pinhole: Pinhole) -> CalibrationKey:
@@ -75,6 +86,29 @@ def _pinhole_archetype(
         resolution=[width, height],
         camera_xyz=rr.ViewCoordinates.RUB,
         image_plane_distance=0.3,
+    )
+
+
+def _scaled_pinhole(
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+) -> Pinhole:
+    """Scale camera intrinsics from one image resolution to another."""
+    scale_x: float = dst_w / src_w
+    scale_y: float = dst_h / src_h
+    return (
+        fx * scale_x,
+        fy * scale_y,
+        cx * scale_x,
+        cy * scale_y,
+        dst_w,
+        dst_h,
     )
 
 
@@ -244,7 +278,7 @@ class VideoLogger:
     _lock: LockType
     """Lock serializing the ingest producer and viewer consumer."""
     application_id: str
-    """Rerun application identifier reused across capture recordings."""
+    """Stable base used to derive each recording's Rerun application identifier."""
     _recording_id: str
     """Identifier of the recording currently receiving log events."""
     _pending_bytes: bytes = b""
@@ -275,8 +309,8 @@ class VideoLogger:
     """Complete current ARKit replay state, isolated by node."""
     _mode_by_node: dict[str, tuple[str, int, str]] = field(default_factory=dict)
     """Latest session, epoch, and camera mode observed for each node."""
-    _blueprint_camera_by_node: dict[str, str] = field(default_factory=dict)
-    """Camera mode whose layout blueprint was last sent for each node."""
+    _blueprint_camera_by_node: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    """Camera mode and depth-presence layout last sent for each node."""
     _latest_time_seconds_by_node: dict[str, float] = field(default_factory=dict)
     """Latest normalized logged time for each node."""
     _confidence_annotations_logged: set[str] = field(default_factory=set)
@@ -287,6 +321,10 @@ class VideoLogger:
         tuple[str, str, int, str], CalibrationEvent
     ] = field(default_factory=dict)
     """Last temporal calibration emitted for each exact epoch stream."""
+    _dual_lowres_pinhole_by_node: dict[str, Pinhole] = field(default_factory=dict)
+    """Latest calibrated LiDAR pinhole for dual-mode late-join replay."""
+    _last_dual_depth_by_node: dict[str, DepthSampleEvent] = field(default_factory=dict)
+    """Latest LiDAR map dimensions and timestamp for calibration backfill."""
 
     def __post_init__(self) -> None:
         """Initialize capacity-dependent trajectory storage."""
@@ -298,14 +336,14 @@ class VideoLogger:
         """Create a recording backed by a readable binary stream.
 
         Args:
-            application_id: Rerun application identifier.
+            application_id: Stable base for recording-scoped Rerun application identifiers.
 
         Returns:
             Ready-to-use video logger.
         """
         recording_id: str = uuid4().hex
         recording: rr.RecordingStream = rr.RecordingStream(
-            application_id=application_id,
+            application_id=_recording_application_id(application_id, recording_id),
             recording_id=recording_id,
         )
         stream: BinaryStream = recording.binary_stream()
@@ -331,7 +369,9 @@ class VideoLogger:
                 self._pending_bytes += old_tail
             recording_id: str = uuid4().hex
             recording: rr.RecordingStream = rr.RecordingStream(
-                application_id=self.application_id,
+                application_id=_recording_application_id(
+                    self.application_id, recording_id
+                ),
                 recording_id=recording_id,
             )
             self.recording = recording
@@ -356,6 +396,8 @@ class VideoLogger:
         self._confidence_annotations_logged.clear()
         self._calibrations_by_stream.clear()
         self._logged_calibrations_by_stream.clear()
+        self._dual_lowres_pinhole_by_node.clear()
+        self._last_dual_depth_by_node.clear()
 
     def log_sample(self, sample: VideoSampleEvent) -> None:
         """Log one H.264 access unit at its normalized presentation time.
@@ -407,6 +449,18 @@ class VideoLogger:
                 calibration.stream_id,
             )
             self._calibrations_by_stream[calibration_key] = calibration
+            if calibration.stream_id == DEPTH_LIDAR:
+                sample: DepthSampleEvent | None = self._last_dual_depth_by_node.get(
+                    calibration.node_id
+                )
+                if (
+                    sample is not None
+                    and (sample.session_id, sample.stream_epoch)
+                    == (calibration.session_id, calibration.stream_epoch)
+                ):
+                    self._set_time(sample)
+                    self._ensure_dual_lowres_pinhole(sample)
+                return
             mode: tuple[str, int, str] | None = self._mode_by_node.get(calibration.node_id)
             if (
                 mode is not None
@@ -426,7 +480,8 @@ class VideoLogger:
         ``parent_from_camera`` is logged as ``ParentFromChild`` verbatim.
         """
         camera: str = calibration.stream_id.removeprefix("video/")
-        entity_path: str = dual_camera_entity(calibration.node_id, camera)
+        camera_path: str = dual_camera_entity(calibration.node_id, camera)
+        pinhole_path: str = dual_pinhole_entity(calibration.node_id, camera)
         fx: float = calibration.intrinsics_fx_fy_cx_cy[0]
         fy: float = calibration.intrinsics_fx_fy_cx_cy[1]
         cx: float = calibration.intrinsics_fx_fy_cx_cy[2]
@@ -434,7 +489,7 @@ class VideoLogger:
         width: int = calibration.resolution_wh[0]
         height: int = calibration.resolution_wh[1]
         self.recording.log(
-            entity_path,
+            pinhole_path,
             _pinhole_archetype(fx, fy, cx, cy, width, height),
         )
         if calibration.parent_stream_id and len(calibration.parent_from_camera) == 16:
@@ -445,13 +500,13 @@ class VideoLogger:
                 dtype=np.float32,
             ).reshape((4, 4), order="F")
             self.recording.log(
-                entity_path,
+                camera_path,
                 rr.Transform3D(
                     translation=matrix_4x4[:3, 3],
                     mat3x3=matrix_4x4[:3, :3],
                     relation=rr.TransformRelation.ParentFromChild,
                     parent_frame=parent_path,
-                    child_frame=entity_path,
+                    child_frame=camera_path,
                 ),
             )
 
@@ -481,15 +536,24 @@ class VideoLogger:
         associated_pose: PoseSampleEvent | None = None,
     ) -> None:
         """Log a uint16 millimeter image at its associated or standalone path."""
+        is_dual_lidar: bool = sample.stream_id == DEPTH_LIDAR
         entity_path: str = (
-            f"{arkit_pinhole_lowres_entity(sample.node_id)}/depth"
-            if associated_with_pose
-            else f"depth/{sample.node_id}"
+            dual_depth_entity(sample.node_id)
+            if is_dual_lidar
+            else (
+                f"{arkit_pinhole_lowres_entity(sample.node_id)}/depth"
+                if associated_with_pose
+                else f"depth/{sample.node_id}"
+            )
         )
         with self._lock:
             self._set_time(sample)
             if associated_pose is not None:
                 self._ensure_lowres_pinhole(sample, associated_pose)
+            if is_dual_lidar:
+                self._last_dual_depth_by_node[sample.node_id] = sample
+                self._upgrade_dual_depth_blueprint(sample.node_id)
+                self._ensure_dual_lowres_pinhole(sample)
             depth_hw: np.ndarray = np.ndarray(
                 shape=(sample.height, sample.width),
                 dtype="<u2",
@@ -500,6 +564,46 @@ class VideoLogger:
                 # Padded rows are non-contiguous; copy before handing them to Rerun.
                 depth_hw = depth_hw.copy()
             self.recording.log(entity_path, rr.DepthImage(depth_hw, meter=1000.0))
+
+    def _ensure_dual_lowres_pinhole(self, sample: DepthSampleEvent) -> None:
+        """Scale reported LiDAR reference intrinsics to one delivered depth map."""
+        calibration: CalibrationEvent | None = self._calibrations_by_stream.get(
+            (sample.node_id, sample.session_id, sample.stream_epoch, DEPTH_LIDAR)
+        )
+        if calibration is None:
+            return
+        fx: float
+        fy: float
+        cx: float
+        cy: float
+        fx, fy, cx, cy = calibration.intrinsics_fx_fy_cx_cy
+        video_width: int = calibration.resolution_wh[0]
+        video_height: int = calibration.resolution_wh[1]
+        pinhole: Pinhole = _scaled_pinhole(
+            fx,
+            fy,
+            cx,
+            cy,
+            video_width,
+            video_height,
+            sample.width,
+            sample.height,
+        )
+        if self._dual_lowres_pinhole_by_node.get(sample.node_id) != pinhole:
+            self.recording.log(
+                dual_pinhole_lowres_entity(sample.node_id),
+                _pinhole_archetype(*pinhole),
+            )
+            self._dual_lowres_pinhole_by_node[sample.node_id] = pinhole
+
+    def _upgrade_dual_depth_blueprint(self, node_id: str) -> None:
+        """Expose the LiDAR pane as soon as one admitted depth sample arrives."""
+        layout: tuple[str, bool] = (DUAL_CAMERA, True)
+        if self._blueprint_camera_by_node.get(node_id) != layout:
+            self.recording.send_blueprint(
+                make_node_blueprint(node_id, DUAL_CAMERA, has_depth=True)
+            )
+            self._blueprint_camera_by_node[node_id] = layout
 
     def log_depth_pinhole(
         self,
@@ -587,9 +691,14 @@ class VideoLogger:
         elif previous is not None and previous[:2] != (sample.session_id, sample.stream_epoch):
             self._replay_by_node.pop(sample.node_id, None)
         self._mode_by_node[sample.node_id] = (sample.session_id, sample.stream_epoch, camera)
-        if self._blueprint_camera_by_node.get(sample.node_id) != camera:
-            self.recording.send_blueprint(make_node_blueprint(sample.node_id, camera))
-            self._blueprint_camera_by_node[sample.node_id] = camera
+        existing: tuple[str, bool] | None = self._blueprint_camera_by_node.get(sample.node_id)
+        has_depth: bool = existing[1] if existing is not None and existing[0] == camera else False
+        layout: tuple[str, bool] = (camera, has_depth)
+        if self._blueprint_camera_by_node.get(sample.node_id) != layout:
+            self.recording.send_blueprint(
+                make_node_blueprint(sample.node_id, camera, has_depth=has_depth)
+            )
+            self._blueprint_camera_by_node[sample.node_id] = layout
         # Clearing a different node on handoff remains out of scope while V2-V4
         # support one phone; per-node snapshots prevent cross-node contamination.
 
@@ -689,13 +798,13 @@ class VideoLogger:
         video_height: int
         fx, fy, cx, cy = pose.intrinsics_fx_fy_cx_cy
         video_width, video_height = pose.resolution_wh
-        scale_x: float = sample.width / video_width
-        scale_y: float = sample.height / video_height
-        lowres_pinhole: tuple[float, float, float, float, int, int] = (
-            fx * scale_x,
-            fy * scale_y,
-            cx * scale_x,
-            cy * scale_y,
+        lowres_pinhole: Pinhole = _scaled_pinhole(
+            fx,
+            fy,
+            cx,
+            cy,
+            video_width,
+            video_height,
             sample.width,
             sample.height,
         )
@@ -779,8 +888,17 @@ class VideoLogger:
         with self._lock:
             # Blueprints ride the stream, so late-joining viewers need the
             # layout resent alongside the static state.
-            for node_id, camera in sorted(self._blueprint_camera_by_node.items()):
-                self.recording.send_blueprint(make_node_blueprint(node_id, camera))
+            for node_id, layout in sorted(self._blueprint_camera_by_node.items()):
+                camera: str = layout[0]
+                has_depth: bool = layout[1]
+                self.recording.send_blueprint(
+                    make_node_blueprint(node_id, camera, has_depth=has_depth)
+                )
+            for node_id, pinhole in sorted(self._dual_lowres_pinhole_by_node.items()):
+                self.recording.log(
+                    dual_pinhole_lowres_entity(node_id),
+                    _pinhole_archetype(*pinhole),
+                )
             for node_id, snapshot in sorted(self._replay_by_node.items()):
                 prefix: str = f"{node_id}/world"
                 self.recording.set_time("video", duration=snapshot.time_seconds)
@@ -806,6 +924,8 @@ class VideoLogger:
                     self._log_lowres_pinhole(node_id, snapshot.lowres_pinhole)
                 self._log_trajectory(prefix, snapshot.trajectory)
             for calibration in self._calibrations_by_stream.values():
+                if not calibration.stream_id.startswith("video/"):
+                    continue
                 mode: tuple[str, int, str] | None = self._mode_by_node.get(calibration.node_id)
                 if mode is not None and mode[:2] == (
                     calibration.session_id,

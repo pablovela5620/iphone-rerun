@@ -254,6 +254,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
     public nonisolated let videoStreamIDs: [String]
     /// The first advertised video stream, used by ARKit capture submission.
     public nonisolated let primaryVideoStreamID: String
+    /// Advertised depth stream for this capture mode.
+    public nonisolated let activeDepthStreamID: String
 
     private let identity: NodeIdentity
     private let capabilities: NodeCapabilities
@@ -323,10 +325,20 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let resolvedCapabilities = capabilities ?? defaultCapabilities
         let videoStreamIDs = resolvedCapabilities.videoStreamIDs
         let primaryVideoStreamID = videoStreamIDs.first ?? NodeRuntimeStream.videoUltraWide
+        let supportedDepthStreams = resolvedCapabilities.streams.filter {
+            $0.supported && $0.streamID.hasPrefix(NodeRuntimeStream.depthPrefix)
+        }
+        precondition(
+            supportedDepthStreams.count <= 1,
+            "capture mode advertised multiple supported depth streams"
+        )
+        let activeDepthStreamID = supportedDepthStreams.first?.streamID
+            ?? NodeRuntimeStream.depth
         self.capabilities = resolvedCapabilities
         self.appliedConfiguration = resolvedCapabilities.initialAppliedConfiguration()
         self.videoStreamIDs = videoStreamIDs
         self.primaryVideoStreamID = primaryVideoStreamID
+        self.activeDepthStreamID = activeDepthStreamID
         self.videoCapacity = videoCapacity
         self.poseCapacity = poseCapacity
         self.imuCapacity = imuCapacity
@@ -354,6 +366,22 @@ public actor NodeRuntime<Transport: ClientTransport> {
         stopping = false
         transition(to: .connecting)
         lifecycleTask = Task { await self.connectionLoop() }
+    }
+
+    public func appliedConfigurationSnapshot() -> IphoneRerun_V1_AppliedConfiguration {
+        appliedConfiguration
+    }
+
+    public func reportCalibration() async {
+        let calibrationEpoch = epoch
+        let calibrationSessionID = sessionID
+        let cameras = await callbacks.onProvideCalibration()
+        guard !cameras.isEmpty else { return }
+        sendCalibration(
+            cameras,
+            epoch: calibrationEpoch,
+            sessionID: calibrationSessionID
+        )
     }
 
     public func stop() async {
@@ -480,6 +508,46 @@ public actor NodeRuntime<Transport: ClientTransport> {
         metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
     }
 
+    /// Enqueues one independently delivered AVFoundation LiDAR depth frame.
+    public nonisolated func submitDepthSample(
+        sourceTimestampNs: Int64,
+        packed: PackedDepthBuffer
+    ) {
+        guard captureSubmissionBarrier.begin() else { return }
+        defer { captureSubmissionBarrier.end() }
+        captureState.withLock { state in
+            guard state.active, state.depthEnabled, let depthQueue = state.depthQueue else { return }
+            let sequence = state.nextDepthSequence
+            let captureID = state.nextCaptureID
+            state.nextDepthSequence += 1
+            state.nextCaptureID += 1
+            var sample = IphoneRerun_V1_DepthSample()
+            sample.identity = Self.sampleIdentity(
+                state: state,
+                streamID: activeDepthStreamID,
+                sequence: sequence,
+                captureID: captureID,
+                sourceTimestampNs: sourceTimestampNs
+            )
+            sample.width = UInt32(packed.width)
+            sample.height = UInt32(packed.height)
+            sample.rowStrideBytes = UInt32(packed.rowStrideBytes)
+            sample.encoding = .uint16MillimetersLe
+            sample.unitScale = 0.001
+            sample.invalidValue = 0
+            sample.data = packed.data
+            if let data = try? sample.serializedData() {
+                self.submitRecorded(
+                    sample.identity,
+                    protoName: IphoneRerun_V1_DepthSample.protoMessageName,
+                    data: data
+                )
+            }
+            depthQueue.enqueue(sample)
+        }
+        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
+    }
+
     /// Enqueues video and pose from one ARFrame with one shared capture id.
     /// Each logical stream advances and drops independently.
     public nonisolated func submitArkitFrame(
@@ -525,7 +593,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 var depthSample = IphoneRerun_V1_DepthSample()
                 depthSample.identity = Self.sampleIdentity(
                     state: state,
-                    streamID: Self.depthStreamID,
+                    streamID: activeDepthStreamID,
                     sequence: state.nextDepthSequence,
                     captureID: captureID,
                     sourceTimestampNs: sourceTimestampNs
@@ -753,7 +821,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 updated.streams[index].detail = "required capture stream; not runtime configurable"
             }
         }
-        if updated.streams.first(where: { $0.streamID == Self.depthStreamID })?.enabled != true,
+        if updated.streams.first(where: { $0.streamID == activeDepthStreamID })?.enabled != true,
            let confidence = updated.streams.firstIndex(where: { $0.streamID == Self.confidenceStreamID }) {
             updated.streams[confidence].enabled = false
             if updated.streams[confidence].supported {
@@ -766,7 +834,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 $0.streamID == Self.imuStreamID
             }?.enabled == true
             state.depthEnabled = updated.streams.first {
-                $0.streamID == Self.depthStreamID
+                $0.streamID == activeDepthStreamID
             }?.enabled == true
             state.confidenceEnabled = state.depthEnabled && updated.streams.first {
                 $0.streamID == Self.confidenceStreamID
@@ -797,7 +865,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
            let queue = captureState.withLock({ $0.imuQueue }) {
             startImuSender(client: client, queue: queue)
         }
-        if !enabled(Self.depthStreamID, in: previous), enabled(Self.depthStreamID, in: updated),
+        if !enabled(activeDepthStreamID, in: previous), enabled(activeDepthStreamID, in: updated),
            let queue = captureState.withLock({ $0.depthQueue }) {
             startDepthSender(client: client, queue: queue)
         }
@@ -818,7 +886,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 self.metrics.withLock { $0.confidenceDiscardedDrops += drops }
             }
         }
-        if enabled(Self.depthStreamID, in: previous), !enabled(Self.depthStreamID, in: updated) {
+        if enabled(activeDepthStreamID, in: previous), !enabled(activeDepthStreamID, in: updated) {
             let task = depthTask
             depthTask = nil
             let old = captureState.withLock { state in
@@ -921,7 +989,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 captureState.withLock { state in
                     state.active = true
                     state.imuEnabled = isStreamEnabled(Self.imuStreamID)
-                    state.depthEnabled = isStreamEnabled(Self.depthStreamID)
+                    state.depthEnabled = isStreamEnabled(activeDepthStreamID)
                     state.confidenceEnabled = state.depthEnabled
                         && isStreamEnabled(Self.confidenceStreamID)
                     state.sessionID = sessionID
@@ -991,7 +1059,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 if isStreamEnabled(Self.imuStreamID) {
                     startImuSender(client: client, queue: imuQueue)
                 }
-                if isStreamEnabled(Self.depthStreamID) {
+                if isStreamEnabled(activeDepthStreamID) {
                     startDepthSender(client: client, queue: depthQueue)
                     if isStreamEnabled(Self.confidenceStreamID) {
                         startConfidenceSender(client: client, queue: confidenceQueue)
@@ -1117,12 +1185,14 @@ public actor NodeRuntime<Transport: ClientTransport> {
         controlContinuation?.yield(message)
 
         for camera in cameras {
-            guard camera.streamID.hasPrefix(NodeRuntimeStream.videoPrefix) else { continue }
+            guard camera.streamID.hasPrefix(NodeRuntimeStream.videoPrefix)
+                    || camera.streamID.hasPrefix(NodeRuntimeStream.depthPrefix)
+            else { continue }
             var recordedReport = report
             recordedReport.cameras = [camera]
             guard let data = try? recordedReport.serializedData() else { continue }
             recorderIngress?.submit(RecordedSample(
-                streamID: NodeRuntimeStream.calibrationStreamID(forVideo: camera.streamID),
+                streamID: NodeRuntimeStream.calibrationStreamID(for: camera.streamID),
                 protoName: IphoneRerun_V1_CalibrationReport.protoMessageName,
                 sessionID: calibrationSessionID,
                 epoch: calibrationEpoch,
@@ -1416,7 +1486,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             values.merge([
                 Self.poseStreamID: $0.poseQueue?.count ?? 0,
                 Self.imuStreamID: $0.imuQueue?.count ?? 0,
-                Self.depthStreamID: $0.depthQueue?.count ?? 0,
+                activeDepthStreamID: $0.depthQueue?.count ?? 0,
                 Self.confidenceStreamID: $0.confidenceQueue?.count ?? 0,
             ], uniquingKeysWith: { current, _ in current })
             return values
@@ -1443,7 +1513,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 return make(applied.streamID, metrics.pose, currentPoseDrops())
             case Self.imuStreamID where imuTask != nil:
                 return make(applied.streamID, metrics.imu, currentImuDrops())
-            case Self.depthStreamID where depthTask != nil:
+            case activeDepthStreamID where depthTask != nil:
                 return make(applied.streamID, metrics.depth, currentDepthDrops())
             case Self.confidenceStreamID where confidenceTask != nil:
                 return make(applied.streamID, metrics.confidence, currentConfidenceDrops())

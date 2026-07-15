@@ -31,14 +31,19 @@ enum MultiCamSourceError: LocalizedError {
 /// Simultaneous rear wide and ultra-wide capture with independent H.264
 /// encoders. Both outputs and encoders run on one serial queue.
 final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
+    AVCaptureDepthDataOutputDelegate,
     @unchecked Sendable {
     typealias EncodedSampleCallback = @Sendable (
         _ streamID: String, _ ptsNs: Int64, _ keyframe: Bool,
         _ codecConfigID: UInt32, _ data: Data
     ) -> Void
+    typealias DepthSampleCallback = @Sendable (_ ptsNs: Int64, _ depth: PackedDepthBuffer) -> Void
+    typealias CalibrationAvailableCallback = @Sendable () -> Void
 
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
+        var depthSample: DepthSampleCallback?
+        var calibrationAvailable: CalibrationAvailableCallback?
         var counters: (@Sendable (Int) -> Void)?
         var error: (@Sendable (String) -> Void)?
     }
@@ -88,12 +93,17 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let callbacks = Mutex(Callbacks())
     private let codecConfigIDs: CodecConfigIDAllocator
     private var session: AVCaptureMultiCamSession?
+    private var depthOutput: AVCaptureDepthDataOutput?
+    private var lidarInput: AVCaptureDeviceInput?
+    private var depthEnabled = false
+    private(set) var isLidarActive = false
     private var outputKinds: [ObjectIdentifier: CameraKind] = [:]
     private var observers: [NSObjectProtocol] = []
     private var wideEncoder: H264Encoder?
     private var ultraWideEncoder: H264Encoder?
     private var wideIntrinsics: FirstFrameIntrinsics?
     private var ultraWideIntrinsics: FirstFrameIntrinsics?
+    private var depthIntrinsics: FirstFrameIntrinsics?
     private var ultraWideParentFromCamera: [Float] = []
     private var capturedCount = 0
     private var encodedCount = 0
@@ -107,6 +117,14 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
         set { callbacks.withLock { $0.encodedSample = newValue } }
+    }
+    var onDepthSample: DepthSampleCallback? {
+        get { callbacks.withLock { $0.depthSample } }
+        set { callbacks.withLock { $0.depthSample = newValue } }
+    }
+    var onCalibrationAvailable: CalibrationAvailableCallback? {
+        get { callbacks.withLock { $0.calibrationAvailable } }
+        set { callbacks.withLock { $0.calibrationAvailable = newValue } }
     }
     var onCounters: (@Sendable (Int) -> Void)? {
         get { callbacks.withLock { $0.counters } }
@@ -159,11 +177,62 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
+    func setDepthEnabled(_ enabled: Bool) async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.depthEnabled = enabled
+                guard let session = self.session,
+                      MultiCamDepthSelection.shouldWireDepthOutput(
+                        depthEnabled: enabled,
+                        sessionRunning: session.isRunning,
+                        lidarActive: self.isLidarActive,
+                        hasDepthOutput: self.depthOutput != nil
+                      ) else {
+                    continuation.resume()
+                    return
+                }
+                guard let input = self.lidarInput else {
+                    self.failLocked("running LiDAR capture has no retained depth input")
+                    continuation.resume()
+                    return
+                }
+                session.beginConfiguration()
+                do {
+                    try self.addDepthOutput(
+                        input: input,
+                        device: input.device,
+                        videoFormat: input.device.activeFormat,
+                        to: session
+                    )
+                    session.commitConfiguration()
+                } catch {
+                    session.commitConfiguration()
+                    self.failLocked("could not enable depth during capture: \(error)")
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    static func lidarCapabilityAvailable() -> Bool {
+        guard let ultraWide = AVCaptureDevice.default(
+            .builtInUltraWideCamera, for: .video, position: .back
+        ), let lidar = AVCaptureDevice.default(
+            .builtInLiDARDepthCamera, for: .video, position: .back
+        ) else { return false }
+        return lidarVideoFormat(for: lidar, ultraWide: ultraWide) != nil
+    }
+
     func calibrations() async -> [IphoneRerun_V1_CameraCalibration] {
         for _ in 0..<50 {
             let values = await intrinsicsSnapshot()
             if let wide = values.0, let ultraWide = values.1 {
-                return makeCalibrations(wide: wide, ultraWide: ultraWide, extrinsic: values.2)
+                return makeCalibrations(
+                    wide: wide,
+                    ultraWide: ultraWide,
+                    depth: values.2,
+                    extrinsic: values.3
+                )
             }
             do {
                 try await Task.sleep(for: .milliseconds(100))
@@ -176,13 +245,14 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func intrinsicsSnapshot() async -> (
-        FirstFrameIntrinsics?, FirstFrameIntrinsics?, [Float]
+        FirstFrameIntrinsics?, FirstFrameIntrinsics?, FirstFrameIntrinsics?, [Float]
     ) {
         await withCheckedContinuation { continuation in
             queue.async {
                 continuation.resume(returning: (
                     self.wideIntrinsics,
                     self.ultraWideIntrinsics,
+                    self.depthIntrinsics,
                     self.ultraWideParentFromCamera
                 ))
             }
@@ -192,6 +262,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private func makeCalibrations(
         wide: FirstFrameIntrinsics,
         ultraWide: FirstFrameIntrinsics,
+        depth: FirstFrameIntrinsics?,
         extrinsic: [Float]
     ) -> [IphoneRerun_V1_CameraCalibration] {
         let revision = calibrationRevision.withLock { value in
@@ -210,7 +281,15 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         ultraWideCalibration.parentStreamID = NodeRuntimeStream.videoWide
         ultraWideCalibration.parentFromCamera = extrinsic
         ultraWideCalibration.calibrationID = revision
-        return [wideCalibration, ultraWideCalibration]
+        var calibrations = [wideCalibration, ultraWideCalibration]
+        if let depth {
+            var depthCalibration = IphoneRerun_V1_CameraCalibration()
+            depthCalibration.streamID = NodeRuntimeStream.depthLidar
+            depthCalibration.intrinsics = depth.proto
+            depthCalibration.calibrationID = revision
+            calibrations.append(depthCalibration)
+        }
+        return calibrations
     }
 
     private func startLocked(factoryExtrinsic: [Float]?) throws {
@@ -220,18 +299,26 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         encodedCount = 0
         wideIntrinsics = nil
         ultraWideIntrinsics = nil
+        depthIntrinsics = nil
         ultraWideParentFromCamera = factoryExtrinsic ?? []
+        lidarInput = nil
 
-        guard let wide = AVCaptureDevice.default(
-            .builtInWideAngleCamera, for: .video, position: .back
-        ) else { throw MultiCamSourceError.noCamera("wide") }
         guard let ultraWide = AVCaptureDevice.default(
             .builtInUltraWideCamera, for: .video, position: .back
         ) else { throw MultiCamSourceError.noCamera("ultra-wide") }
+        let lidar = AVCaptureDevice.default(
+            .builtInLiDARDepthCamera, for: .video, position: .back
+        )
+        let lidarFormat = lidar.flatMap { Self.lidarVideoFormat(for: $0, ultraWide: ultraWide) }
+        guard let fallbackWide = AVCaptureDevice.default(
+            .builtInWideAngleCamera, for: .video, position: .back
+        ) else { throw MultiCamSourceError.noCamera("wide") }
+        let wide = lidarFormat == nil ? fallbackWide : lidar!
+        isLidarActive = lidarFormat != nil
 
         let session = AVCaptureMultiCamSession()
         session.beginConfiguration()
-        try addCamera(wide, kind: .wide, to: session)
+        try addCamera(wide, kind: .wide, to: session, selectedFormat: lidarFormat)
         try addCamera(ultraWide, kind: .ultraWide, to: session)
         session.commitConfiguration()
         guard session.hardwareCost <= 1.0 else {
@@ -241,17 +328,16 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         observe(session)
         self.session = session
         session.startRunning()
-        appLog.info(
-            "multicam: started wide+ultra-wide 1280x720@30 hardwareCost=\(session.hardwareCost) pressureCost=\(session.systemPressureCost) factoryExtrinsic=\(factoryExtrinsic != nil)"
-        )
+        appLog.info("multicam: started wide+ultra-wide 1280x720@30 lidar=\(isLidarActive) depth=\(depthOutput != nil) hardwareCost=\(session.hardwareCost) pressureCost=\(session.systemPressureCost) factoryExtrinsic=\(factoryExtrinsic != nil)")
     }
 
     private func addCamera(
         _ device: AVCaptureDevice,
         kind: CameraKind,
-        to session: AVCaptureMultiCamSession
+        to session: AVCaptureMultiCamSession,
+        selectedFormat: AVCaptureDevice.Format? = nil
     ) throws {
-        guard let format = Self.format1280x720At30(for: device) else {
+        guard let format = selectedFormat ?? Self.format1280x720At30(for: device) else {
             throw MultiCamSourceError.noSupportedFormat(kind.name)
         }
         try device.lockForConfiguration()
@@ -291,9 +377,87 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             connection.isCameraIntrinsicMatrixDeliveryEnabled = true
         }
         outputKinds[ObjectIdentifier(output)] = kind
+        if kind == .wide, isLidarActive {
+            lidarInput = input
+            if depthEnabled {
+                try addDepthOutput(input: input, device: device, videoFormat: format, to: session)
+            }
+        }
         appLog.info(
             "multicam: configured \(kind.name) intrinsics=\(connection.isCameraIntrinsicMatrixDeliveryEnabled)"
         )
+    }
+
+    private func addDepthOutput(
+        input: AVCaptureDeviceInput,
+        device: AVCaptureDevice,
+        videoFormat: AVCaptureDevice.Format,
+        to session: AVCaptureMultiCamSession
+    ) throws {
+        let depthFormats = videoFormat.supportedDepthDataFormats.filter {
+            CMFormatDescriptionGetMediaSubType($0.formatDescription)
+                == kCVPixelFormatType_DepthFloat16
+        }
+        let pixelCounts = depthFormats.map {
+            let size = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
+            return Int(size.width * size.height)
+        }
+        guard let index = MultiCamDepthSelection.largestDepthFormatIndex(pixelCounts: pixelCounts),
+              let port = input.ports.first(where: { $0.mediaType == .depthData }) else {
+            throw MultiCamSourceError.cannotAdd("wide LiDAR depth format/port")
+        }
+        try device.lockForConfiguration()
+        device.activeDepthDataFormat = depthFormats[index]
+        device.unlockForConfiguration()
+        let output = AVCaptureDepthDataOutput()
+        output.isFilteringEnabled = false
+        output.alwaysDiscardsLateDepthData = true
+        output.setDelegate(self, callbackQueue: queue)
+        guard session.canAddOutput(output) else {
+            throw MultiCamSourceError.cannotAdd("wide LiDAR depth output")
+        }
+        session.addOutputWithNoConnections(output)
+        let connection = AVCaptureConnection(inputPorts: [port], output: output)
+        guard session.canAddConnection(connection) else {
+            throw MultiCamSourceError.cannotAdd("wide LiDAR depth connection")
+        }
+        session.addConnection(connection)
+        depthOutput = output
+    }
+
+    private static func lidarVideoFormat(
+        for lidar: AVCaptureDevice,
+        ultraWide: AVCaptureDevice
+    ) -> AVCaptureDevice.Format? {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInLiDARDepthCamera, .builtInUltraWideCamera],
+            mediaType: .video,
+            position: .back
+        )
+        let paired = discovery.supportedMultiCamDeviceSets.contains { devices in
+            devices.contains(lidar) && devices.contains(ultraWide)
+        }
+        guard paired else { return nil }
+        return lidar.formats.first { format in
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let depthCounts = format.supportedDepthDataFormats.compactMap { depthFormat -> Int? in
+                guard CMFormatDescriptionGetMediaSubType(depthFormat.formatDescription)
+                    == kCVPixelFormatType_DepthFloat16 else { return nil }
+                let size = CMVideoFormatDescriptionGetDimensions(depthFormat.formatDescription)
+                return Int(size.width * size.height)
+            }
+            return MultiCamDepthSelection.eligible(MultiCamDepthCandidate(
+                isLidar: true,
+                pairedWithUltraWide: paired,
+                width: Int(dimensions.width),
+                height: Int(dimensions.height),
+                supports30FPS: format.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= 30 && 30 <= $0.maxFrameRate
+                },
+                isMultiCamSupported: format.isMultiCamSupported,
+                depthFloat16PixelCounts: depthCounts
+            ))
+        }
     }
 
     private static func format1280x720At30(
@@ -318,6 +482,9 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         ultraWideEncoder = nil
         session?.stopRunning()
         session = nil
+        depthOutput = nil
+        lidarInput = nil
+        isLidarActive = false
         outputKinds.removeAll()
         appLog.info(
             "multicam: stopped (captured=\(capturedCount) encoded=\(encodedCount))"
@@ -394,6 +561,46 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         } catch {
             failLocked("\(kind.name) encoder creation failed: \(error)")
         }
+    }
+
+    func depthDataOutput(
+        _ output: AVCaptureDepthDataOutput,
+        didOutput depthData: AVDepthData,
+        timestamp: CMTime,
+        connection: AVCaptureConnection
+    ) {
+        guard depthEnabled else { return }
+        if depthIntrinsics == nil, let calibration = depthData.cameraCalibrationData {
+            let matrix = calibration.intrinsicMatrix
+            let dimensions = calibration.intrinsicMatrixReferenceDimensions
+            depthIntrinsics = FirstFrameIntrinsics(
+                fx: matrix.columns.0.x,
+                fy: matrix.columns.1.y,
+                cx: matrix.columns.2.x,
+                cy: matrix.columns.2.y,
+                width: UInt32(dimensions.width),
+                height: UInt32(dimensions.height)
+            )
+            callbacks.withLock { $0.calibrationAvailable }?()
+        }
+        let map = depthData.depthDataMap
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat16,
+              let base = CVPixelBufferGetBaseAddress(map) else { return }
+        let width = CVPixelBufferGetWidth(map)
+        let height = CVPixelBufferGetHeight(map)
+        let stride = CVPixelBufferGetBytesPerRow(map) / MemoryLayout<Float16>.size
+        let values = UnsafeBufferPointer(
+            start: base.assumingMemoryBound(to: Float16.self),
+            count: stride * height
+        )
+        let packed = DepthConversion.uint16MillimetersLE(
+            values: values, width: width, height: height, sourceRowStride: stride
+        )
+        callbacks.withLock { $0.depthSample }?(
+            Int64(CMTimeGetSeconds(timestamp) * 1_000_000_000), packed
+        )
     }
 
     private func encoder(

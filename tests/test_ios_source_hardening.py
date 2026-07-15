@@ -97,3 +97,14 @@ def test_video_payload_serialization_runs_outside_capture_mutex() -> None:
     assert "serializedData" not in locked
     assert submit.index("guard let accepted") < submit.index("sample.serializedData()")
     assert "captureSubmissionBarrier.stopAndWait()" in source
+
+
+def test_replacement_runtime_applies_full_depth_configuration_before_start() -> None:
+    """A reused capture source is reset from each new runtime before it can start."""
+    source: str = Path("ios/iPhoneRerun/StreamModel.swift").read_text()
+    connect: str = source.split("private func connect(host: String, port: Int) async", maxsplit=1)[1]
+    connect = connect.split("private func configureCaptureCallbacks", maxsplit=1)[0]
+    snapshot_index: int = connect.index("await runtime.appliedConfigurationSnapshot()")
+    reset_index: int = connect.index("await multiCamSource.setDepthEnabled(initialDepthEnabled)")
+    start_index: int = connect.index("await runtime.start()")
+    assert snapshot_index < reset_index < start_index

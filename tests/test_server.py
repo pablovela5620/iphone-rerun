@@ -24,6 +24,7 @@ from iphone_rerun.samples import (
 from iphone_rerun.streams import (
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
+    DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
     VIDEO_ULTRAWIDE,
@@ -58,6 +59,8 @@ async def live_control(
     stub: service_pb2_grpc.CoordinatorServiceStub,
     video_stream_id: str = VIDEO_ULTRAWIDE,
     video_stream_ids: tuple[str, ...] | None = None,
+    camera: str = "rear",
+    extra_stream_ids: tuple[str, ...] = (),
 ) -> AsyncIterator[None]:
     """Keep one valid Control RPC alive for an RPC test."""
     finished: asyncio.Event = asyncio.Event()
@@ -68,7 +71,7 @@ async def live_control(
                 protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
                 model="iPhone",
-                camera="rear",
+                camera=camera,
                 recording=control_pb2.RecordingState(
                     recording_id="recording-1",
                     active=True,
@@ -79,7 +82,7 @@ async def live_control(
                         capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
                         for stream_id in (
                             *(video_stream_ids or (video_stream_id,)), POSE_ARKIT, IMU_MOTION,
-                            DEPTH_ARKIT, CONFIDENCE_ARKIT,
+                            DEPTH_ARKIT, CONFIDENCE_ARKIT, *extra_stream_ids,
                         )
                     ]
                 ),
@@ -482,6 +485,49 @@ async def test_calibration_control_message_updates_health_and_sink(
     )))
     await asyncio.sleep(0.01)
     assert coordinator.health.calibrations == {}
+    await call.done_writing()
+
+
+@pytest.mark.anyio
+async def test_dual_lidar_calibration_entry_reaches_health_and_sink(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A supported dual LiDAR calibration uses the existing report pipeline."""
+    events: list[CalibrationEvent] = []
+    coordinator._on_calibration = events.append
+    call: Any = coordinator_stub.Control()
+    await call.write(control_pb2.NodeMessage(hello=control_pb2.NodeHello(
+        protocol_version=control_pb2.PROTOCOL_VERSION_5,
+        node_id="phone-1",
+        camera="rear-dual",
+        capabilities=capability_pb2.NodeCapabilities(streams=[
+            capability_pb2.StreamCapability(stream_id=DEPTH_LIDAR, supported=True),
+        ]),
+    )))
+    assert (await call.read()).WhichOneof("msg") == "welcome"
+    assert (await call.read()).WhichOneof("msg") == "command"
+    await call.write(control_pb2.NodeMessage(calibration=calibration_pb2.CalibrationReport(
+        node_id="phone-1",
+        session_id=coordinator.session_id,
+        stream_epoch=1,
+        cameras=[calibration_pb2.CameraCalibration(
+            stream_id=DEPTH_LIDAR,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=1000.0,
+                fy=900.0,
+                cx=731.25,
+                cy=411.5,
+                width=1600,
+                height=1200,
+            ),
+            calibration_id=3,
+        )],
+    )))
+    await asyncio.sleep(0.01)
+
+    assert coordinator.health.calibrations[DEPTH_LIDAR].resolution_wh == (1600, 1200)
+    assert [event.stream_id for event in events] == [DEPTH_LIDAR]
     await call.done_writing()
 
 
@@ -1212,7 +1258,7 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
             data=b"\x02\x00",
         )
 
-    async with live_control(coordinator_stub):
+    async with live_control(coordinator_stub, camera="arkit-rgb"):
         imu_summary: imu_pb2.ImuStreamSummary = await coordinator_stub.StreamImu(imu_samples())
         depth_summary: depth_pb2.DepthStreamSummary = await coordinator_stub.StreamDepth(depth_samples())
         confidence_summary: depth_pb2.ConfidenceStreamSummary = await coordinator_stub.StreamConfidence(confidence_samples())
@@ -1223,6 +1269,80 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
     assert [event.sequence for event in imu_events] == [1, 3]
     assert depth_events[0].capture_id == confidence_events[0].capture_id == 7
     assert coordinator.health.streams[IMU_MOTION].observed_drops == 2
+
+
+@pytest.mark.anyio
+async def test_dual_lidar_depth_is_admitted_only_for_rear_dual_capability(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Advertised AVFoundation LiDAR depth is valid only in dual mode."""
+    depth_events: list[DepthSampleEvent] = []
+    coordinator._on_depth = depth_events.append
+
+    async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
+        yield depth_pb2.DepthSample(
+            identity=sample_identity(coordinator.session_id, DEPTH_LIDAR),
+            width=2, height=1, row_stride_bytes=4,
+            encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+            unit_scale=0.001, data=b"\xe8\x03\x00\x00",
+        )
+
+    async with live_control(
+        coordinator_stub,
+        video_stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+        camera="rear-dual",
+        extra_stream_ids=(DEPTH_LIDAR,),
+    ):
+        summary: depth_pb2.DepthStreamSummary = await coordinator_stub.StreamDepth(
+            depth_samples()
+        )
+
+    assert summary.received_count == 1
+    assert [event.stream_id for event in depth_events] == [DEPTH_LIDAR]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("camera", "stream_id", "extra_stream_ids"),
+    [
+        ("rear-dual", DEPTH_ARKIT, ()),
+        ("arkit-rgb", DEPTH_LIDAR, (DEPTH_LIDAR,)),
+    ],
+)
+async def test_depth_admission_rejects_camera_stream_mismatches(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+    camera: str,
+    stream_id: str,
+    extra_stream_ids: tuple[str, ...],
+) -> None:
+    """Supported depth IDs cannot cross the exact capture-mode boundary."""
+    depth_events: list[DepthSampleEvent] = []
+    coordinator._on_depth = depth_events.append
+
+    async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
+        yield depth_pb2.DepthSample(
+            identity=sample_identity(coordinator.session_id, stream_id),
+            width=2,
+            height=1,
+            row_stride_bytes=4,
+            encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+            unit_scale=0.001,
+            data=b"\xe8\x03\x00\x00",
+        )
+
+    async with live_control(
+        coordinator_stub,
+        camera=camera,
+        extra_stream_ids=extra_stream_ids,
+    ):
+        summary: depth_pb2.DepthStreamSummary = await coordinator_stub.StreamDepth(
+            depth_samples()
+        )
+
+    assert summary.received_count == 0
+    assert depth_events == []
 
 
 @pytest.mark.anyio

@@ -85,6 +85,33 @@ def pose_event(
     )
 
 
+def depth_event(
+    *,
+    width: int = 256,
+    height: int = 192,
+    capture_id: int = 1,
+    timestamp_ns: int = 10_000_000_000,
+) -> DepthSampleEvent:
+    """Build a canonical tightly packed ARKit depth event."""
+    return DepthSampleEvent(
+        node_id="synthetic-cam",
+        stream_id=DEPTH_ARKIT,
+        session_id="session",
+        stream_epoch=1,
+        sequence=capture_id,
+        capture_id=capture_id,
+        source_timestamp_ns=timestamp_ns,
+        clock_domain_id="mach_absolute",
+        receive_monotonic=1.0,
+        width=width,
+        height=height,
+        row_stride_bytes=width * 2,
+        unit_scale=0.001,
+        invalid_value=0,
+        data=bytes(width * height * 2),
+    )
+
+
 class FakeRecording:
     """Capture public Rerun log calls for component-level assertions."""
 
@@ -109,8 +136,9 @@ class FakeRecording:
 class FakeBinaryStream:
     """Empty binary stream boundary for mapping-only tests."""
 
-    def read(self) -> bytes | None:
+    def read(self, *, flush_timeout_sec: float = 2.0) -> bytes | None:
         """Return no serialized data."""
+        assert flush_timeout_sec == 2.0
         return None
 
 
@@ -123,12 +151,14 @@ def fake_logger(
         recording=recording,
         stream=FakeBinaryStream(),
         _lock=Lock(),
+        application_id="iphone-rerun-test",
+        _recording_id="fake-recording",
         trajectory_capacity=trajectory_capacity,
     )
     return logger, recording
 
 
-def test_imu_depth_and_confidence_map_to_v3_entity_paths() -> None:
+def test_imu_depth_and_confidence_map_to_v45_entity_paths() -> None:
     """Multimodal domain events use the specified scalar and camera paths."""
     logger: VideoLogger
     recording: FakeRecording
@@ -166,8 +196,144 @@ def test_imu_depth_and_confidence_map_to_v3_entity_paths() -> None:
         "imu/accel/x", "imu/accel/y", "imu/accel/z",
         "imu/gyro/x", "imu/gyro/y", "imu/gyro/z",
     ]
-    assert "phone/world/camera/pinhole/depth" in paths
-    assert "phone/world/camera/pinhole/confidence" in paths
+    assert "phone/world/camera/pinhole_lowres/depth" in paths
+    assert "phone/world/camera/pinhole_lowres/confidence" in paths
+
+
+def test_depth_logs_deduplicated_scaled_lowres_pinhole() -> None:
+    """Associated depth uses depth-sized intrinsics and reacts to video calibration."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.log_pose(pose_event())
+
+    logger.log_depth(
+        depth_event(), associated_with_pose=True, associated_pose=pose_event()
+    )
+    logger.log_depth(
+        depth_event(capture_id=2),
+        associated_with_pose=True,
+        associated_pose=pose_event(capture_id=2),
+    )
+
+    lowres_logs: list[rr.Pinhole] = [
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "synthetic-cam/world/camera/pinhole_lowres"
+    ]
+    assert len(lowres_logs) == 1
+    assert lowres_logs[0].image_from_camera.as_arrow_array().to_pylist() == [
+        [200.0, 0.0, 0.0, 0.0, pytest.approx(266.6666667), 0.0, 128.0, 96.0, 1.0]
+    ]
+    assert lowres_logs[0].resolution.as_arrow_array().to_pylist() == [[256.0, 192.0]]
+
+    logger.log_pose(pose_event(capture_id=3, intrinsics=(1501.0, 1501.0, 961.0, 541.0)))
+    third_pose: PoseSampleEvent = pose_event(
+        capture_id=3, intrinsics=(1501.0, 1501.0, 961.0, 541.0)
+    )
+    logger.log_depth(
+        depth_event(capture_id=3),
+        associated_with_pose=True,
+        associated_pose=third_pose,
+    )
+
+    lowres_logs = [
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "synthetic-cam/world/camera/pinhole_lowres"
+    ]
+    assert len(lowres_logs) == 2
+
+
+def test_delayed_depth_uses_capture_matched_pose_without_regressing_replay_time() -> None:
+    """Late depth N uses K(N) while replay keeps pose N+1 at its own time."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    first_pose: PoseSampleEvent = pose_event(
+        capture_id=1,
+        timestamp_ns=10_000_000_000,
+        intrinsics=(1200.0, 1200.0, 900.0, 500.0),
+    )
+    second_pose: PoseSampleEvent = pose_event(
+        capture_id=2,
+        timestamp_ns=11_000_000_000,
+        intrinsics=(1800.0, 1800.0, 960.0, 540.0),
+    )
+    logger.log_pose(first_pose)
+    logger.log_pose(second_pose)
+
+    logger.log_depth(
+        depth_event(capture_id=1, timestamp_ns=10_000_000_000),
+        associated_with_pose=True,
+        associated_pose=first_pose,
+    )
+
+    lowres_logs: list[rr.Pinhole] = [
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "synthetic-cam/world/camera/pinhole_lowres"
+    ]
+    assert lowres_logs[-1].image_from_camera.as_arrow_array().to_pylist() == [
+        [
+            160.0,
+            0.0,
+            0.0,
+            0.0,
+            pytest.approx(213.3333333),
+            0.0,
+            120.0,
+            pytest.approx(88.8888889),
+            1.0,
+        ]
+    ]
+    assert logger._replay_by_node["synthetic-cam"].time_seconds == 1.0
+
+
+def test_depth_before_pose_backfills_pinhole_at_depth_time() -> None:
+    """The exact pose arrival hook supplies calibration for already-logged depth."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    depth: DepthSampleEvent = depth_event(timestamp_ns=10_000_000_000)
+    pose: PoseSampleEvent = pose_event(timestamp_ns=10_100_000_000)
+    logger.log_depth(depth, associated_with_pose=True)
+    assert not any(
+        path == "synthetic-cam/world/camera/pinhole_lowres"
+        for path, _archetype, _static in recording.logs
+    )
+    logger.log_pose(pose)
+
+    logger.log_depth_pinhole(depth, pose)
+
+    assert recording.logs[-1][0] == "synthetic-cam/world/camera/pinhole_lowres"
+    assert recording.times[-1] == ("video", 0.0)
+    assert logger._replay_by_node["synthetic-cam"].time_seconds == pytest.approx(0.1)
+
+
+def test_rotate_recording_clears_lowres_pinhole_dedupe_state() -> None:
+    """A fresh recording re-emits an otherwise identical low-res calibration."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    logger.log_pose(pose_event())
+    logger.log_depth(
+        depth_event(), associated_with_pose=True, associated_pose=pose_event()
+    )
+    logger.rotate_recording()
+    rotated_recording: FakeRecording = FakeRecording()
+    logger.recording = rotated_recording
+    logger.stream = FakeBinaryStream()
+    logger.log_pose(pose_event())
+    logger.log_depth(
+        depth_event(), associated_with_pose=True, associated_pose=pose_event()
+    )
+
+    assert [
+        path
+        for path, _archetype, _static in rotated_recording.logs
+        if path == "synthetic-cam/world/camera/pinhole_lowres"
+    ] == ["synthetic-cam/world/camera/pinhole_lowres"]
 
 
 def test_unassociated_depth_uses_standalone_node_path() -> None:
@@ -278,7 +444,17 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
     assert rig_transform.relation.as_arrow_array().to_pylist() == [
         rr.TransformRelation.ParentFromChild.value
     ]
-    assert any(isinstance(archetype, rr.VideoStream) for archetype, _static in ultrawide_logs)
+    # Video logs one level below the camera entity so the Pinhole is an
+    # ancestor — required for the 3D rig view to project the image plane.
+    assert not any(
+        isinstance(archetype, rr.VideoStream) for archetype, _static in ultrawide_logs
+    )
+    video_logs: list[Any] = [
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "video/synthetic-cam/ultrawide/video"
+    ]
+    assert any(isinstance(archetype, rr.VideoStream) for archetype in video_logs)
 
 
 def test_subpixel_autofocus_jitter_does_not_relog_pinhole() -> None:
@@ -342,11 +518,14 @@ def test_dropped_pose_never_delays_or_reroutes_arkit_video() -> None:
 
 
 def test_late_join_replays_complete_node_snapshot_at_latest_time() -> None:
-    """A mid-ARKit viewer receives world, pose, calibration, and trajectory."""
+    """A mid-ARKit viewer receives world, pose, both pinholes, and trajectory."""
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
     logger.log_frame(AssociatedFrame(video=None, pose=pose_event()))
+    logger.log_depth(
+        depth_event(), associated_with_pose=True, associated_pose=pose_event()
+    )
     recording.logs.clear()
     recording.times.clear()
 
@@ -356,6 +535,7 @@ def test_late_join_replays_complete_node_snapshot_at_latest_time() -> None:
         "synthetic-cam/world",
         "synthetic-cam/world/camera",
         "synthetic-cam/world/camera/pinhole",
+        "synthetic-cam/world/camera/pinhole_lowres",
         "synthetic-cam/world/trajectory",
     ]
     assert recording.logs[0][2] is True
@@ -426,9 +606,9 @@ def test_pose_state_survives_disposable_queue_saturation() -> None:
         acceleration_xyz=(0.0, 0.0, 1.0), angular_velocity_xyz=(0.0, 0.0, 0.0),
     )
     pose: PoseSampleEvent = pose_event()
-    assert queue.put(LoggingEnvelope(imu, "arkit-rgb", 1))
+    assert queue.put(LoggingEnvelope(imu, "arkit-rgb", 1, 0))
 
-    assert queue.put(LoggingEnvelope(pose, "arkit-rgb", 1))
+    assert queue.put(LoggingEnvelope(pose, "arkit-rgb", 1, 0))
 
     admitted = [queue.get(timeout=0.0), queue.get(timeout=0.0)]
     assert any(item is not None and item.event is pose for item in admitted)
@@ -445,6 +625,35 @@ def test_video_samples_produce_incremental_rrd_bytes() -> None:
     second_chunk: bytes = logger.drain()
     assert first_chunk
     assert second_chunk
+
+
+def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None:
+    """A capture boundary keeps old bytes and re-emits recording-local state."""
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=1.0
+    )
+    logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-test")
+    logger.drain()
+    logger.log_video(
+        event(encoded[0], epoch=1, timestamp_ns=10_000_000_000),
+        camera="ultrawide",
+    )
+    original_recording_id: str = logger.recording_id
+    assert logger._blueprint_camera_by_node == {"synthetic-cam": "ultrawide"}
+
+    rotated_recording_id: str = logger.rotate_recording()
+
+    assert rotated_recording_id != original_recording_id
+    assert logger.recording_id == rotated_recording_id
+    assert logger._blueprint_camera_by_node == {}
+    assert logger.drain()
+
+    logger.log_video(
+        event(encoded[1], epoch=1, timestamp_ns=10_500_000_000),
+        camera="ultrawide",
+    )
+    assert logger._blueprint_camera_by_node == {"synthetic-cam": "ultrawide"}
+    assert logger.drain()
 
 
 def test_epoch_change_keeps_original_node_time_base_and_recording() -> None:

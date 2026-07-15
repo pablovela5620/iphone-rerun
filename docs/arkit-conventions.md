@@ -81,7 +81,8 @@ bounded queues, so dropping one can never mis-attach the other.
 - `{node_id}/world/trajectory` — accumulated camera translations (bounded history)
   so the path is visible alongside the live frustum.
 
-Ultra-wide video remains at `video/{node_id}`. Late-join replay is complete
-and node-scoped: coordinates, latest transform, pinhole, and current trajectory
-are re-logged at that node's latest time. Switching away from ARKit clears the
-node's replay snapshot so stale calibration cannot leak into ultra-wide mode.
+Dual-camera video remains under `video/{node_id}/wide` and
+`video/{node_id}/ultrawide`. Late-join replay is complete and node-scoped:
+coordinates, latest transform, pinhole, and current trajectory are re-logged
+at that node's latest time. Switching away from ARKit clears the node's replay
+snapshot so stale calibration cannot leak into dual-camera mode.

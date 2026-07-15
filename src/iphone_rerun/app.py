@@ -57,7 +57,7 @@ from iphone_rerun.status import (
 )
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 6
+STATUS_SCHEMA_VERSION: Final[int] = 7
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
@@ -80,6 +80,7 @@ def build_configuration_request(
 def build_status(
     health: NodeHealth,
     auto_start: bool,
+    viewer_recording_id: str,
     receive_to_viewer_ms: list[float],
     now_monotonic: float | None = None,
     written_at: float | None = None,
@@ -89,12 +90,13 @@ def build_status(
     Args:
         health: Latest derived node health snapshot.
         auto_start: Whether handshake-triggered capture is enabled.
+        viewer_recording_id: Rerun recording receiving the current capture.
         receive_to_viewer_ms: Recent handoff latency approximations.
         now_monotonic: Override coordinator monotonic time for tests.
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-six status snapshot.
+        Typed schema-version-seven status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -140,6 +142,7 @@ def build_status(
         receive_to_viewer_ms_max=receive_max,
         last_error=health.last_error,
         auto_start=auto_start,
+        viewer_recording_id=viewer_recording_id,
         written_at=time.time() if written_at is None else written_at,
         streams=streams,
         capabilities={
@@ -198,7 +201,7 @@ class CoordinatorRuntime:
         self,
         host: str = "0.0.0.0",
         port: int = DEFAULT_COORDINATOR_PORT,
-        auto_start: bool = True,
+        auto_start: bool = False,
     ) -> None:
         """Start the coordinator services and background workers."""
         self.logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun")
@@ -213,6 +216,10 @@ class CoordinatorRuntime:
         self._logging_queue: DisposableEventQueue = DisposableEventQueue(
             capacity=LOGGING_QUEUE_CAPACITY
         )
+        self._logging_boundary: threading.Condition = threading.Condition()
+        self._logging_generation: int = 0
+        self._logging_in_flight: int = 0
+        self._logging_rotating: bool = False
         self._logging_failed_events: int = 0
         self.associator: FrameAssociator = FrameAssociator()
         self._associated_depth_logged: OrderedDict[tuple[str, int, int], None] = OrderedDict()
@@ -227,6 +234,7 @@ class CoordinatorRuntime:
             on_depth=self._on_depth,
             on_confidence=self._on_confidence,
             on_calibration=self._on_calibration,
+            on_capture_start=self._rotate_recording,
             auto_start=auto_start,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -273,6 +281,36 @@ class CoordinatorRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
+    def _rotate_recording(self) -> None:
+        """Open a fresh viewer recording for the next capture."""
+        with self._logging_boundary:
+            stuck_generation: int = self._logging_generation
+            self._logging_rotating = True
+            self._logging_generation += 1
+            self._logging_queue.discard_all()
+            drained: bool = self._logging_boundary.wait_for(
+                lambda: self._logging_in_flight == 0,
+                timeout=2.0,
+            )
+            if not drained:
+                print(
+                    f"warning: skipping viewer rotation because generation {stuck_generation} is stuck",
+                    flush=True,
+                )
+                self._logging_rotating = False
+                self._logging_boundary.notify_all()
+                return
+            try:
+                try:
+                    recording_id: str = self.logger.rotate_recording()
+                except Exception as error:
+                    print(f"warning: viewer rotation failed: {error}", flush=True)
+                    return
+            finally:
+                self._logging_rotating = False
+                self._logging_boundary.notify_all()
+        print(f"viewer recording: {recording_id}", flush=True)
+
     def _on_video(self, event: VideoSampleEvent) -> None:
         """Admit accepted video to the disposable live-logging queue."""
         self._admit_logging(event)
@@ -294,18 +332,28 @@ class CoordinatorRuntime:
         self._admit_logging(event)
 
     def _on_calibration(self, event: CalibrationEvent) -> None:
-        """Log infrequent epoch calibration through the thread-safe sink."""
-        self.logger.on_calibration(event)
+        """Admit calibration to the generation-stamped logging queue."""
+        with self._logging_boundary:
+            self._logging_queue.put(
+                LoggingEnvelope(
+                    event=event,
+                    camera="",
+                    control_generation=0,
+                    recording_generation=self._logging_generation,
+                )
+            )
 
     def _admit_logging(self, event: RerunLogEvent) -> None:
         """Queue one event with its immutable server-captured admission context."""
-        self._logging_queue.put(
-            LoggingEnvelope(
-                event=event,
-                camera=event.admission_camera,
-                control_generation=event.control_generation,
+        with self._logging_boundary:
+            self._logging_queue.put(
+                LoggingEnvelope(
+                    event=event,
+                    camera=event.admission_camera,
+                    control_generation=event.control_generation,
+                    recording_generation=self._logging_generation,
+                )
             )
-        )
 
     def _logging_forever(self) -> None:
         """Drain typed events and perform every sample-driven Rerun log off-loop."""
@@ -323,18 +371,47 @@ class CoordinatorRuntime:
 
     def _log_event(self, envelope: LoggingEnvelope) -> None:
         """Map one admitted domain event into Rerun and association state."""
+        with self._logging_boundary:
+            self._logging_boundary.wait_for(lambda: not self._logging_rotating)
+            if envelope.recording_generation != self._logging_generation:
+                return
+            self._logging_in_flight += 1
+        try:
+            self._log_current_event(envelope)
+        finally:
+            with self._logging_boundary:
+                self._logging_in_flight -= 1
+                if self._logging_in_flight == 0:
+                    self._logging_boundary.notify_all()
+
+    def _log_current_event(self, envelope: LoggingEnvelope) -> None:
+        """Map one event known to belong to the active viewer recording."""
         event: RerunLogEvent = envelope.event
         camera: str = envelope.camera
+        if isinstance(event, CalibrationEvent):
+            if self._is_current_logging_generation(envelope):
+                self.logger.on_calibration(event)
+            return
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
-            self.logger.log_video(event, camera=camera)
+            if self._is_current_logging_generation(envelope):
+                self.logger.log_video(event, camera=camera)
             if camera == ARKIT_CAMERA:
                 self.associator.add_video(event)
         elif isinstance(event, PoseSampleEvent):
-            self.logger.log_pose(event)
-            self.associator.add_pose(event)
+            if self._is_current_logging_generation(envelope):
+                self.logger.log_pose(event)
+            associated: AssociatedFrame | None = self.associator.add_pose(event)
+            if (
+                associated is not None
+                and associated.depth is not None
+                and associated.pose is not None
+                and self._is_current_logging_generation(envelope)
+            ):
+                self.logger.log_depth_pinhole(associated.depth, associated.pose)
         elif isinstance(event, ImuSampleEvent):
-            self.logger.log_imu(event)
+            if self._is_current_logging_generation(envelope):
+                self.logger.log_imu(event)
         elif isinstance(event, DepthSampleEvent):
             associated: AssociatedFrame | None = self.associator.add_depth(event)
             expects_pose: bool = camera == ARKIT_CAMERA
@@ -347,7 +424,12 @@ class CoordinatorRuntime:
                 self._associated_depth_logged,
                 depth_key,
             ):
-                self.logger.log_depth(event, associated_with_pose=expects_pose)
+                if self._is_current_logging_generation(envelope):
+                    self.logger.log_depth(
+                        event,
+                        associated_with_pose=expects_pose,
+                        associated_pose=None if associated is None else associated.pose,
+                    )
             if associated is not None and associated.confidence is not None:
                 confidence_key: tuple[str, int, int] = (
                     event.node_id,
@@ -358,10 +440,11 @@ class CoordinatorRuntime:
                     self._associated_confidence_logged,
                     confidence_key,
                 ):
-                    self.logger.log_confidence(
-                        associated.confidence,
-                        associated_with_depth=expects_pose,
-                    )
+                    if self._is_current_logging_generation(envelope):
+                        self.logger.log_confidence(
+                            associated.confidence,
+                            associated_with_depth=expects_pose,
+                        )
         else:
             associated: AssociatedFrame | None = self.associator.add_confidence(event)
             expects_pose = camera == ARKIT_CAMERA
@@ -373,8 +456,14 @@ class CoordinatorRuntime:
             if associated is not None and self._remember_associated_log(
                 self._associated_confidence_logged, confidence_key
             ):
-                self.logger.log_confidence(event, associated_with_depth=expects_pose)
+                if self._is_current_logging_generation(envelope):
+                    self.logger.log_confidence(event, associated_with_depth=expects_pose)
         self._track_receive(event.receive_monotonic)
+
+    def _is_current_logging_generation(self, envelope: LoggingEnvelope) -> bool:
+        """Return whether another capture boundary has not superseded an envelope."""
+        with self._logging_boundary:
+            return envelope.recording_generation == self._logging_generation
 
     def _observe_association_epoch(self, node_id: str, stream_epoch: int) -> None:
         """Clear per-capture logging tombstones when a node changes epoch."""
@@ -488,12 +577,13 @@ class CoordinatorRuntime:
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-six status snapshot."""
+        """Return the latest schema-version-seven status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(
             health=self.server.health,
             auto_start=self.server.auto_start,
+            viewer_recording_id=self.logger.recording_id,
             receive_to_viewer_ms=receive_latencies,
         )
 
@@ -634,12 +724,19 @@ def _install_sigterm_handler() -> _ShutdownSignalState:
 
 
 def main() -> None:
-    """Start the process runtime and launch the web UI."""
+    """Start the web UI, optionally auto-starting via IPHONE_RERUN_AUTO_START.
+
+    ``IPHONE_RERUN_AUTO_START`` enables handshake-triggered capture only for
+    the case-insensitive truthy values ``1`` and ``true``; it defaults off.
+    """
     runtime: CoordinatorRuntime | None = None
     shutdown: _ShutdownSignalState = _install_sigterm_handler()
     try:
         try:
-            runtime = CoordinatorRuntime()
+            auto_start: bool = os.environ.get(
+                "IPHONE_RERUN_AUTO_START", ""
+            ).lower() in {"1", "true"}
+            runtime = CoordinatorRuntime(auto_start=auto_start)
         except RuntimeError as error:
             print(str(error), flush=True)
             raise SystemExit(1) from None

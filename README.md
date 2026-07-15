@@ -1,11 +1,11 @@
 # iphone-rerun
 
-One iPhone autonomously live-streams its rear ultra-wide camera as hardware
-H264 into a [Rerun](https://rerun.io) viewer embedded in a Gradio
-coordinator. The phone discovers the coordinator over Bonjour, connects one
-gRPC/HTTP2 channel, and streams under the coordinator's Start/Stop
-authority; it reconnects on its own through coordinator restarts and app
-relaunches.
+One iPhone live-streams hardware H264 into a [Rerun](https://rerun.io) viewer
+embedded in a Gradio coordinator. The app has two capture modes: Dual camera
+(wide + ultra-wide), which is the default, and ARKit (video + pose). The phone
+discovers the coordinator over Bonjour and connects one gRPC/HTTP2 channel;
+capture begins only from the coordinator's **Start capture** control and it
+reconnects on its own through coordinator restarts and app relaunches.
 
 ```
 iPhone Sensor Node (Swift)                 Coordinator (Python)
@@ -14,7 +14,7 @@ NodeRuntime ── one gRPC channel ──▶        ├─ Control (bidi): hell
 ├─ Control RPC: commands/acks/status       │    Start/Stop commands, acks, status
 └─ StreamVideo RPC: one Annex-B            └─ StreamVideo: identity checks,
    access unit per message                      sequence-gap drop accounting
-AVCapture ultra-wide 720p30                     └─ rr.VideoStream (H264, no
+Dual AVCapture wide + ultra-wide                └─ rr.VideoStream (H264, no
 └─ VideoToolbox H264 → bounded                     decode) → bounded fan-out →
    drop-oldest queue (60)                          gradio-rerun viewer :7860
 ```
@@ -58,6 +58,7 @@ pixi run ios-build           # xcodegen + xcodebuild for the dev phone
 pixi run ios-install         # devicectl install (update-in-place)
 pixi run ios-launch          # devicectl launch with console attached
 pixi run ios-launch-arkit    # launch in ARKit mode (pose+intrinsics streams)
+pixi run ios-launch-dual     # launch in the default dual-camera mode
 pixi run test                # python server/discovery/fanout/recovery tests
 pixi run swift-test          # StreamCore runtime/queue/Annex-B tests
 pixi run synthetic-client    # phone-free gRPC sensor node (full lifecycle)
@@ -69,9 +70,11 @@ pixi run replay -- --recording-id <id> --output out.rrd   # derived RRD from acc
 
 The dev phone is discovered automatically (`scripts/select_device.py`); set
 `IPHONE_RERUN_DEVICE_UDID` to pin one. Coordinator state is mirrored to
-`/tmp/iphone-rerun-status.json` once per second (schema 2: state, session,
+`/tmp/iphone-rerun-status.json` once per second (schema 7: state, session,
 epoch, sequence, rate, local/observed drops, capture-to-send and
-receive-to-viewer latency components).
+receive-to-viewer latency components, and viewer recording id). For unattended
+automation only, `IPHONE_RERUN_AUTO_START=1 pixi run app` restores
+handshake-triggered capture.
 
 Supported coordinator platforms: macOS ARM64, Linux x86_64, Linux ARM64
 (pixi-declared and exercised in CI). Linux discovery requires avahi-utils

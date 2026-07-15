@@ -1,6 +1,7 @@
 """Behavioral tests for the V4 gRPC coordinator."""
 
 import asyncio
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -103,6 +104,7 @@ def video_sample(
     keyframe: bool = False,
     capture_id: int | None = None,
     stream_id: str = VIDEO_ULTRAWIDE,
+    source_timestamp_ns: int | None = None,
 ) -> video_pb2.VideoSample:
     """Build one complete protobuf sample for transport tests."""
     return video_pb2.VideoSample(
@@ -113,7 +115,11 @@ def video_sample(
             stream_epoch=epoch,
             sequence=sequence,
             capture_id=sequence if capture_id is None else capture_id,
-            source_timestamp_ns=1_000_000_000 + sequence,
+            source_timestamp_ns=(
+                1_000_000_000 + sequence
+                if source_timestamp_ns is None
+                else source_timestamp_ns
+            ),
             clock_domain_id="test-clock",
         ),
         keyframe=keyframe,
@@ -280,6 +286,123 @@ async def test_control_handshake_returns_process_session_and_auto_start(
 
 
 @pytest.mark.anyio
+async def test_control_handshake_does_not_start_capture_by_default() -> None:
+    """A valid hello stays connected until capture is explicitly started."""
+    coordinator: CoordinatorServer = CoordinatorServer()
+    requests_finished: asyncio.Event = asyncio.Event()
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                node_id="phone-1",
+            )
+        )
+        await requests_finished.wait()
+
+    responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
+        messages(),
+        PeerContext("peer-default-no-start"),
+    )
+    try:
+        welcome: control_pb2.CoordinatorMessage = await anext(responses)
+        assert welcome.WhichOneof("msg") == "welcome"
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(anext(responses), timeout=0.05)
+        assert coordinator.health.state != "streaming"
+    finally:
+        requests_finished.set()
+        await responses.aclose()
+
+
+@pytest.mark.anyio
+async def test_start_capture_fires_capture_start_callback_once_per_command() -> None:
+    """Every explicit START invokes its capture-boundary callback exactly once."""
+    capture_starts: list[None] = []
+    coordinator: CoordinatorServer = CoordinatorServer(
+        on_capture_start=lambda: capture_starts.append(None)
+    )
+    requests_finished: asyncio.Event = asyncio.Event()
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                node_id="phone-1",
+            )
+        )
+        await requests_finished.wait()
+
+    responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
+        messages(),
+        PeerContext("peer-capture-callback"),
+    )
+    try:
+        assert (await anext(responses)).WhichOneof("msg") == "welcome"
+        for expected_count in (1, 2):
+            command_id: str = await coordinator.start_capture()
+            command: control_pb2.CoordinatorMessage = await anext(responses)
+            assert command.command.command_id == command_id
+            assert command.command.type == control_pb2.COMMAND_TYPE_START
+            assert len(capture_starts) == expected_count
+    finally:
+        requests_finished.set()
+        await responses.aclose()
+
+
+@pytest.mark.anyio
+async def test_slow_capture_start_callback_does_not_block_event_loop() -> None:
+    """A capture boundary may wait without stalling other coordinator coroutines."""
+    callback_started: threading.Event = threading.Event()
+    callback_release: threading.Event = threading.Event()
+
+    def slow_capture_start() -> None:
+        callback_started.set()
+        callback_release.wait(timeout=1.0)
+
+    coordinator: CoordinatorServer = CoordinatorServer(
+        on_capture_start=slow_capture_start
+    )
+    coordinator._connection_token = "connection"
+    coordinator._command_queue = asyncio.Queue()
+    coordinator._pending_commands["connection"] = set()
+
+    start_task: asyncio.Task[str] = asyncio.create_task(coordinator.start_capture())
+    started_at: float = time.monotonic()
+    callback_deadline: float = started_at + 0.5
+    while not callback_started.is_set():
+        if time.monotonic() >= callback_deadline:
+            raise AssertionError("capture-start callback did not begin")
+        await asyncio.sleep(0.01)
+    event_loop_delay: float = time.monotonic() - started_at
+
+    assert event_loop_delay < 0.5
+    assert not start_task.done()
+    callback_release.set()
+    await asyncio.wait_for(start_task, timeout=0.5)
+
+
+@pytest.mark.anyio
+async def test_start_fails_retryably_when_control_changes_during_rotation() -> None:
+    """Manual START never enters a queue superseded during its executor await."""
+    coordinator: CoordinatorServer
+
+    def supersede_connection() -> None:
+        coordinator._connection_token = "new-connection"
+        coordinator._command_queue = asyncio.Queue()
+
+    coordinator = CoordinatorServer(on_capture_start=supersede_connection)
+    old_queue: asyncio.Queue[control_pb2.CoordinatorMessage] = asyncio.Queue()
+    coordinator._connection_token = "old-connection"
+    coordinator._command_queue = old_queue
+    coordinator._pending_commands["old-connection"] = set()
+
+    with pytest.raises(RuntimeError, match="connection changed.*retry"):
+        await coordinator.start_capture()
+    assert old_queue.empty()
+
+
+@pytest.mark.anyio
 async def test_calibration_control_message_updates_health_and_sink(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
@@ -359,6 +482,95 @@ async def test_calibration_control_message_updates_health_and_sink(
     )))
     await asyncio.sleep(0.01)
     assert coordinator.health.calibrations == {}
+    await call.done_writing()
+
+
+@pytest.mark.anyio
+async def test_calibration_ahead_of_first_status_is_accepted(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """The report rides the control stream right after the start ack, so it
+    can beat the first status/sample that teaches health the new epoch."""
+    events: list[CalibrationEvent] = []
+    coordinator._on_calibration = events.append
+    call: Any = coordinator_stub.Control()
+    await call.write(control_pb2.NodeMessage(hello=control_pb2.NodeHello(
+        protocol_version=control_pb2.PROTOCOL_VERSION_5,
+        node_id="phone-1",
+        camera="rear-dual",
+        capabilities=capability_pb2.NodeCapabilities(streams=[
+            capability_pb2.StreamCapability(stream_id=VIDEO_WIDE, supported=True),
+        ]),
+    )))
+    assert (await call.read()).WhichOneof("msg") == "welcome"
+    assert (await call.read()).WhichOneof("msg") == "command"
+    # No status yet: health still holds the hello-reset epoch 0.
+    await call.write(control_pb2.NodeMessage(calibration=calibration_pb2.CalibrationReport(
+        node_id="phone-1",
+        session_id=coordinator.session_id,
+        stream_epoch=17,
+        cameras=[calibration_pb2.CameraCalibration(
+            stream_id=VIDEO_WIDE,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=855.0, fy=855.0, cx=640.0, cy=360.0, width=1280, height=720,
+            ),
+        )],
+    )))
+    await asyncio.sleep(0.01)
+
+    assert len(events) == 1
+    assert coordinator.health.calibrations[VIDEO_WIDE].stream_epoch == 17
+    await call.write(control_pb2.NodeMessage(status=control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        stream_epoch=17,
+    )))
+    await asyncio.sleep(0.01)
+    assert coordinator.health.calibrations[VIDEO_WIDE].stream_epoch == 17
+    await call.done_writing()
+
+
+@pytest.mark.anyio
+async def test_calibration_ahead_of_first_video_sample_is_retained(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """The first matching video sample promotes, rather than erases, calibration."""
+    call: Any = coordinator_stub.Control()
+    await call.write(control_pb2.NodeMessage(hello=control_pb2.NodeHello(
+        protocol_version=control_pb2.PROTOCOL_VERSION_5,
+        node_id="phone-1",
+        camera="rear-dual",
+        capabilities=capability_pb2.NodeCapabilities(streams=[
+            capability_pb2.StreamCapability(stream_id=VIDEO_WIDE, supported=True),
+        ]),
+    )))
+    assert (await call.read()).WhichOneof("msg") == "welcome"
+    assert (await call.read()).WhichOneof("msg") == "command"
+    await call.write(control_pb2.NodeMessage(calibration=calibration_pb2.CalibrationReport(
+        node_id="phone-1",
+        session_id=coordinator.session_id,
+        stream_epoch=17,
+        cameras=[calibration_pb2.CameraCalibration(
+            stream_id=VIDEO_WIDE,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=855.0, fy=855.0, cx=640.0, cy=360.0, width=1280, height=720,
+            ),
+        )],
+    )))
+    await asyncio.sleep(0.01)
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(
+            coordinator.session_id,
+            epoch=17,
+            stream_id=VIDEO_WIDE,
+        )
+
+    summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+
+    assert summary.received_count == 1
+    assert coordinator.health.calibrations[VIDEO_WIDE].stream_epoch == 17
     await call.done_writing()
 
 
@@ -730,6 +942,88 @@ async def test_epoch_regression_across_video_rpcs_is_rejected(
             await coordinator_stub.StreamVideo(epoch_samples(1))
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "epoch regressed" in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_epoch_regression_precedes_stale_timestamp_filter(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """An older timestamp cannot hide a protocol-invalid epoch regression."""
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(
+            coordinator.session_id, epoch=17, source_timestamp_ns=200
+        )
+        yield video_sample(
+            coordinator.session_id, epoch=16, source_timestamp_ns=100
+        )
+
+    async with live_control(coordinator_stub):
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await coordinator_stub.StreamVideo(samples())
+    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert "epoch regressed" in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_new_epoch_cannot_replay_an_older_source_timestamp(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """An epoch advance cannot relabel a stale capture as a fresh sample."""
+    events: list[VideoSampleEvent] = []
+    coordinator._on_sample = events.append
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(
+            coordinator.session_id, epoch=1, sequence=1, source_timestamp_ns=200
+        )
+        yield video_sample(
+            coordinator.session_id, epoch=2, sequence=1, source_timestamp_ns=100
+        )
+        yield video_sample(
+            coordinator.session_id, epoch=2, sequence=1, source_timestamp_ns=300
+        )
+
+    async with live_control(coordinator_stub):
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
+            samples()
+        )
+
+    assert summary.received_count == 2
+    assert [event.source_timestamp_ns for event in events] == [200, 300]
+    assert coordinator.health.observed_drops == 1
+
+
+@pytest.mark.anyio
+async def test_reboot_timestamp_reset_is_accepted_after_new_hello(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A node reboot restarts mach_absolute near zero; a fresh hello must
+    reset the source-timestamp high-water or every post-reboot sample would
+    be dropped as a regression."""
+    events: list[VideoSampleEvent] = []
+    coordinator._on_sample = events.append
+
+    async def one_sample(epoch: int, timestamp_ns: int) -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(
+            coordinator.session_id, epoch=epoch, sequence=1, source_timestamp_ns=timestamp_ns
+        )
+
+    async with live_control(coordinator_stub):
+        before: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
+            one_sample(epoch=1, timestamp_ns=5_000_000_000_000)
+        )
+    async with live_control(coordinator_stub):
+        after: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
+            one_sample(epoch=2, timestamp_ns=1_000_000)
+        )
+
+    assert before.received_count == 1
+    assert after.received_count == 1
+    assert [event.source_timestamp_ns for event in events] == [5_000_000_000_000, 1_000_000]
 
 
 @pytest.mark.anyio

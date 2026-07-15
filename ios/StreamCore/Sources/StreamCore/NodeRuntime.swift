@@ -872,7 +872,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private func apply(command: IphoneRerun_V1_Command, client: GRPCClient<Transport>) async {
         switch command.type {
         case .start:
-            var startedEpoch = false
             let hadRecorder = recorder != nil
             await startRecorderIfNeeded()
             if recordingStorageRoot != nil, recorder == nil {
@@ -981,7 +980,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
                       captureState.withLock({ $0.active }) else { return }
                 captureStartTask = nil
                 streaming = true
-                startedEpoch = true
                 for streamID in videoStreamIDs {
                     if let queue = videoStates[streamID]?.queue {
                         startVideoSender(client: client, streamID: streamID, queue: queue)
@@ -1002,7 +1000,11 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 transition(to: .streaming)
             }
             sendAck(commandID: command.commandID, state: .streaming)
-            if startedEpoch { startCalibrationReporting() }
+            // Report after EVERY streaming ack, not just a fresh epoch: an
+            // idempotent START (e.g. issued by a coordinator that restarted
+            // mid-capture) reaches a session that has never seen the rig.
+            // The coordinator dedupes identical epoch-scoped reports.
+            startCalibrationReporting()
         case .stop:
             await stopStreamingIfNeeded(countDiscardedAsDrops: true)
             await recorderIngress?.close()

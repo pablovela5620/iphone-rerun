@@ -17,7 +17,7 @@ from iphone_rerun.status import CoordinatorStatus
 from iphone_rerun.streams import DEPTH_ARKIT, POSE_ARKIT, VIDEO_ULTRAWIDE, VIDEO_WIDE
 
 
-def test_status_schema_six_contains_epoch_calibration_recording_and_multimodal_health() -> None:
+def test_status_schema_seven_contains_viewer_recording_and_multimodal_health() -> None:
     health: NodeHealth = NodeHealth(
         state="streaming",
         session_id="session",
@@ -83,6 +83,7 @@ def test_status_schema_six_contains_epoch_calibration_recording_and_multimodal_h
     status: CoordinatorStatus = build_status(
         health,
         auto_start=True,
+        viewer_recording_id="viewer-recording-1",
         receive_to_viewer_ms=[5.0, 15.0],
         now_monotonic=10.0,
         written_at=123.0,
@@ -94,7 +95,8 @@ def test_status_schema_six_contains_epoch_calibration_recording_and_multimodal_h
         "last_sequence", "sample_count", "keyframe_count", "last_frame_age_seconds",
         "approx_rate_hz", "local_drops", "observed_drops", "capture_to_send_ms_mean",
         "capture_to_send_ms_max", "receive_to_viewer_ms_mean",
-        "receive_to_viewer_ms_max", "last_error", "auto_start", "written_at",
+        "receive_to_viewer_ms_max", "last_error", "auto_start",
+        "viewer_recording_id", "written_at",
         "streams", "association_matches", "association_video_orphans",
         "association_pose_orphans", "association_video_evictions",
         "association_pose_evictions",
@@ -103,6 +105,7 @@ def test_status_schema_six_contains_epoch_calibration_recording_and_multimodal_h
         "recording", "calibrations",
     }
     assert status.schema_version == STATUS_SCHEMA_VERSION
+    assert status.viewer_recording_id == "viewer-recording-1"
     assert status.state == "streaming"
     assert status.last_frame_age_seconds == 2.0
     assert status.receive_to_viewer_ms_mean == 10.0

@@ -28,14 +28,14 @@ def test_arkit_start_cannot_reuse_a_stopped_generation_encoder() -> None:
 def test_capture_sources_share_stream_models_codec_id_allocator() -> None:
     """Mode switches cannot reuse codec configuration identifiers."""
     model: str = Path("ios/iPhoneRerun/StreamModel.swift").read_text()
-    capture: str = Path("ios/iPhoneRerun/CaptureEncoder.swift").read_text()
     arkit: str = Path("ios/iPhoneRerun/ARKitSource.swift").read_text()
+    dual: str = Path("ios/iPhoneRerun/MultiCamSource.swift").read_text()
 
     assert "let codecConfigIDs = CodecConfigIDAllocator()" in model
-    assert "CaptureEncoder(codecConfigIDs: codecConfigIDs)" in model
     assert "ARKitSource(codecConfigIDs: codecConfigIDs)" in model
-    assert "codecConfigIDs.allocate()" in capture
+    assert "MultiCamSource(codecConfigIDs: codecConfigIDs)" in model
     assert "codecConfigIDs.allocate()" in arkit
+    assert "codecConfigIDs.allocate()" in dual
 
 
 def test_factory_calibration_claims_completion_before_queue_confined_teardown() -> None:
@@ -67,6 +67,24 @@ def test_dual_encoded_callback_does_not_spawn_one_main_actor_task_per_frame() ->
     callback = callback.split("let onError:", maxsplit=1)[0]
     assert "Task { @MainActor" not in callback
     assert "if mode == .dual { samplesEncoded = Int(snapshot.lastSequence) }" in source
+
+
+def test_imu_callbacks_reject_samples_queued_by_a_previous_capture() -> None:
+    """A stopped CoreMotion callback cannot enter the next capture's epoch."""
+    source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
+    start: str = source.split("func start()", maxsplit=1)[1]
+    start = start.split("func stop()", maxsplit=1)[0]
+    stop: str = source.split("func stop()", maxsplit=1)[1]
+
+    assert "state.generation &+= 1" in start
+    assert "let generation = state.generation" in start
+    assert "guard state.active, state.generation == generation" in start
+    callback_index: int = start.index("callback(")
+    lock_index: int = start.rindex("self.state.withLock", 0, callback_index)
+    assert lock_index < callback_index
+    assert "let values:" not in start
+    assert "state.active = false" in stop
+    assert "state.generation &+= 1" in stop
 
 
 def test_video_payload_serialization_runs_outside_capture_mutex() -> None:

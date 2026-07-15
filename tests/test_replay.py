@@ -34,7 +34,13 @@ class CountingLogger:
     def log_imu(self, event: ImuSampleEvent) -> None:
         self.events.append(event)
 
-    def log_depth(self, event: DepthSampleEvent, *, associated_with_pose: bool) -> None:
+    def log_depth(
+        self,
+        event: DepthSampleEvent,
+        *,
+        associated_with_pose: bool,
+        associated_pose: PoseSampleEvent | None = None,
+    ) -> None:
         self.events.append((event, associated_with_pose))
 
     def log_confidence(self, event: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None:

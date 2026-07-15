@@ -2,7 +2,7 @@
 
 from _thread import LockType
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Condition, Lock
 from time import monotonic
 from typing import Any, Final, Protocol, Self, TypeAlias, runtime_checkable
@@ -22,6 +22,12 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
+from iphone_rerun.streams import (
+    arkit_pinhole_entity,
+    arkit_pinhole_lowres_entity,
+    dual_camera_entity,
+    dual_video_entity,
+)
 
 TRAJECTORY_CAPACITY: Final[int] = 2000
 # Rebuilding a growing LineStrips3D is O(n) per pose; at 30 Hz, log it at 5 Hz.
@@ -29,13 +35,47 @@ TRAJECTORY_LOG_STRIDE: Final[int] = 6
 
 WorldKey: TypeAlias = tuple[str, int]
 CalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int]]
+LowresCalibrationKey: TypeAlias = tuple[
+    tuple[int, int, int, int], tuple[int, int], tuple[int, int]
+]
 RerunLogEvent: TypeAlias = (
-    VideoSampleEvent
+    CalibrationEvent
+    | VideoSampleEvent
     | PoseSampleEvent
     | ImuSampleEvent
     | DepthSampleEvent
     | ConfidenceSampleEvent
 )
+Pinhole: TypeAlias = tuple[float, float, float, float, int, int]
+
+
+def _calibration_key(pinhole: Pinhole) -> CalibrationKey:
+    """Return the rounded intrinsics and exact resolution dedupe key."""
+    return (
+        tuple(round(value) for value in pinhole[:4]),
+        (pinhole[4], pinhole[5]),
+    )
+
+
+def _pinhole_archetype(
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+) -> rr.Pinhole:
+    """Build the shared camera pinhole archetype."""
+    return rr.Pinhole(
+        image_from_camera=[
+            [fx, 0.0, cx],
+            [0.0, fy, cy],
+            [0.0, 0.0, 1.0],
+        ],
+        resolution=[width, height],
+        camera_xyz=rr.ViewCoordinates.RUB,
+        image_plane_distance=0.3,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +88,8 @@ class LoggingEnvelope:
     """Camera mode active at admission time."""
     control_generation: int
     """Control-connection generation active at admission time."""
+    recording_generation: int
+    """Viewer-recording generation active when the sample entered the queue."""
 
 
 class DisposableEventQueue:
@@ -78,6 +120,10 @@ class DisposableEventQueue:
     def put(self, envelope: LoggingEnvelope) -> bool:
         """Enqueue without blocking, evicting the oldest image if necessary."""
         with self._condition:
+            if isinstance(envelope.event, CalibrationEvent):
+                self._events.append(envelope)
+                self._condition.notify()
+                return True
             if isinstance(envelope.event, PoseSampleEvent):
                 stale_worlds: list[WorldKey] = [
                     key
@@ -135,6 +181,15 @@ class DisposableEventQueue:
                 return pose_item[1]
             return self._events.popleft()
 
+    def discard_all(self) -> int:
+        """Discard all queued events and return their count."""
+        with self._condition:
+            discarded: int = len(self._events) + len(self._latest_pose_by_world)
+            self._events.clear()
+            self._latest_pose_by_world.clear()
+            self._dropped_events += discarded
+            return discarded
+
 
 @dataclass(frozen=True, slots=True)
 class ReplaySnapshot:
@@ -150,6 +205,8 @@ class ReplaySnapshot:
     """Latest camera rotation in xyzw order."""
     pinhole: tuple[float, float, float, float, int, int]
     """Latest exact fx, fy, cx, cy, width, and height."""
+    lowres_pinhole: tuple[float, float, float, float, int, int] | None
+    """Latest scaled fx, fy, cx, cy, depth width, and depth height."""
     trajectory: tuple[tuple[float, float, float], ...]
     """Current bounded camera trajectory strip."""
 
@@ -186,6 +243,12 @@ class VideoLogger:
     """In-memory binary sink used by the embedded viewer."""
     _lock: LockType
     """Lock serializing the ingest producer and viewer consumer."""
+    application_id: str
+    """Rerun application identifier reused across capture recordings."""
+    _recording_id: str
+    """Identifier of the recording currently receiving log events."""
+    _pending_bytes: bytes = b""
+    """Unread tail bytes retained from recordings replaced by rotation."""
     _base_timestamp_ns_by_node: dict[str, int] = field(default_factory=dict)
     """First source timestamp for each node, retained across epoch changes."""
     _latest_time_seconds: float = 0.0
@@ -198,6 +261,10 @@ class VideoLogger:
         default_factory=dict
     )
     """Last rounded pinhole calibration for every node-local ARKit world."""
+    _last_lowres_calibration_by_world: dict[WorldKey, LowresCalibrationKey] = field(
+        default_factory=dict
+    )
+    """Last rounded depth-sized pinhole calibration per ARKit world."""
     _trajectory_by_world: dict[WorldKey, deque[tuple[float, float, float]]] = field(
         default_factory=dict
     )
@@ -246,7 +313,49 @@ class VideoLogger:
             recording=recording,
             stream=stream,
             _lock=Lock(),
+            application_id=application_id,
+            _recording_id=recording_id,
         )
+
+    @property
+    def recording_id(self) -> str:
+        """Return the identifier of the active viewer recording."""
+        with self._lock:
+            return self._recording_id
+
+    def rotate_recording(self) -> str:
+        """Start a fresh viewer recording while preserving unread old bytes."""
+        with self._lock:
+            old_tail: bytes | None = self.stream.read(flush_timeout_sec=2.0)
+            if old_tail is not None:
+                self._pending_bytes += old_tail
+            recording_id: str = uuid4().hex
+            recording: rr.RecordingStream = rr.RecordingStream(
+                application_id=self.application_id,
+                recording_id=recording_id,
+            )
+            self.recording = recording
+            self.stream = recording.binary_stream()
+            self._recording_id = recording_id
+            self._reset_recording_state()
+            return recording_id
+
+    def _reset_recording_state(self) -> None:
+        """Clear state whose lifetime is scoped to one viewer recording."""
+        self._base_timestamp_ns_by_node.clear()
+        self._latest_time_seconds = 0.0
+        self._world_logged_by_node.clear()
+        self._last_calibration_by_world.clear()
+        self._last_lowres_calibration_by_world.clear()
+        self._trajectory_by_world.clear()
+        self._trajectory_pose_count_by_world.clear()
+        self._replay_by_node.clear()
+        self._mode_by_node.clear()
+        self._blueprint_camera_by_node.clear()
+        self._latest_time_seconds_by_node.clear()
+        self._confidence_annotations_logged.clear()
+        self._calibrations_by_stream.clear()
+        self._logged_calibrations_by_stream.clear()
 
     def log_sample(self, sample: VideoSampleEvent) -> None:
         """Log one H.264 access unit at its normalized presentation time.
@@ -259,10 +368,13 @@ class VideoLogger:
     def log_video(self, sample: VideoSampleEvent, *, camera: str) -> None:
         """Log one video sample immediately to its node-and-mode entity."""
         stream_camera: str = sample.stream_id.removeprefix("video/")
+        # Video logs one level BELOW the camera entity so the calibration
+        # Pinhole is an ancestor — required for the 3D rig view to project
+        # the image plane (mirrors ARKitScenes' cam/pinhole/video).
         entity_path: str = (
-            f"{sample.node_id}/world/camera/pinhole/video"
+            f"{arkit_pinhole_entity(sample.node_id)}/video"
             if camera == "arkit-rgb"
-            else f"video/{sample.node_id}/{stream_camera}"
+            else dual_video_entity(sample.node_id, stream_camera)
         )
         with self._lock:
             relative_seconds: float = self._set_time(sample)
@@ -280,13 +392,9 @@ class VideoLogger:
             self._log_video(sample, entity_path)
             snapshot: ReplaySnapshot | None = self._replay_by_node.get(sample.node_id)
             if snapshot is not None and snapshot.epoch == sample.stream_epoch:
-                self._replay_by_node[sample.node_id] = ReplaySnapshot(
-                    epoch=snapshot.epoch,
+                self._replay_by_node[sample.node_id] = replace(
+                    snapshot,
                     time_seconds=relative_seconds,
-                    translation=snapshot.translation,
-                    quaternion_xyzw=snapshot.quaternion_xyzw,
-                    pinhole=snapshot.pinhole,
-                    trajectory=snapshot.trajectory,
                 )
 
     def on_calibration(self, calibration: CalibrationEvent) -> None:
@@ -318,7 +426,7 @@ class VideoLogger:
         ``parent_from_camera`` is logged as ``ParentFromChild`` verbatim.
         """
         camera: str = calibration.stream_id.removeprefix("video/")
-        entity_path: str = f"video/{calibration.node_id}/{camera}"
+        entity_path: str = dual_camera_entity(calibration.node_id, camera)
         fx: float = calibration.intrinsics_fx_fy_cx_cy[0]
         fy: float = calibration.intrinsics_fx_fy_cx_cy[1]
         cx: float = calibration.intrinsics_fx_fy_cx_cy[2]
@@ -327,20 +435,11 @@ class VideoLogger:
         height: int = calibration.resolution_wh[1]
         self.recording.log(
             entity_path,
-            rr.Pinhole(
-                image_from_camera=[
-                    [fx, 0.0, cx],
-                    [0.0, fy, cy],
-                    [0.0, 0.0, 1.0],
-                ],
-                resolution=[width, height],
-                camera_xyz=rr.ViewCoordinates.RUB,
-                image_plane_distance=0.3,
-            ),
+            _pinhole_archetype(fx, fy, cx, cy, width, height),
         )
         if calibration.parent_stream_id and len(calibration.parent_from_camera) == 16:
             parent_camera: str = calibration.parent_stream_id.removeprefix("video/")
-            parent_path: str = f"video/{calibration.node_id}/{parent_camera}"
+            parent_path: str = dual_camera_entity(calibration.node_id, parent_camera)
             matrix_4x4: np.ndarray = np.asarray(
                 calibration.parent_from_camera,
                 dtype=np.float32,
@@ -374,15 +473,23 @@ class VideoLogger:
             for axis, value in zip("xyz", sample.angular_velocity_xyz, strict=True):
                 self.recording.log(f"imu/gyro/{axis}", rr.Scalars(value))
 
-    def log_depth(self, sample: DepthSampleEvent, *, associated_with_pose: bool) -> None:
+    def log_depth(
+        self,
+        sample: DepthSampleEvent,
+        *,
+        associated_with_pose: bool,
+        associated_pose: PoseSampleEvent | None = None,
+    ) -> None:
         """Log a uint16 millimeter image at its associated or standalone path."""
         entity_path: str = (
-            f"{sample.node_id}/world/camera/pinhole/depth"
+            f"{arkit_pinhole_lowres_entity(sample.node_id)}/depth"
             if associated_with_pose
             else f"depth/{sample.node_id}"
         )
         with self._lock:
             self._set_time(sample)
+            if associated_pose is not None:
+                self._ensure_lowres_pinhole(sample, associated_pose)
             depth_hw: np.ndarray = np.ndarray(
                 shape=(sample.height, sample.width),
                 dtype="<u2",
@@ -394,6 +501,16 @@ class VideoLogger:
                 depth_hw = depth_hw.copy()
             self.recording.log(entity_path, rr.DepthImage(depth_hw, meter=1000.0))
 
+    def log_depth_pinhole(
+        self,
+        sample: DepthSampleEvent,
+        associated_pose: PoseSampleEvent,
+    ) -> None:
+        """Backfill exact-pose low-resolution intrinsics at the depth timestamp."""
+        with self._lock:
+            self._set_time(sample)
+            self._ensure_lowres_pinhole(sample, associated_pose)
+
     def log_confidence(
         self,
         sample: ConfidenceSampleEvent,
@@ -402,7 +519,7 @@ class VideoLogger:
     ) -> None:
         """Log categorical ARKit confidence with low/medium/high annotations."""
         entity_path: str = (
-            f"{sample.node_id}/world/camera/pinhole/confidence"
+            f"{arkit_pinhole_lowres_entity(sample.node_id)}/confidence"
             if associated_with_depth
             else f"confidence/{sample.node_id}"
         )
@@ -489,6 +606,7 @@ class VideoLogger:
 
     def _log_pose(self, sample: PoseSampleEvent) -> None:
         """Log one camera transform, calibration, and bounded trajectory."""
+        previous_snapshot: ReplaySnapshot | None = self._replay_by_node.get(sample.node_id)
         prefix: str = f"{sample.node_id}/world"
         if sample.node_id not in self._world_logged_by_node:
             self.recording.log(
@@ -498,13 +616,11 @@ class VideoLogger:
             )
             self._world_logged_by_node.add(sample.node_id)
         self._log_transform(prefix, sample.translation, sample.quaternion_xyzw)
-        rounded_intrinsics: tuple[int, int, int, int] = tuple(
-            round(value) for value in sample.intrinsics_fx_fy_cx_cy
+        pinhole: Pinhole = (
+            *sample.intrinsics_fx_fy_cx_cy,
+            *sample.resolution_wh,
         )
-        calibration: CalibrationKey = (
-            rounded_intrinsics,
-            sample.resolution_wh,
-        )
+        calibration: CalibrationKey = _calibration_key(pinhole)
         world_key: WorldKey = (sample.node_id, sample.stream_epoch)
         if self._last_calibration_by_world.get(world_key) != calibration:
             fx: float = sample.intrinsics_fx_fy_cx_cy[0]
@@ -513,7 +629,7 @@ class VideoLogger:
             cy: float = sample.intrinsics_fx_fy_cx_cy[3]
             width: int = sample.resolution_wh[0]
             height: int = sample.resolution_wh[1]
-            self._log_pinhole(prefix, fx, fy, cx, cy, width, height)
+            self._log_pinhole(sample.node_id, fx, fy, cx, cy, width, height)
             self._last_calibration_by_world[world_key] = calibration
         trajectory: deque[tuple[float, float, float]] = self._trajectory_by_world.setdefault(
             world_key,
@@ -527,13 +643,93 @@ class VideoLogger:
         )
         if should_log_trajectory:
             self._log_trajectory(prefix, tuple(trajectory))
-        self._replay_by_node[sample.node_id] = ReplaySnapshot(
-            epoch=sample.stream_epoch,
-            time_seconds=self._latest_time_seconds_by_node[sample.node_id],
-            translation=sample.translation,
-            quaternion_xyzw=sample.quaternion_xyzw,
-            pinhole=(*sample.intrinsics_fx_fy_cx_cy, *sample.resolution_wh),
-            trajectory=tuple(trajectory),
+        lowres_pinhole: tuple[float, float, float, float, int, int] | None = None
+        if previous_snapshot is not None and previous_snapshot.epoch == sample.stream_epoch:
+            previous_calibration: CalibrationKey = _calibration_key(previous_snapshot.pinhole)
+            if previous_calibration == calibration:
+                lowres_pinhole = previous_snapshot.lowres_pinhole
+            self._replay_by_node[sample.node_id] = replace(
+                previous_snapshot,
+                time_seconds=self._latest_time_seconds_by_node[sample.node_id],
+                translation=sample.translation,
+                quaternion_xyzw=sample.quaternion_xyzw,
+                pinhole=pinhole,
+                lowres_pinhole=lowres_pinhole,
+                trajectory=tuple(trajectory),
+            )
+        else:
+            self._replay_by_node[sample.node_id] = ReplaySnapshot(
+                epoch=sample.stream_epoch,
+                time_seconds=self._latest_time_seconds_by_node[sample.node_id],
+                translation=sample.translation,
+                quaternion_xyzw=sample.quaternion_xyzw,
+                pinhole=pinhole,
+                lowres_pinhole=lowres_pinhole,
+                trajectory=tuple(trajectory),
+            )
+
+    def _ensure_lowres_pinhole(
+        self,
+        sample: DepthSampleEvent,
+        pose: PoseSampleEvent,
+    ) -> None:
+        """Log depth intrinsics derived only from the exact associated pose."""
+        if (
+            pose.node_id != sample.node_id
+            or pose.session_id != sample.session_id
+            or pose.stream_epoch != sample.stream_epoch
+            or pose.capture_id != sample.capture_id
+        ):
+            raise ValueError("depth and pose association identities differ")
+        fx: float
+        fy: float
+        cx: float
+        cy: float
+        video_width: int
+        video_height: int
+        fx, fy, cx, cy = pose.intrinsics_fx_fy_cx_cy
+        video_width, video_height = pose.resolution_wh
+        scale_x: float = sample.width / video_width
+        scale_y: float = sample.height / video_height
+        lowres_pinhole: tuple[float, float, float, float, int, int] = (
+            fx * scale_x,
+            fy * scale_y,
+            cx * scale_x,
+            cy * scale_y,
+            sample.width,
+            sample.height,
+        )
+        calibration: LowresCalibrationKey = (
+            *_calibration_key((*pose.intrinsics_fx_fy_cx_cy, *pose.resolution_wh)),
+            (sample.width, sample.height),
+        )
+        world_key: WorldKey = (sample.node_id, sample.stream_epoch)
+        if self._last_lowres_calibration_by_world.get(world_key) != calibration:
+            self._log_lowres_pinhole(sample.node_id, lowres_pinhole)
+            self._last_lowres_calibration_by_world[world_key] = calibration
+        snapshot: ReplaySnapshot | None = self._replay_by_node.get(sample.node_id)
+        if snapshot is not None and snapshot.epoch == sample.stream_epoch:
+            self._replay_by_node[sample.node_id] = replace(
+                snapshot,
+                lowres_pinhole=lowres_pinhole,
+            )
+
+    def _log_lowres_pinhole(
+        self,
+        node_id: str,
+        pinhole: tuple[float, float, float, float, int, int],
+    ) -> None:
+        """Log one depth-resolution camera pinhole below the posed camera."""
+        fx: float
+        fy: float
+        cx: float
+        cy: float
+        width: int
+        height: int
+        fx, fy, cx, cy, width, height = pinhole
+        self.recording.log(
+            arkit_pinhole_lowres_entity(node_id),
+            _pinhole_archetype(fx, fy, cx, cy, width, height),
         )
 
     def _log_transform(
@@ -553,7 +749,7 @@ class VideoLogger:
 
     def _log_pinhole(
         self,
-        prefix: str,
+        node_id: str,
         fx: float,
         fy: float,
         cx: float,
@@ -563,17 +759,8 @@ class VideoLogger:
     ) -> None:
         """Log exact ARKit pinhole calibration at the current time."""
         self.recording.log(
-            f"{prefix}/camera/pinhole",
-            rr.Pinhole(
-                image_from_camera=[
-                    [fx, 0.0, cx],
-                    [0.0, fy, cy],
-                    [0.0, 0.0, 1.0],
-                ],
-                resolution=[width, height],
-                camera_xyz=rr.ViewCoordinates.RUB,
-                image_plane_distance=0.3,
-            ),
+            arkit_pinhole_entity(node_id),
+            _pinhole_archetype(fx, fy, cx, cy, width, height),
         )
 
     def _log_trajectory(
@@ -614,7 +801,9 @@ class VideoLogger:
                 width: int
                 height: int
                 fx, fy, cx, cy, width, height = snapshot.pinhole
-                self._log_pinhole(prefix, fx, fy, cx, cy, width, height)
+                self._log_pinhole(node_id, fx, fy, cx, cy, width, height)
+                if snapshot.lowres_pinhole is not None:
+                    self._log_lowres_pinhole(node_id, snapshot.lowres_pinhole)
                 self._log_trajectory(prefix, snapshot.trajectory)
             for calibration in self._calibrations_by_stream.values():
                 mode: tuple[str, int, str] | None = self._mode_by_node.get(calibration.node_id)
@@ -631,8 +820,10 @@ class VideoLogger:
             Buffered RRD data, or empty bytes when no data is available.
         """
         with self._lock:
-            chunk: bytes | None = self.stream.read()
-        return b"" if chunk is None else chunk
+            chunk: bytes | None = self.stream.read(flush_timeout_sec=2.0)
+            pending: bytes = self._pending_bytes
+            self._pending_bytes = b""
+        return pending + (b"" if chunk is None else chunk)
 
     def log_status(self, message: str) -> None:
         """Log a status message at the latest video timeline position.

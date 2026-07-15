@@ -106,7 +106,7 @@ class CalibrationStatus:
 @serde.serde
 @dataclass(frozen=True, slots=True)
 class CoordinatorStatus:
-    """Complete schema-version-six coordinator status-file document."""
+    """Complete schema-version-seven coordinator status-file document."""
 
     schema_version: int
     """Version of the status-file schema."""
@@ -144,6 +144,8 @@ class CoordinatorStatus:
     """Latest node or protocol error."""
     auto_start: bool
     """Whether handshake-triggered capture is enabled."""
+    viewer_recording_id: str
+    """Rerun recording identifier receiving the current capture."""
     written_at: float
     """Unix time at which the status snapshot was written."""
     streams: dict[str, StreamStatus]

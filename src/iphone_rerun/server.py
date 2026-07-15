@@ -297,7 +297,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         on_depth: Callable[[DepthSampleEvent], None] | None = None,
         on_confidence: Callable[[ConfidenceSampleEvent], None] | None = None,
         on_calibration: Callable[[CalibrationEvent], None] | None = None,
-        auto_start: bool = True,
+        on_capture_start: Callable[[], None] | None = None,
+        auto_start: bool = False,
         transfer_root: Path = Path("coordinator-recordings"),
     ) -> None:
         """Configure an unstarted coordinator.
@@ -311,6 +312,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             on_depth: Synchronous callback for each accepted depth event.
             on_confidence: Synchronous callback for each accepted confidence event.
             on_calibration: Synchronous callback for each valid camera calibration.
+            on_capture_start: Synchronous callback immediately before each START.
             auto_start: Whether a valid hello is immediately followed by START.
             transfer_root: Durable staging and accepted-segment root.
         """
@@ -323,6 +325,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._on_depth: Callable[[DepthSampleEvent], None] = on_depth or (lambda _event: None)
         self._on_confidence: Callable[[ConfidenceSampleEvent], None] = on_confidence or (lambda _event: None)
         self._on_calibration: Callable[[CalibrationEvent], None] = on_calibration or (lambda _event: None)
+        self._on_capture_start: Callable[[], None] = on_capture_start or (lambda: None)
         self.auto_start: bool = auto_start
         self.transfer: TransferServicer = TransferServicer(transfer_root)
         self._observation_root: Path = transfer_root / "observations"
@@ -346,6 +349,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._highest_epochs: dict[tuple[str, str], int] = {}
         self._last_sequences: dict[tuple[str, str, int], int] = {}
         self._last_capture_ids: dict[tuple[str, str, int], int] = {}
+        self._highest_source_timestamps: dict[tuple[str, str, str], int] = {}
 
     @property
     def port(self) -> int:
@@ -515,6 +519,17 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         pending_commands: set[str] | None = self._pending_commands.get(connection_token)
         if pending_commands is None:
             raise RuntimeError("no node is connected")
+        if command_type == control_pb2.COMMAND_TYPE_START:
+            await asyncio.get_running_loop().run_in_executor(
+                None,
+                self._on_capture_start,
+            )
+            if (
+                self._connection_token != connection_token
+                or self._command_queue is not command_queue
+                or self._pending_commands.get(connection_token) is not pending_commands
+            ):
+                raise RuntimeError("connection changed while preparing START; retry")
         return self._enqueue_command(command_type, command_queue, pending_commands)
 
     @staticmethod
@@ -565,6 +580,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._command_queue = command_queue
         self._pending_commands[connection_token] = pending_commands
         self._pending_configurations[connection_token] = pending_configurations
+        # Source timestamps are comparable only within one node boot, and a
+        # reboot always produces a new hello (mach_absolute restarts near
+        # zero). Stale-sample regressions this guard exists for cannot cross
+        # a Control connection: their RPCs die with the old peer.
+        self._highest_source_timestamps = {
+            key: timestamp
+            for key, timestamp in self._highest_source_timestamps.items()
+            if key[0] != hello.node_id
+        }
         with self._health_lock:
             self._health.state = "connected"
             self._health.node_id = hello.node_id
@@ -607,6 +631,16 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 )
             )
             if self.auto_start and self._connection_token == connection_token:
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    self._on_capture_start,
+                )
+                if (
+                    self._connection_token != connection_token
+                    or self._command_queue is not command_queue
+                    or self._pending_commands.get(connection_token) is not pending_commands
+                ):
+                    return
                 self._enqueue_command(
                     control_pb2.COMMAND_TYPE_START,
                     command_queue,
@@ -622,6 +656,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     response: control_pb2.CoordinatorMessage = await asyncio.wait_for(command_queue.get(), timeout=0.1)
                 except TimeoutError:
                     continue
+                if (
+                    self._connection_token != connection_token
+                    or self._command_queue is not command_queue
+                ):
+                    return
                 yield response
         finally:
             consumer_task.cancel()
@@ -668,10 +707,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     def _apply_calibration(self, report: calibration_pb2.CalibrationReport) -> None:
         """Validate and publish one epoch-scoped camera-rig report."""
         with self._health_lock:
+            # The report rides the ordered control stream right after the
+            # start ack, so it can arrive BEFORE the first status or sample
+            # teaches health the new epoch. Only regressions are stale;
+            # a future epoch is the capture that is about to stream.
             if (
                 report.node_id != self._health.node_id
                 or report.session_id != self.session_id
-                or report.stream_epoch != self._health.stream_epoch
+                or report.stream_epoch < self._health.stream_epoch
             ):
                 self._health.observed_drops += len(report.cameras)
                 return
@@ -759,7 +802,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 recording_to_persist = previous_recording.recording_id
             self._health.state = state_names.get(status.state, "connected")
             if status.stream_epoch != self._health.stream_epoch:
-                self._health.calibrations = {}
+                self._health.calibrations = {
+                    stream_id: calibration
+                    for stream_id, calibration in self._health.calibrations.items()
+                    if calibration.session_id == self.session_id
+                    and calibration.stream_epoch == status.stream_epoch
+                }
             self._health.stream_epoch = status.stream_epoch
             self._health.last_sequence = status.last_sequence
             self._health.local_drops = status.local_drops
@@ -1108,9 +1156,21 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 )
             return None
         stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
+        timestamp_key: tuple[str, str, str] = (*stream_key, identity.clock_domain_id)
         previous_epoch: int | None = self._highest_epochs.get(stream_key)
         if previous_epoch is not None and identity.stream_epoch < previous_epoch:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream epoch regressed")
+        previous_source_timestamp: int | None = self._highest_source_timestamps.get(
+            timestamp_key
+        )
+        if (
+            previous_source_timestamp is not None
+            and identity.source_timestamp_ns < previous_source_timestamp
+        ):
+            with self._health_lock:
+                self._health.observed_drops += 1
+                self._stream_health(identity).observed_drops += 1
+            return None
         if previous_epoch is None or identity.stream_epoch > previous_epoch:
             self._highest_epochs[stream_key] = identity.stream_epoch
             self._last_sequences = {
@@ -1139,6 +1199,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._stream_health(identity).observed_drops += 1
             return None
         self._last_capture_ids[sequence_key] = identity.capture_id
+        self._highest_source_timestamps[timestamp_key] = identity.source_timestamp_ns
         if recording_id:
             self._observed_identities_by_recording.setdefault(recording_id, set()).add(
                 ObservedIdentity(
@@ -1214,7 +1275,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.observed_drops += gap
             if is_video:
                 if identity.stream_epoch != self._health.stream_epoch:
-                    self._health.calibrations = {}
+                    self._health.calibrations = {
+                        stream_id: calibration
+                        for stream_id, calibration in self._health.calibrations.items()
+                        if calibration.session_id == self.session_id
+                        and calibration.stream_epoch == identity.stream_epoch
+                    }
                 self._health.stream_epoch = identity.stream_epoch
                 self._health.last_sequence = identity.sequence
                 self._health.sample_count += 1

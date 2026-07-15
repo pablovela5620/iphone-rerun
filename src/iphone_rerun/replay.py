@@ -35,8 +35,9 @@ from iphone_rerun.v1 import depth_pb2, pose_pb2, video_pb2
 class _NullBinarySink:
     """BinarySink stand-in for file replay; the file sink owns the bytes."""
 
-    def read(self) -> bytes | None:
+    def read(self, *, flush_timeout_sec: float = 2.0) -> bytes | None:
         """Return nothing: file replay never drains viewer chunks."""
+        del flush_timeout_sec
         return None
 
 
@@ -47,7 +48,13 @@ class ReplayLogger(Protocol):
     def log_video(self, event: VideoSampleEvent, *, camera: str) -> None: ...
     def log_pose(self, event: PoseSampleEvent) -> None: ...
     def log_imu(self, event: ImuSampleEvent) -> None: ...
-    def log_depth(self, event: DepthSampleEvent, *, associated_with_pose: bool) -> None: ...
+    def log_depth(
+        self,
+        event: DepthSampleEvent,
+        *,
+        associated_with_pose: bool,
+        associated_pose: PoseSampleEvent | None = None,
+    ) -> None: ...
     def log_confidence(self, event: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None: ...
     def on_calibration(self, event: CalibrationEvent) -> None: ...
 
@@ -65,7 +72,7 @@ def _epoch_key(event: SampleEventBase) -> tuple[str, str, int]:
 def _log_event(
     logger: ReplayLogger,
     event: MasterEvent,
-    pose_keys: set[tuple[str, str, int, int]],
+    poses_by_key: dict[tuple[str, str, int, int], PoseSampleEvent],
     depth_keys: set[tuple[str, str, int, int]],
     dual_epochs: set[tuple[str, str, int]],
 ) -> None:
@@ -73,7 +80,7 @@ def _log_event(
     if isinstance(event, VideoSampleEvent):
         camera: str = (
             ARKIT_CAMERA
-            if _capture_key(event) in pose_keys
+            if _capture_key(event) in poses_by_key
             else DUAL_CAMERA if _epoch_key(event) in dual_epochs else ULTRAWIDE_CAMERA
         )
         logger.log_video(event, camera=camera)
@@ -82,7 +89,12 @@ def _log_event(
     elif isinstance(event, ImuSampleEvent):
         logger.log_imu(event)
     elif isinstance(event, DepthSampleEvent):
-        logger.log_depth(event, associated_with_pose=_capture_key(event) in pose_keys)
+        pose: PoseSampleEvent | None = poses_by_key.get(_capture_key(event))
+        logger.log_depth(
+            event,
+            associated_with_pose=pose is not None,
+            associated_pose=pose,
+        )
     elif isinstance(event, ConfidenceSampleEvent):
         logger.log_confidence(event, associated_with_depth=_capture_key(event) in depth_keys)
     elif isinstance(event, CalibrationEvent):
@@ -111,9 +123,10 @@ def replay_recording(
     active_logger: ReplayLogger
     if logger is None:
         output.parent.mkdir(parents=True, exist_ok=True)
+        replay_recording_id: str = uuid4().hex
         recording = rr.RecordingStream(
             application_id="iphone-rerun-authoritative-replay",
-            recording_id=uuid4().hex,
+            recording_id=replay_recording_id,
         )
         # A recording has one sink: calling binary_stream() here would
         # silently replace the file sink and drop every logged byte.
@@ -122,11 +135,13 @@ def replay_recording(
             recording=recording,
             stream=_NullBinarySink(),
             _lock=Lock(),
+            application_id="iphone-rerun-authoritative-replay",
+            _recording_id=replay_recording_id,
         )
     else:
         active_logger = logger
     segments: list[Path] = accepted_segment_paths(root, recording_id)
-    pose_keys: set[tuple[str, str, int, int]] = set()
+    poses_by_key: dict[tuple[str, str, int, int], PoseSampleEvent] = {}
     depth_keys: set[tuple[str, str, int, int]] = set()
     video_topics_by_epoch: dict[tuple[str, str, int], set[str]] = {}
     inventory_names: frozenset[str] = frozenset((
@@ -139,7 +154,7 @@ def replay_recording(
         # materialized twice per replay.
         for event in iter_segment_events(segment, only=inventory_names):
             if isinstance(event, PoseSampleEvent):
-                pose_keys.add(_capture_key(event))
+                poses_by_key[_capture_key(event)] = event
             elif isinstance(event, DepthSampleEvent):
                 depth_keys.add(_capture_key(event))
             elif isinstance(event, VideoSampleEvent):
@@ -152,7 +167,7 @@ def replay_recording(
     count: int = 0
     for segment in segments:
         for event in iter_segment_events(segment):
-            _log_event(active_logger, event, pose_keys, depth_keys, dual_epochs)
+            _log_event(active_logger, event, poses_by_key, depth_keys, dual_epochs)
             count += 1
     if recording is not None:
         recording.flush()

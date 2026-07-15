@@ -14,7 +14,10 @@ from iphone_rerun.v1 import service_pb2_grpc
 async def coordinator(tmp_path: Path) -> AsyncIterator[CoordinatorServer]:
     """Yield a started loopback coordinator, stopped on teardown."""
     server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, transfer_root=tmp_path / "transfer",
+        host="127.0.0.1",
+        port=0,
+        auto_start=True,
+        transfer_root=tmp_path / "transfer",
     )
     await server.start()
     yield server

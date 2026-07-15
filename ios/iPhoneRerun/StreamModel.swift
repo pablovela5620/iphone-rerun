@@ -24,14 +24,12 @@ enum ClientState: Equatable {
 }
 
 enum CaptureMode: String, CaseIterable, Identifiable {
-    case ultraWide = "Ultra-wide"
     case arkit = "ARKit"
     case dual = "Dual camera"
 
     var id: String { rawValue }
     var cameraName: String {
         switch self {
-        case .ultraWide: "rear-ultra-wide"
         case .arkit: "arkit-rgb"
         case .dual: "rear-dual"
         }
@@ -39,7 +37,6 @@ enum CaptureMode: String, CaseIterable, Identifiable {
 
     var videoStreamIDs: [String] {
         switch self {
-        case .ultraWide: [NodeRuntimeStream.videoUltraWide]
         // ARKit picks its own camera (wide on every current iPhone), so the
         // advertised video stream must be named for what actually captures.
         case .arkit: [ARKitSource.videoStreamID]
@@ -65,7 +62,7 @@ final class StreamModel {
     private(set) var sequence: UInt64 = 0
     private(set) var lastError: String?
 
-    var mode: CaptureMode = .ultraWide {
+    var mode: CaptureMode = .dual {
         didSet {
             guard mode != oldValue else { return }
             appLog.info("model: mode -> \(mode.rawValue)")
@@ -77,7 +74,6 @@ final class StreamModel {
     private var runtime: NetworkNodeRuntime?
     private var currentTarget: NodeTarget?
     private let codecConfigIDs: CodecConfigIDAllocator
-    private let ultraWideSource: CaptureEncoder
     private let arkitSource: ARKitSource
     private let multiCamSource: MultiCamSource
     private let imuSource: ImuSource
@@ -88,7 +84,6 @@ final class StreamModel {
     init() {
         let codecConfigIDs = CodecConfigIDAllocator()
         self.codecConfigIDs = codecConfigIDs
-        ultraWideSource = CaptureEncoder(codecConfigIDs: codecConfigIDs)
         arkitSource = ARKitSource(codecConfigIDs: codecConfigIDs)
         multiCamSource = MultiCamSource(codecConfigIDs: codecConfigIDs)
         imuSource = ImuSource()
@@ -110,7 +105,6 @@ final class StreamModel {
         let onCounters: @Sendable (Int) -> Void = { [weak self] captured in
             Task { @MainActor in self?.framesCaptured = captured }
         }
-        ultraWideSource.onCounters = onCounters
         arkitSource.onCounters = onCounters
         multiCamSource.onCounters = onCounters
 
@@ -127,7 +121,6 @@ final class StreamModel {
 
     private func activeSource() -> any CaptureSource {
         switch mode {
-        case .ultraWide: ultraWideSource
         case .arkit: arkitSource
         case .dual: multiCamSource
         }
@@ -243,20 +236,6 @@ final class StreamModel {
         mode: CaptureMode,
         generation: Int
     ) {
-        ultraWideSource.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, config, data in
-            guard mode == .ultraWide else { return }
-            runtime?.submitVideoSample(
-                streamID: NodeRuntimeStream.videoUltraWide,
-                sourceTimestampNs: ptsNs,
-                keyframe: keyframe,
-                codecConfigId: config,
-                payload: data
-            )
-            Task { @MainActor in
-                guard self?.transitionGeneration == generation else { return }
-                self?.samplesEncoded += 1
-            }
-        }
         arkitSource.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, config, data, metadata in
             guard mode == .arkit else { return }
             runtime?.submitArkitFrame(
@@ -291,7 +270,6 @@ final class StreamModel {
                 self?.scheduleSourceRetry(generation: generation)
             }
         }
-        ultraWideSource.onError = onError
         arkitSource.onError = onError
         multiCamSource.onError = onError
         imuSource.onSample = { [weak runtime] timestampNs, accel, gyro in
@@ -367,7 +345,6 @@ final class StreamModel {
     private static func parseMode(_ value: String) -> CaptureMode? {
         switch value.lowercased() {
         case "arkit": .arkit
-        case "ultrawide", "ultra-wide": .ultraWide
         case "dual": .dual
         default: nil
         }
@@ -390,5 +367,4 @@ protocol CaptureSource: AnyObject, Sendable {
     func requestKeyframe()
 }
 
-extension CaptureEncoder: CaptureSource {}
 extension ARKitSource: CaptureSource {}

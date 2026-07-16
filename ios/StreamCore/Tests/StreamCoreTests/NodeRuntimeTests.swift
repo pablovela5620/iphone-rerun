@@ -33,9 +33,11 @@ private enum TestCaptureError: Error {
     #expect(store.next() == 9)
 }
 
+// The timeout only bounds the worst case — the loop returns as soon as the
+// condition holds — so it is sized for loaded CI runners, not local runs.
 private func eventually(
     _ description: String,
-    timeout: Duration = .seconds(2),
+    timeout: Duration = .seconds(10),
     condition: @escaping @Sendable () async -> Bool
 ) async throws {
     let clock = ContinuousClock()

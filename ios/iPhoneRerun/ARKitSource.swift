@@ -10,12 +10,14 @@ enum ARKitSourceError: Error {
 /// Gravity-aligned world tracking whose encoded access units retain metadata
 /// from the exact ARFrame through the VideoToolbox completion callback.
 final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
+    typealias PreviewFrameCallback = @Sendable (CMSampleBuffer) -> Void
     typealias EncodedSampleCallback = @Sendable (
         _ ptsNs: Int64, _ keyframe: Bool, _ codecConfigID: UInt32,
         _ data: Data, _ metadata: ARKitFrameMetadata
     ) -> Void
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
+        var previewFrame: PreviewFrameCallback?
         var counters: (@Sendable (Int) -> Void)?
         var error: (@Sendable (String) -> Void)?
     }
@@ -29,6 +31,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var encodedCount = 0
     private var generation: UInt64 = 0
     private var depthEnabled = false
+    private let previewHandoff = PreviewFrameHandoff(labelSuffix: "arkit", logPrefix: "arkit")
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -37,6 +40,10 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
         set { callbacks.withLock { $0.encodedSample = newValue } }
+    }
+    var onPreviewFrame: PreviewFrameCallback? {
+        get { callbacks.withLock { $0.previewFrame } }
+        set { callbacks.withLock { $0.previewFrame = newValue } }
     }
     var onCounters: (@Sendable (Int) -> Void)? {
         get { callbacks.withLock { $0.counters } }
@@ -172,6 +179,10 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard session === self.session else { return }
         let pixelBuffer = frame.capturedImage
+        let presentationTimeStamp = CMTime(
+            seconds: frame.timestamp,
+            preferredTimescale: 1_000_000_000
+        )
         if encoder == nil {
             do {
                 let codecConfigID = codecConfigIDs.allocate()
@@ -200,10 +211,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         )
         encoder.encode(
             imageBuffer: pixelBuffer,
-            presentationTimeStamp: CMTime(
-                seconds: frame.timestamp,
-                preferredTimescale: 1_000_000_000
-            )
+            presentationTimeStamp: presentationTimeStamp
         ) { [weak self] generation, ptsNs, keyframe, codecConfigID, data in
             guard let self, generation == self.generation else { return }
             self.encodedCount += 1
@@ -213,6 +221,13 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
                 codecConfigID,
                 data,
                 metadata
+            )
+        }
+        if let preview = callbacks.withLock({ $0.previewFrame }) {
+            previewHandoff.submit(
+                imageBuffer: pixelBuffer,
+                presentationTimeStamp: presentationTimeStamp,
+                target: preview
             )
         }
         if capturedCount % 150 == 0 {

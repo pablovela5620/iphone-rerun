@@ -38,10 +38,57 @@ struct ProbeView: View {
 /// Diagnostic-only screen: shows connection state and counters, no controls.
 struct StreamView: View {
     @State private var model = StreamModel()
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
+        ScrollView {
+            if verticalSizeClass == .compact {
+                HStack(alignment: .top, spacing: 12) {
+                    previewPanel
+                        .frame(maxWidth: .infinity)
+                    infoColumn(spacing: 8)
+                        .frame(maxWidth: .infinity)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 14) {
+                    previewPanel
+                    infoColumn(spacing: 14)
+                }
+            }
+        }
+        .padding(verticalSizeClass == .compact ? 12 : 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task {
+            UIApplication.shared.isIdleTimerDisabled = true
+            await model.start()
+        }
+    }
+
+    private var previewPanel: some View {
+        ZStack(alignment: .bottomLeading) {
+            CameraPreviewView(model: model)
+                .aspectRatio(16 / 9, contentMode: .fit)
+            if !model.previewHasFrame {
+                Text("preview appears during capture")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if model.clientState.isStreaming {
+                Text("STREAMING")
+                    .font(.headline.bold())
+                    .foregroundStyle(.green)
+                    .padding(10)
+                    .accessibilityIdentifier("stream-active")
+            }
+        }
+        .background(.black)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func infoColumn(spacing: CGFloat) -> some View {
         @Bindable var model = model
-        VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: spacing) {
             Text("iphone-rerun")
                 .font(.title2.bold())
             row("State", model.clientState.label)
@@ -65,19 +112,6 @@ struct StreamView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-            Spacer()
-            if model.clientState.isStreaming {
-                Text("STREAMING")
-                    .font(.title.bold())
-                    .foregroundStyle(.green)
-                    .accessibilityIdentifier("stream-active")
-            }
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task {
-            UIApplication.shared.isIdleTimerDisabled = true
-            await model.start()
         }
     }
 

@@ -1,6 +1,79 @@
 import Foundation
+import CoreMedia
+import CoreVideo
 import Testing
 @testable import StreamCore
+
+// MARK: - Camera preview
+
+@Test func previewRotationMatchesSensorNativeLandscapeRightConvention() {
+    #expect(PreviewInterfaceOrientation.portrait.rotationRadians == .pi / 2)
+    #expect(PreviewInterfaceOrientation.landscapeRight.rotationRadians == 0)
+    #expect(PreviewInterfaceOrientation.landscapeLeft.rotationRadians == .pi)
+    #expect(PreviewInterfaceOrientation.portraitUpsideDown.rotationRadians == -.pi / 2)
+}
+
+@Test func arkitPreviewSamplePreservesDimensionsAttachmentsAndFormatCache() throws {
+    var firstStorage: CVPixelBuffer?
+    var secondStorage: CVPixelBuffer?
+    #expect(CVPixelBufferCreate(
+        kCFAllocatorDefault, 32, 18, kCVPixelFormatType_32BGRA, nil, &firstStorage
+    ) == kCVReturnSuccess)
+    #expect(CVPixelBufferCreate(
+        kCFAllocatorDefault, 32, 18, kCVPixelFormatType_32BGRA, nil, &secondStorage
+    ) == kCVReturnSuccess)
+    let firstPixelBuffer = try #require(firstStorage)
+    let secondPixelBuffer = try #require(secondStorage)
+    let factory = PreviewSampleBufferFactory()
+
+    let first = try factory.makeSampleBuffer(
+        imageBuffer: firstPixelBuffer,
+        presentationTimeStamp: CMTime(seconds: 1.25, preferredTimescale: 1_000_000_000)
+    )
+    let cachedFormat = try #require(factory.cachedFormatDescription)
+    let second = try factory.makeSampleBuffer(
+        imageBuffer: secondPixelBuffer,
+        presentationTimeStamp: CMTime(seconds: 2.5, preferredTimescale: 1_000_000_000)
+    )
+
+    let dimensions = CMVideoFormatDescriptionGetDimensions(
+        try #require(CMSampleBufferGetFormatDescription(first))
+    )
+    #expect(dimensions.width == 32)
+    #expect(dimensions.height == 18)
+    #expect(factory.cachedFormatDescription === cachedFormat)
+    #expect(CMSampleBufferGetFormatDescription(second) === cachedFormat)
+    let attachments = try #require(
+        CMSampleBufferGetSampleAttachmentsArray(first, createIfNecessary: false)
+            as? [[CFString: Any]]
+    )
+    let displayImmediately = attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool
+    #expect(displayImmediately == true)
+}
+
+@Test func previewSampleRebuildsFormatForSameDimensionsWithDifferentPixelFormat() throws {
+    var bgraStorage: CVPixelBuffer?
+    var argbStorage: CVPixelBuffer?
+    #expect(CVPixelBufferCreate(
+        kCFAllocatorDefault, 32, 18, kCVPixelFormatType_32BGRA, nil, &bgraStorage
+    ) == kCVReturnSuccess)
+    #expect(CVPixelBufferCreate(
+        kCFAllocatorDefault, 32, 18, kCVPixelFormatType_32ARGB, nil, &argbStorage
+    ) == kCVReturnSuccess)
+    let bgra = try #require(bgraStorage)
+    let argb = try #require(argbStorage)
+    let factory = PreviewSampleBufferFactory()
+
+    let first = try factory.makeSampleBuffer(imageBuffer: bgra, presentationTimeStamp: .zero)
+    let firstFormat = try #require(CMSampleBufferGetFormatDescription(first))
+    let second = try factory.makeSampleBuffer(imageBuffer: argb, presentationTimeStamp: .zero)
+    let secondFormat = try #require(CMSampleBufferGetFormatDescription(second))
+
+    #expect(firstFormat !== secondFormat)
+    #expect(CMFormatDescriptionGetMediaSubType(firstFormat) == kCVPixelFormatType_32BGRA)
+    #expect(CMFormatDescriptionGetMediaSubType(secondFormat) == kCVPixelFormatType_32ARGB)
+    #expect(factory.cachedFormatDescription === secondFormat)
+}
 
 // MARK: - Bounded queue
 

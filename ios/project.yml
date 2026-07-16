@@ -36,9 +36,15 @@ targets:
         NSBonjourServices:
           - _iphone-rerun._tcp
         UIApplicationSupportsIndirectInputEvents: true
+        # Empty launch-screen dict opts into the modern full-screen launch
+        # path; without it iOS letterboxes the app as a legacy binary.
+        UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationPortraitUpsideDown
   iPhoneRerunUITests:
     type: bundle.ui-testing
     platform: iOS

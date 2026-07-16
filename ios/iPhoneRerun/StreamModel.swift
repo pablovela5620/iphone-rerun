@@ -62,11 +62,13 @@ final class StreamModel {
     private(set) var drops: UInt64 = 0
     private(set) var sequence: UInt64 = 0
     private(set) var lastError: String?
+    private(set) var previewHasFrame = false
 
     var mode: CaptureMode = .dual {
         didSet {
             guard mode != oldValue else { return }
             appLog.info("model: mode -> \(mode.rawValue)")
+            clearPreviewCallbacksAndFlush()
             Task { await restartForModeChange() }
         }
     }
@@ -81,6 +83,13 @@ final class StreamModel {
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
     private var sourceRetryPending = false
+    @ObservationIgnored private var previewActivateTarget: (@Sendable (UInt64) -> Void)?
+    @ObservationIgnored private var previewEnqueueTarget: (@Sendable (CMSampleBuffer, UInt64) -> Void)?
+    @ObservationIgnored private var previewFlushTarget: (@Sendable (UInt64) -> Void)?
+    @ObservationIgnored private let previewDemo = PreviewDemoSource()
+    @ObservationIgnored private var previewGeneration: UInt64 = 0
+    @ObservationIgnored private var previewInstallationToken: UInt64 = 0
+    @ObservationIgnored private var activePreviewInstallationToken: UInt64?
 
     init() {
         let codecConfigIDs = CodecConfigIDAllocator()
@@ -134,6 +143,7 @@ final class StreamModel {
         let generation = transitionGeneration
         let previousRuntime = runtime
         currentTarget = nil
+        clearPreviewCallbacksAndFlush()
         if let previousRuntime {
             await previousRuntime.stop()
             guard generation == transitionGeneration else { return }
@@ -165,13 +175,15 @@ final class StreamModel {
             ),
             capabilities: capabilities,
             callbacks: NodeRuntimeCallbacks(
-                onStartCapture: { [imuSource] in
+                onStartCapture: { [weak self, imuSource] in
+                    await self?.activatePreviewCallbacks(for: selectedMode)
                     try await source.start()
                     imuSource.start(includeAttitude: selectedMode == .dual)
                 },
-                onStopCapture: { [imuSource] in
+                onStopCapture: { [weak self, imuSource] in
                     imuSource.stop()
                     await source.stop()
+                    await self?.clearPreviewCallbacksAndFlush()
                 },
                 onStateChange: { [weak self] snapshot in
                     Task { @MainActor in
@@ -296,6 +308,85 @@ final class StreamModel {
                 sourceTimestampNs: timestampNs,
                 attitude: attitude
             )
+        }
+    }
+
+    func installPreviewTargets(
+        activate: @escaping @Sendable (UInt64) -> Void,
+        enqueue: @escaping @Sendable (CMSampleBuffer, UInt64) -> Void,
+        flush: @escaping @Sendable (UInt64) -> Void
+    ) -> UInt64 {
+        if activePreviewInstallationToken != nil {
+            clearPreviewCallbacksAndFlush()
+        }
+        previewInstallationToken &+= 1
+        let installationToken = previewInstallationToken
+        activePreviewInstallationToken = installationToken
+        previewActivateTarget = activate
+        previewEnqueueTarget = enqueue
+        previewFlushTarget = flush
+        if runtime != nil || PreviewDemoSource.isRequested {
+            activatePreviewCallbacks(for: mode)
+        }
+        return installationToken
+    }
+
+    func uninstallPreviewTargets(token: UInt64) {
+        guard activePreviewInstallationToken == token else { return }
+        // Drop the token before clearing so the demo fixture's
+        // keep-alive in clearPreviewCallbacksAndFlush cannot restart.
+        activePreviewInstallationToken = nil
+        clearPreviewCallbacksAndFlush()
+        previewActivateTarget = nil
+        previewEnqueueTarget = nil
+        previewFlushTarget = nil
+    }
+
+    func previewDidDisplayFirstFrame(generation: UInt64) {
+        guard generation == previewGeneration,
+              activePreviewInstallationToken != nil else { return }
+        previewHasFrame = true
+    }
+
+    func previewDidFlush(generation: UInt64) {
+        guard generation == previewGeneration else { return }
+        previewHasFrame = false
+    }
+
+    private func activatePreviewCallbacks(for mode: CaptureMode) {
+        guard let activate = previewActivateTarget,
+              let enqueue = previewEnqueueTarget else { return }
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        activate(generation)
+        let target: @Sendable (CMSampleBuffer) -> Void = { sampleBuffer in
+            enqueue(sampleBuffer, generation)
+        }
+        if PreviewDemoSource.isRequested {
+            arkitSource.onPreviewFrame = nil
+            multiCamSource.onPreviewFrame = nil
+            previewDemo.start(enqueue: target)
+        } else {
+            arkitSource.onPreviewFrame = mode == .arkit ? target : nil
+            multiCamSource.onPreviewFrame = mode == .dual ? target : nil
+        }
+    }
+
+    private func clearPreviewCallbacksAndFlush() {
+        previewGeneration &+= 1
+        let invalidatedGeneration = previewGeneration
+        // The renderer token is invalidated synchronously before callback
+        // removal, so a capture callback that already loaded its closure can
+        // only queue work that the renderer executor will reject.
+        previewFlushTarget?(invalidatedGeneration)
+        arkitSource.onPreviewFrame = nil
+        multiCamSource.onPreviewFrame = nil
+        previewDemo.stop()
+        previewHasFrame = false
+        // The simulator demo fixture survives connect/mode churn for as long
+        // as a preview installation is live; device builds compile this out.
+        if PreviewDemoSource.isRequested, activePreviewInstallationToken != nil {
+            activatePreviewCallbacks(for: mode)
         }
     }
 

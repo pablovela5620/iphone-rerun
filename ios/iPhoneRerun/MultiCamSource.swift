@@ -37,11 +37,13 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         _ streamID: String, _ ptsNs: Int64, _ keyframe: Bool,
         _ codecConfigID: UInt32, _ data: Data
     ) -> Void
+    typealias PreviewFrameCallback = @Sendable (CMSampleBuffer) -> Void
     typealias DepthSampleCallback = @Sendable (_ ptsNs: Int64, _ depth: PackedDepthBuffer) -> Void
     typealias CalibrationAvailableCallback = @Sendable () -> Void
 
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
+        var previewFrame: PreviewFrameCallback?
         var depthSample: DepthSampleCallback?
         var calibrationAvailable: CalibrationAvailableCallback?
         var counters: (@Sendable (Int) -> Void)?
@@ -109,6 +111,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var encodedCount = 0
     private var generation: UInt64 = 0
     private let calibrationRevision = Mutex<UInt32>(0)
+    private let previewHandoff = PreviewFrameHandoff(labelSuffix: "multicam", logPrefix: "multicam")
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -117,6 +120,10 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
         set { callbacks.withLock { $0.encodedSample = newValue } }
+    }
+    var onPreviewFrame: PreviewFrameCallback? {
+        get { callbacks.withLock { $0.previewFrame } }
+        set { callbacks.withLock { $0.previewFrame = newValue } }
     }
     var onDepthSample: DepthSampleCallback? {
         get { callbacks.withLock { $0.depthSample } }
@@ -540,7 +547,6 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard let kind = outputKinds[ObjectIdentifier(output)],
               let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         captureFirstIntrinsics(sampleBuffer, imageBuffer: imageBuffer, kind: kind)
-
         do {
             let encoder = try encoder(for: kind, imageBuffer: imageBuffer)
             capturedCount += 1
@@ -553,6 +559,13 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 self.encodedCount += 1
                 self.callbacks.withLock { $0.encodedSample }?(
                     streamID, ptsNs, keyframe, codecConfigID, data
+                )
+            }
+            if kind == .wide, let preview = callbacks.withLock({ $0.previewFrame }) {
+                previewHandoff.submit(
+                    imageBuffer: imageBuffer,
+                    presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                    target: preview
                 )
             }
             if capturedCount % 150 == 0 {

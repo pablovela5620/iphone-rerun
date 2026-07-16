@@ -140,3 +140,84 @@ def test_replacement_runtime_applies_full_depth_configuration_before_start() -> 
     reset_index: int = connect.index("await multiCamSource.setDepthEnabled(initialDepthEnabled)")
     start_index: int = connect.index("await runtime.start()")
     assert snapshot_index < reset_index < start_index
+
+
+def test_preview_handoff_is_bounded_off_queue_and_after_encoder_submission() -> None:
+    """Capture callbacks only retain a latest frame after submitting encode."""
+    for path, callback_start, callback_end in (
+        (
+            "ios/iPhoneRerun/ARKitSource.swift",
+            "func session(_ session: ARSession, didUpdate frame: ARFrame)",
+            "private static func extractDepth",
+        ),
+        (
+            "ios/iPhoneRerun/MultiCamSource.swift",
+            "func captureOutput(",
+            "func depthDataOutput(",
+        ),
+    ):
+        source = Path(path).read_text()
+        callback = source.split(callback_start, maxsplit=1)[1].split(callback_end, maxsplit=1)[0]
+        lookup = "callbacks.withLock({ $0.previewFrame })"
+        assert lookup in callback
+        assert "previewHandoff.submit(" in callback
+        assert callback.index("encoder.encode(") < callback.index("previewHandoff.submit(")
+        assert "makeSampleBuffer" not in callback
+        assert "preview(sampleBuffer)" not in callback
+        assert "CMSampleBufferGetSampleAttachmentsArray" not in callback
+
+    handoff = Path("ios/iPhoneRerun/PreviewFrameHandoff.swift").read_text()
+    assert 'label: "com.emve.iphonererun.preview-handoff' in handoff
+    assert "pending = Mutex<PendingFrame?>(nil)" in handoff
+    assert "slot = frame" in handoff
+    assert "guard shouldSchedule else { return }" in handoff
+    assert handoff.index("queue.async") < handoff.index("factory.makeSampleBuffer")
+
+
+def test_preview_display_drops_frames_when_layer_is_not_ready() -> None:
+    """Backpressure from display never reaches either capture/encode path."""
+    source = Path("ios/iPhoneRerun/CameraPreviewView.swift").read_text()
+    assert "displayLayer.sampleBufferRenderer" in source
+    assert "guard renderer.isReadyForMoreMediaData else { return }" in source
+    assert source.index("isReadyForMoreMediaData") < source.index("renderer.enqueue(sample.value)")
+
+
+def test_preview_renderer_lifecycle_is_generation_ordered() -> None:
+    """One executor orders renderer enqueue, recovery, flush, and teardown."""
+    source = Path("ios/iPhoneRerun/CameraPreviewView.swift").read_text()
+    assert "final class PreviewRendererExecutor" in source
+    assert "private let queue = DispatchQueue" in source
+    assert "flush(removingDisplayedImage:" in source
+    assert "flushAndRemoveImage" not in source
+    assert "layer.enqueue(" not in source
+    assert "self.currentGeneration.withLock({ $0 == generation })" in source
+    assert "static func dismantleUIView" in source
+    assert "uninstallPreviewTargets" in source
+    model = Path("ios/iPhoneRerun/StreamModel.swift").read_text()
+    clear = model.split("private func clearPreviewCallbacksAndFlush()", maxsplit=1)[1]
+    clear = clear.split("private func restartForModeChange", maxsplit=1)[0]
+    assert clear.index("previewGeneration &+= 1") < clear.index("previewFlushTarget?")
+    assert clear.index("previewFlushTarget?") < clear.index("arkitSource.onPreviewFrame = nil")
+
+
+def test_preview_demo_is_simulator_only_and_replaceable() -> None:
+    """The demo cannot run on devices and teardown releases its timer target."""
+    source = Path("ios/iPhoneRerun/PreviewDemoSource.swift").read_text()
+    assert "#if targetEnvironment(simulator)" in source
+    assert "return false" in source
+    assert "handler = enqueue" in source
+    stop = source.split("func stop()", maxsplit=1)[1]
+    assert "timer?.setEventHandler {}" in stop
+    assert "handler = nil" in stop
+
+
+def test_stream_view_adapts_to_compact_height_without_losing_rows() -> None:
+    """Landscape keeps a large preview and scroll-reachable diagnostics."""
+    source = Path("ios/iPhoneRerun/iPhoneRerunApp.swift").read_text()
+    stream_view = source.split("struct StreamView", maxsplit=1)[1]
+    assert "@Environment(\\.verticalSizeClass)" in stream_view
+    assert "ScrollView" in stream_view
+    assert "verticalSizeClass == .compact" in stream_view
+    assert "HStack" in stream_view
+    assert 'accessibilityIdentifier("stream-active")' in stream_view
+    assert 'accessibilityIdentifier("capture-mode")' in stream_view

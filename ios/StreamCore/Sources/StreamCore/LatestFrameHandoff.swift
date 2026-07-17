@@ -1,4 +1,5 @@
 import CoreMedia
+import CoreVideo
 import Foundation
 import Synchronization
 
@@ -60,5 +61,44 @@ public final class LatestFrameHandoff<Payload>: @unchecked Sendable {
                 errorHandler(error)
             }
         }
+    }
+}
+
+public extension LatestFrameHandoff where Payload == CVPixelBuffer {
+    static func cameraPreview(
+        labelSuffix: String,
+        onError: @escaping ErrorHandler
+    ) -> LatestFrameHandoff<CVPixelBuffer> {
+        let factory = PreviewSampleBufferFactory()
+        return LatestFrameHandoff(
+            label: "com.emve.iphonererun.preview-handoff.\(labelSuffix)",
+            processor: { imageBuffer, timestamp in
+                try factory.makeSampleBuffer(
+                    imageBuffer: imageBuffer,
+                    presentationTimeStamp: timestamp
+                )
+            },
+            errorHandler: onError
+        )
+    }
+}
+
+public extension LatestFrameHandoff where Payload == PackedDepthBuffer {
+    static func depthPreview(
+        labelSuffix: String,
+        onError: @escaping ErrorHandler
+    ) -> LatestFrameHandoff<PackedDepthBuffer> {
+        let colorizer = DepthPreviewColorizer()
+        let factory = PreviewSampleBufferFactory()
+        return LatestFrameHandoff(
+            label: "com.emve.iphonererun.depth-preview-handoff.\(labelSuffix)",
+            processor: { depth, timestamp in
+                try factory.makeSampleBuffer(
+                    imageBuffer: colorizer.colorize(depth),
+                    presentationTimeStamp: timestamp
+                )
+            },
+            errorHandler: onError
+        )
     }
 }

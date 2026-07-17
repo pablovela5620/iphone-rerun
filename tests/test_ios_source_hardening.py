@@ -73,16 +73,17 @@ def test_dual_encoded_callback_does_not_spawn_one_main_actor_task_per_frame() ->
 def test_imu_callbacks_reject_samples_queued_by_a_previous_capture() -> None:
     """A stopped CoreMotion callback cannot enter the next capture's epoch."""
     source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
+    helper: str = source.split("private func ifCurrent", maxsplit=1)[1]
+    helper = helper.split("func start(includeAttitude", maxsplit=1)[0]
     start: str = source.split("func start(includeAttitude: Bool = false)", maxsplit=1)[1]
     start = start.split("func stop()", maxsplit=1)[0]
     stop: str = source.split("func stop()", maxsplit=1)[1]
 
     assert "state.generation &+= 1" in start
     assert "let generation = state.generation" in start
-    assert start.count("CaptureLifecycleGuard.isCurrent(") >= 2
-    callback_index: int = start.index("callback(")
-    lock_index: int = start.rindex("self.state.withLock", 0, callback_index)
-    assert lock_index < callback_index
+    assert start.count("self.ifCurrent(generation)") >= 2
+    assert "state.withLock" in helper
+    assert "state.active && state.generation == generation" in helper
     assert "let values:" not in start
     assert "state.active = false" in stop
     assert "state.generation &+= 1" in stop
@@ -95,11 +96,7 @@ def test_motion_attitude_uses_guarded_generation_and_in_flight_barrier() -> None
     motion = motion.split("func stop()", maxsplit=1)[0]
 
     assert "using: .xArbitraryZVertical" in motion
-    assert "CaptureLifecycleGuard.isCurrent(" in motion
-    assert "callbackGeneration: generation" in motion
-    callback_index: int = motion.index("callback(")
-    lock_index: int = motion.rindex("self.state.withLock", 0, callback_index)
-    assert lock_index < callback_index
+    assert "self.ifCurrent(generation)" in motion
     assert "manager.stopDeviceMotionUpdates()" in source
 
 
@@ -121,14 +118,17 @@ def test_core_motion_sources_have_a_truthful_bundle_usage_description() -> None:
 
 def test_video_payload_serialization_runs_outside_capture_mutex() -> None:
     """Dual video holds the global capture mutex only for admission identity."""
-    source: str = Path("ios/StreamCore/Sources/StreamCore/NodeRuntime.swift").read_text()
+    source: str = Path(
+        "ios/StreamCore/Sources/StreamCore/NodeRuntimeSubmission.swift"
+    ).read_text()
     submit: str = source.split("public nonisolated func submitVideoSample", maxsplit=1)[1]
     submit = submit.split("public nonisolated func submitImuSample", maxsplit=1)[0]
     locked: str = submit.split("captureState.withLock", maxsplit=1)[1]
     locked = locked.split("guard let accepted", maxsplit=1)[0]
     assert "serializedData" not in locked
     assert submit.index("guard let accepted") < submit.index("sample.serializedData()")
-    assert "captureSubmissionBarrier.stopAndWait()" in source
+    runtime: str = Path("ios/StreamCore/Sources/StreamCore/NodeRuntime.swift").read_text()
+    assert "captureSubmissionBarrier.stopAndWait()" in runtime
 
 
 def test_replacement_runtime_applies_full_depth_configuration_before_start() -> None:
@@ -166,15 +166,11 @@ def test_preview_handoff_is_bounded_off_queue_and_after_encoder_submission() -> 
         assert "preview(sampleBuffer)" not in callback
         assert "CMSampleBufferGetSampleAttachmentsArray" not in callback
 
-    handoff = Path("ios/iPhoneRerun/PreviewFrameHandoff.swift").read_text()
-    assert 'label: "com.emve.iphonererun.preview-handoff' in handoff
-    assert "LatestFrameHandoff<CVPixelBuffer>" in handoff
-    assert "processor:" in handoff
-    assert "errorHandler:" in handoff
-
     generic = Path(
         "ios/StreamCore/Sources/StreamCore/LatestFrameHandoff.swift"
     ).read_text()
+    assert "static func cameraPreview(" in generic
+    assert 'label: "com.emve.iphonererun.preview-handoff' in generic
     assert "pending = Mutex<PendingFrame?>(nil)" in generic
     assert "slot = frame" in generic
     assert "guard shouldSchedule else { return }" in generic
@@ -202,12 +198,11 @@ def test_depth_preview_handoff_runs_after_stream_submit_and_off_capture_queue() 
     assert "DepthPreviewColorizer" not in depth_callback
 
     handoff = Path(
-        "ios/StreamCore/Sources/StreamCore/DepthPreviewSupport.swift"
+        "ios/StreamCore/Sources/StreamCore/LatestFrameHandoff.swift"
     ).read_text()
+    assert "static func depthPreview(" in handoff
     assert 'label: "com.emve.iphonererun.depth-preview-handoff' in handoff
-    assert "LatestFrameHandoff<PackedDepthBuffer>" in handoff
-    assert "processor: processor" in handoff
-    assert "errorHandler:" in handoff
+    assert "DepthPreviewColorizer()" in handoff
 
 
 def test_preview_display_drops_frames_when_layer_is_not_ready() -> None:

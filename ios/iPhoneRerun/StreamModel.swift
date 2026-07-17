@@ -247,10 +247,7 @@ final class StreamModel {
                 onConfigurationChange: { [weak self] applied in
                     let depthStreamID = selectedMode == .arkit
                         ? NodeRuntimeStream.depth : NodeRuntimeStream.depthLidar
-                    let enabled = MultiCamDepthSelection.depthEnabled(
-                        in: applied,
-                        streamID: depthStreamID
-                    )
+                    let enabled = applied.streamEnabled(depthStreamID)
                     await self?.applyDepthEnabledState(enabled)
                     if selectedMode == .arkit {
                         await self?.arkitSource.setDepthEnabled(enabled)
@@ -272,10 +269,8 @@ final class StreamModel {
         currentTarget = target
         configureCaptureCallbacks(runtime: runtime, mode: selectedMode, generation: generation)
         let initialApplied = await runtime.appliedConfigurationSnapshot()
-        let initialDepthEnabled = MultiCamDepthSelection.depthEnabled(
-            in: initialApplied,
-            streamID: selectedMode == .arkit
-                ? NodeRuntimeStream.depth : NodeRuntimeStream.depthLidar
+        let initialDepthEnabled = initialApplied.streamEnabled(
+            selectedMode == .arkit ? NodeRuntimeStream.depth : NodeRuntimeStream.depthLidar
         )
         depthPreviewEnabled = initialDepthEnabled
         if selectedMode == .arkit {

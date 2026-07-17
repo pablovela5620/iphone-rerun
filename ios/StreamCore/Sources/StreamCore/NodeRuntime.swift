@@ -585,11 +585,11 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 captureSubmissionBarrier.activate()
                 captureState.withLock { state in
                     state.active = true
-                    state.poseEnabled = isStreamEnabled(activePoseStreamID)
-                    state.imuEnabled = isStreamEnabled(Self.imuStreamID)
-                    state.depthEnabled = isStreamEnabled(activeDepthStreamID)
+                    state.poseEnabled = appliedConfiguration.streamEnabled(activePoseStreamID)
+                    state.imuEnabled = appliedConfiguration.streamEnabled(Self.imuStreamID)
+                    state.depthEnabled = appliedConfiguration.streamEnabled(activeDepthStreamID)
                     state.confidenceEnabled = state.depthEnabled
-                        && isStreamEnabled(Self.confidenceStreamID)
+                        && appliedConfiguration.streamEnabled(Self.confidenceStreamID)
                     state.sessionID = sessionID
                     state.epoch = epoch
                     state.nextPoseCaptureID = 1
@@ -634,15 +634,15 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 for streamID in videoStreamIDs {
                     startSender(client: client, channelID: .video(streamID))
                 }
-                if isStreamEnabled(activePoseStreamID) {
+                if appliedConfiguration.streamEnabled(activePoseStreamID) {
                     startSender(client: client, channelID: .pose)
                 }
-                if isStreamEnabled(Self.imuStreamID) {
+                if appliedConfiguration.streamEnabled(Self.imuStreamID) {
                     startSender(client: client, channelID: .imu)
                 }
-                if isStreamEnabled(activeDepthStreamID) {
+                if appliedConfiguration.streamEnabled(activeDepthStreamID) {
                     startSender(client: client, channelID: .depth)
-                    if isStreamEnabled(Self.confidenceStreamID) {
+                    if appliedConfiguration.streamEnabled(Self.confidenceStreamID) {
                         startSender(client: client, channelID: .confidence)
                     }
                 }
@@ -706,10 +706,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 startIdentitySender(client: client, channel: state.confidenceChannel) { $0.identity }
             }
         }
-    }
-
-    private func isStreamEnabled(_ streamID: String) -> Bool {
-        appliedConfiguration.streams.first { $0.streamID == streamID }?.enabled == true
     }
 
     private func startIdentitySender<Sample: Sendable>(

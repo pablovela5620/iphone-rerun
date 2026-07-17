@@ -515,12 +515,6 @@ private actor InProcessClientFactory {
     _ = await serverTask.result
 }
 
-@Test func lifecycleGuardRejectsCallbacksFromStoppedGeneration() {
-    #expect(CaptureLifecycleGuard.isCurrent(active: true, generation: 4, callbackGeneration: 4))
-    #expect(!CaptureLifecycleGuard.isCurrent(active: false, generation: 5, callbackGeneration: 4))
-    #expect(!CaptureLifecycleGuard.isCurrent(active: true, generation: 6, callbackGeneration: 4))
-}
-
 @Test func calibrationIsReportedAfterStartAckAndResentForNewEpoch() async throws {
     let transport = InProcessTransport()
     let service = MockCoordinator(sessionID: "calibration-session")

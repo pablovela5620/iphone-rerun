@@ -112,10 +112,13 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var encodedCount = 0
     private var generation: UInt64 = 0
     private let calibrationRevision = Mutex<UInt32>(0)
-    private let previewHandoff = PreviewFrameHandoff(labelSuffix: "multicam", logPrefix: "multicam")
-    private let depthPreviewHandoff = DepthPreviewFrameHandoff(
+    private let previewHandoff = LatestFrameHandoff<CVPixelBuffer>.cameraPreview(
         labelSuffix: "multicam",
-        errorHandler: { appLog.error("multicam: \($0)") }
+        onError: { appLog.error("multicam: preview sample creation failed: \($0)") }
+    )
+    private let depthPreviewHandoff = LatestFrameHandoff<PackedDepthBuffer>.depthPreview(
+        labelSuffix: "multicam",
+        onError: { appLog.error("multicam: depth preview sample creation failed: \($0)") }
     )
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
@@ -198,7 +201,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             queue.async {
                 self.depthEnabled = enabled
                 guard let session = self.session,
-                      MultiCamDepthSelection.shouldWireDepthOutput(
+                      DualCameraDepthPolicy.shouldWireDepthOutput(
                         depthEnabled: enabled,
                         sessionRunning: session.isRunning,
                         lidarActive: self.isLidarActive,
@@ -418,7 +421,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             let size = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
             return Int(size.width * size.height)
         }
-        guard let index = MultiCamDepthSelection.largestDepthFormatIndex(pixelCounts: pixelCounts),
+        guard let index = DualCameraDepthPolicy.largestDepthFormatIndex(pixelCounts: pixelCounts),
               let port = input.ports.first(where: { $0.mediaType == .depthData }) else {
             throw MultiCamSourceError.cannotAdd("wide LiDAR depth format/port")
         }
@@ -462,7 +465,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 let size = CMVideoFormatDescriptionGetDimensions(depthFormat.formatDescription)
                 return Int(size.width * size.height)
             }
-            return MultiCamDepthSelection.eligible(MultiCamDepthCandidate(
+            return DualCameraDepthPolicy.eligible(DualCameraDepthCandidate(
                 isLidar: true,
                 pairedWithUltraWide: paired,
                 width: Int(dimensions.width),
@@ -572,7 +575,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
             if kind == .wide, let preview = callbacks.withLock({ $0.previewFrame }) {
                 previewHandoff.submit(
-                    imageBuffer: imageBuffer,
+                    imageBuffer,
                     presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
                     target: preview
                 )
@@ -625,7 +628,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         )
         if let preview = callbacks.withLock({ $0.depthPreviewFrame }) {
             depthPreviewHandoff.submit(
-                depth: packed,
+                packed,
                 presentationTimeStamp: timestamp,
                 target: preview
             )

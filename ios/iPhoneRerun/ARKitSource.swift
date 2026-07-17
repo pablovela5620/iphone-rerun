@@ -1,10 +1,68 @@
 import ARKit
 import Foundation
+import SensorProto
 import StreamCore
 import Synchronization
 
 enum ARKitSourceError: Error {
     case unsupported
+}
+
+extension ARKitSource: CaptureSource {
+    var cameraName: String { "arkit-rgb" }
+    var videoStreamIDs: [String] { [Self.videoStreamID] }
+    var depthStreamID: String { NodeRuntimeStream.depth }
+    var includeAttitude: Bool { false }
+
+    func capabilities(imu: ImuCapabilities) -> NodeCapabilities {
+        NodeCapabilities.captureMode(
+            camera: cameraName,
+            videoStreamIDs: videoStreamIDs,
+            supportsImu: imu.available,
+            supportsMotionAttitude: imu.available && imu.attitudeAvailable,
+            supportsArkitDepth: ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth),
+            supportsLidarDepth: false
+        )
+    }
+
+    func calibrations() async -> [IphoneRerun_V1_CameraCalibration] { [] }
+
+    func configureRuntimeCallbacks(
+        submissions: CaptureRuntimeSubmissions,
+        onEncoded: @escaping @Sendable () -> Void,
+        onCounters: @escaping @Sendable (Int) -> Void,
+        onError: @escaping @Sendable (String) -> Void
+    ) {
+        onEncodedSample = { ptsNs, keyframe, config, data, metadata in
+            submissions.arkitFrame(ptsNs, keyframe, config, data, metadata)
+            onEncoded()
+        }
+        self.onCounters = onCounters
+        self.onError = onError
+    }
+
+    func clearRuntimeCallbacks() {
+        onEncodedSample = nil
+        onCounters = nil
+        onError = nil
+    }
+
+    func setPreviewTargets(
+        camera: @escaping @Sendable (CMSampleBuffer) -> Void,
+        depth: @escaping @Sendable (CMSampleBuffer) -> Void
+    ) {
+        onPreviewFrame = camera
+        onDepthPreviewFrame = depth
+    }
+
+    func clearPreviewTargets() {
+        onPreviewFrame = nil
+        onDepthPreviewFrame = nil
+    }
+
+    func samplesEncoded(from snapshot: NodeRuntimeSnapshot, currentValue: Int) -> Int {
+        currentValue
+    }
 }
 
 /// Gravity-aligned world tracking whose encoded access units retain metadata

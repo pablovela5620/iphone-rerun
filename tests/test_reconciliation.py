@@ -1,6 +1,8 @@
 """Behavioral tests for authoritative MCAP reconciliation."""
 
+import json
 from pathlib import Path
+from typing import Any
 
 from mcap.writer import Writer as RawWriter
 from mcap_protobuf.writer import Writer
@@ -47,6 +49,7 @@ def test_reconciliation_reports_live_gap_duplicate_and_conflict(tmp_path: Path) 
     report = reconcile_recording(tmp_path, "recording")
 
     stream = report.streams[0]
+    assert stream.kind == "samples"
     assert stream.master == 5
     assert stream.live_observed == 2
     assert stream.missing_live == 2
@@ -55,7 +58,10 @@ def test_reconciliation_reports_live_gap_duplicate_and_conflict(tmp_path: Path) 
     assert stream.conflicts == 1
     assert stream.sequence_range.first == 1
     assert stream.sequence_range.last == 3
-    assert (tmp_path / "accepted" / "recording" / "reconciliation.json").is_file()
+    reconciliation_path: Path = tmp_path / "accepted" / "recording" / "reconciliation.json"
+    assert reconciliation_path.is_file()
+    payload: dict[str, Any] = json.loads(reconciliation_path.read_text())
+    assert payload["streams"][0]["kind"] == "samples"
 
 
 def test_reconciliation_surfaces_stream_with_only_corrupt_payloads(tmp_path: Path) -> None:
@@ -75,6 +81,7 @@ def test_reconciliation_surfaces_stream_with_only_corrupt_payloads(tmp_path: Pat
     report = reconcile_recording(tmp_path, "recording")
 
     stream = report.streams[0]
+    assert stream.kind == "corrupt"
     assert stream.node_id == ""
     assert stream.stream_id == "video/wide"
     assert stream.epoch == 0
@@ -105,6 +112,7 @@ def test_reconciliation_preserves_calibration_report_identity(tmp_path: Path) ->
     report = reconcile_recording(tmp_path, "recording")
 
     stream = report.streams[0]
+    assert stream.kind == "calibration"
     assert stream.stream_id == "calibration/wide"
     assert stream.node_id == "phone"
     assert stream.epoch == 7
@@ -129,6 +137,7 @@ def test_reconciliation_reports_live_samples_missing_from_master(tmp_path: Path)
     report = reconcile_recording(tmp_path, "recording")
 
     stream = report.streams[0]
+    assert stream.kind == "samples"
     assert stream.master == 0
     assert stream.live_observed == 1
     assert stream.missing_master == 1

@@ -44,10 +44,26 @@ class CoordinatorAlreadyAdvertisingError(RuntimeError):
     """Raised when another coordinator owns LAN discovery."""
 
 
+@dataclass(frozen=True, slots=True)
+class MultipleCoordinatorsPolicy:
+    """Process policy for intentionally allowing competing coordinators."""
+
+    allowed: bool
+    """Whether the environment explicitly permits multiple coordinators."""
+
+
+def current_multiple_coordinators_policy() -> MultipleCoordinatorsPolicy:
+    """Resolve the coordinator multiplicity override from the environment."""
+    return MultipleCoordinatorsPolicy(
+        allowed=os.environ.get(ALLOW_MULTIPLE_COORDINATORS_ENV) == "1"
+    )
+
+
 def enforce_single_coordinator(
     discovered: Sequence[DiscoveredCoordinator],
     *,
     own: DiscoveredCoordinator,
+    policy: MultipleCoordinatorsPolicy | None = None,
 ) -> None:
     """Refuse another coordinator advertisement unless explicitly allowed.
 
@@ -78,10 +94,44 @@ def enforce_single_coordinator(
         f"another coordinator is already advertising at {other.host}:{other.port}; "
         f"stop it first or set {ALLOW_MULTIPLE_COORDINATORS_ENV}=1"
     )
-    if os.environ.get(ALLOW_MULTIPLE_COORDINATORS_ENV) == "1":
+    resolved_policy: MultipleCoordinatorsPolicy = (
+        current_multiple_coordinators_policy() if policy is None else policy
+    )
+    # Before advertising, the override warns about the observed conflict and
+    # deliberately continues into registration.
+    if resolved_policy.allowed:
         print(f"WARNING: {message}", flush=True)
         return
     raise CoordinatorAlreadyAdvertisingError(message)
+
+
+def elect_single_coordinator(
+    converged: Sequence[DiscoveredCoordinator],
+    own_owner_id: str,
+) -> DiscoveredCoordinator | None:
+    """Return the elected competitor when this owner loses convergence.
+
+    Args:
+        converged: Advertisements observed after this process starts advertising.
+        own_owner_id: Unique owner token for this process.
+
+    Returns:
+        The competitor to report when this process loses, otherwise ``None``.
+    """
+    contenders: list[DiscoveredCoordinator] = [
+        coordinator
+        for coordinator in converged
+        if coordinator.owner_id != own_owner_id
+    ]
+    if not contenders:
+        return None
+    owners: list[str] = [own_owner_id] + [
+        coordinator.owner_id or f"legacy:{coordinator.host}:{coordinator.port}"
+        for coordinator in contenders
+    ]
+    if min(owners) == own_owner_id:
+        return None
+    return min(contenders, key=lambda value: value.owner_id or "")
 
 
 def _captured_text(captured: bytes | str | None) -> str:
@@ -156,6 +206,83 @@ def _parse_dns_sd_browse(output: str) -> list[DiscoveredCoordinator]:
     return discovered
 
 
+def _darwin_registration_command(port: int, owner_id: str) -> list[str]:
+    """Build one macOS DNS-SD registration command."""
+    command: list[str] = [
+        "dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", str(port)
+    ]
+    return command + ([f"owner={owner_id}"] if owner_id else [])
+
+
+def _linux_registration_command(port: int, owner_id: str) -> list[str]:
+    """Build one Linux Avahi registration command."""
+    command: list[str] = [
+        "avahi-publish", "-s", SERVICE_NAME, SERVICE_TYPE, str(port)
+    ]
+    return command + ([f"owner={owner_id}"] if owner_id else [])
+
+
+def _default_mdns_environment() -> dict[str, str]:
+    """Copy the parent environment for an mDNS child."""
+    return dict(os.environ)
+
+
+def _linux_mdns_environment() -> dict[str, str]:
+    """Point conda-forge Avahi clients at the host system D-Bus by default."""
+    environment: dict[str, str] = _default_mdns_environment()
+    environment.setdefault(
+        "DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket"
+    )
+    return environment
+
+
+@dataclass(frozen=True, slots=True)
+class MdnsBackend:
+    """Complete platform-specific mDNS command and parsing surface."""
+
+    browse_command: tuple[str, ...]
+    """Bounded browse invocation passed unchanged to the OS tool."""
+    parse: Callable[[str], list[DiscoveredCoordinator]]
+    """Parser for combined browse stdout and stderr."""
+    registration_command: Callable[[int, str], list[str]]
+    """Builder for the supervised registration invocation."""
+    environment: Callable[[], dict[str, str]]
+    """Builder for the child-process environment."""
+
+
+_DARWIN_BACKEND: Final[MdnsBackend] = MdnsBackend(
+    browse_command=("dns-sd", "-Z", SERVICE_TYPE, "local"),
+    parse=_parse_dns_sd_browse,
+    registration_command=_darwin_registration_command,
+    environment=_default_mdns_environment,
+)
+_LINUX_BACKEND: Final[MdnsBackend] = MdnsBackend(
+    browse_command=("avahi-browse", "-rp", SERVICE_TYPE),
+    parse=_parse_avahi_browse,
+    registration_command=_linux_registration_command,
+    environment=_linux_mdns_environment,
+)
+
+
+def current_backend() -> MdnsBackend:
+    """Resolve the complete mDNS backend in the sole platform switch."""
+    if sys.platform == "darwin":
+        return _DARWIN_BACKEND
+    if sys.platform.startswith("linux"):
+        if (
+            shutil.which("avahi-browse") is None
+            or shutil.which("avahi-publish") is None
+        ):
+            raise RuntimeError(
+                "avahi-browse or avahi-publish not found; run the coordinator "
+                "through pixi (the Linux env ships them) or install avahi-utils. "
+                "A running avahi-daemon is required either way; set "
+                "IPHONE_RERUN_NO_ADVERTISE=1 only for synthetic CI runs"
+            )
+        return _LINUX_BACKEND
+    raise RuntimeError(f"no supported mDNS backend for platform {sys.platform!r}")
+
+
 def browse_coordinators() -> list[DiscoveredCoordinator]:
     """Browse and resolve coordinator advertisements for a bounded window.
 
@@ -165,28 +292,16 @@ def browse_coordinators() -> list[DiscoveredCoordinator]:
     Raises:
         RuntimeError: If the platform browse facility is unavailable or fails.
     """
-    if sys.platform == "darwin":
-        command: list[str] = ["dns-sd", "-Z", SERVICE_TYPE, "local"]
-        parser: Callable[[str], list[DiscoveredCoordinator]] = _parse_dns_sd_browse
-    elif sys.platform.startswith("linux"):
-        if shutil.which("avahi-browse") is None:
-            raise RuntimeError(
-                "avahi-browse not found; run the coordinator through pixi "
-                "(the Linux env ships it) or install avahi-utils"
-            )
-        command = ["avahi-browse", "-rp", SERVICE_TYPE]
-        parser = _parse_avahi_browse
-    else:
-        raise RuntimeError(f"no supported mDNS browse tool for platform {sys.platform!r}")
+    backend: MdnsBackend = current_backend()
     output: str
     try:
         result: subprocess.CompletedProcess[str] = subprocess.run(
-            command,
+            list(backend.browse_command),
             capture_output=True,
             text=True,
             timeout=BROWSE_SECONDS,
             check=False,
-            env=_mdns_environment(),
+            env=backend.environment(),
         )
     except subprocess.TimeoutExpired as error:
         output = _captured_text(error.stdout) + _captured_text(error.stderr)
@@ -197,7 +312,7 @@ def browse_coordinators() -> list[DiscoveredCoordinator]:
         if result.returncode != 0:
             detail: str = output.strip() or f"exit code {result.returncode}"
             raise RuntimeError(f"mDNS coordinator browse failed: {detail}")
-    return parser(output)
+    return backend.parse(output)
 
 
 def local_mdns_host() -> str:
@@ -224,18 +339,8 @@ def local_ip_address() -> str:
 
 
 def _mdns_environment() -> dict[str, str]:
-    """Environment for mDNS tool children.
-
-    conda-forge's avahi clients default to a D-Bus socket under their own
-    prefix; point them at the host system bus unless the caller already
-    chose one.
-    """
-    environment: dict[str, str] = dict(os.environ)
-    if sys.platform.startswith("linux"):
-        environment.setdefault(
-            "DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket"
-        )
-    return environment
+    """Return the current platform backend's child-process environment."""
+    return current_backend().environment()
 
 
 def _owner_from_txt(fields: Sequence[str]) -> str:
@@ -259,20 +364,8 @@ def registration_command(port: int, owner_id: str = "") -> list[str]:
     Raises:
         RuntimeError: If the platform or production discovery tool is unavailable.
     """
-    if sys.platform == "darwin":
-        command: list[str] = ["dns-sd", "-R", SERVICE_NAME, SERVICE_TYPE, "local", str(port)]
-        return command + ([f"owner={owner_id}"] if owner_id else [])
-    if sys.platform.startswith("linux"):
-        if shutil.which("avahi-publish") is None:
-            raise RuntimeError(
-                "avahi-publish not found; run the coordinator through pixi "
-                "(the Linux env ships it) or install avahi-utils. A running "
-                "avahi-daemon is required either way; set "
-                "IPHONE_RERUN_NO_ADVERTISE=1 only for synthetic CI runs"
-            )
-        command = ["avahi-publish", "-s", SERVICE_NAME, SERVICE_TYPE, str(port)]
-        return command + ([f"owner={owner_id}"] if owner_id else [])
-    raise RuntimeError(f"no supported mDNS registration tool for platform {sys.platform!r}")
+    backend: MdnsBackend = current_backend()
+    return backend.registration_command(port, owner_id)
 
 
 @dataclass(slots=True)
@@ -308,6 +401,7 @@ class ServiceAdvertiser:
                 self._disabled = True
             print("mDNS advertising DISABLED (synthetic/CI mode)", flush=True)
             return local_ip_address()
+        policy: MultipleCoordinatorsPolicy = current_multiple_coordinators_policy()
         discovered: list[DiscoveredCoordinator] = browse_coordinators()
         own = DiscoveredCoordinator(
             service_name=SERVICE_NAME,
@@ -318,6 +412,7 @@ class ServiceAdvertiser:
         enforce_single_coordinator(
             discovered,
             own=own,
+            policy=policy,
         )
         with self._lock:
             self._stopped = False
@@ -335,22 +430,19 @@ class ServiceAdvertiser:
         # mDNS is not mutual exclusion. This post-advertise convergence pass
         # is only a best-effort double-check; strict exclusion needs a lease.
         converged: list[DiscoveredCoordinator] = browse_coordinators()
-        contenders: list[DiscoveredCoordinator] = [
-            coordinator
-            for coordinator in converged
-            if coordinator.owner_id != self.owner_id
-        ]
-        if contenders and os.environ.get(ALLOW_MULTIPLE_COORDINATORS_ENV) != "1":
-            owners: list[str] = [self.owner_id] + [
-                coordinator.owner_id or f"legacy:{coordinator.host}:{coordinator.port}"
-                for coordinator in contenders
-            ]
-            if min(owners) != self.owner_id:
-                self.unregister()
-                other = min(contenders, key=lambda value: value.owner_id or "")
-                raise CoordinatorAlreadyAdvertisingError(
-                    f"mDNS convergence elected another coordinator at {other.host}:{other.port}"
-                )
+        # After advertising, the override deliberately skips the convergence
+        # election instead of warning a second time.
+        elected_other: DiscoveredCoordinator | None = (
+            None
+            if policy.allowed
+            else elect_single_coordinator(converged, self.owner_id)
+        )
+        if elected_other is not None:
+            self.unregister()
+            raise CoordinatorAlreadyAdvertisingError(
+                "mDNS convergence elected another coordinator at "
+                f"{elected_other.host}:{elected_other.port}"
+            )
         monitor: threading.Thread = threading.Thread(
             target=self._monitor_forever,
             name="iphone-rerun-mdns",

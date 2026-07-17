@@ -7,11 +7,12 @@ import threading
 import time
 from _thread import LockType
 from collections import OrderedDict, deque
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType
-from typing import Final
+from types import FrameType, MappingProxyType
+from typing import Final, Protocol, runtime_checkable
 
 import gradio as gr
 import gradio_rerun
@@ -28,6 +29,7 @@ from iphone_rerun.logging_queue import (
     DisposableEventQueue,
     LoggingEnvelope,
     RerunLogEvent,
+    SampleLogEvent,
 )
 from iphone_rerun.node_health import NodeHealth
 from iphone_rerun.rerun_stream import VideoLogger
@@ -62,6 +64,111 @@ STATUS_SCHEMA_VERSION: Final[int] = 7
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class ModePolicy:
+    """Association and depth logging choices for one camera mode."""
+
+    wants_video_association: bool
+    """Whether video participates in exact-capture frame association."""
+    expects_pose: bool
+    """Whether depth and confidence wait for an exact ARKit pose."""
+    uses_lidar_depth: bool
+    """Whether depth is logged through the calibrated dual-camera LiDAR path."""
+
+
+MODE_POLICIES: Final[Mapping[CameraMode, ModePolicy]] = MappingProxyType({
+    CameraMode.ARKIT: ModePolicy(
+        wants_video_association=True,
+        expects_pose=True,
+        uses_lidar_depth=False,
+    ),
+    CameraMode.DUAL: ModePolicy(
+        wants_video_association=False,
+        expects_pose=False,
+        uses_lidar_depth=True,
+    ),
+    CameraMode.ULTRAWIDE: ModePolicy(
+        wants_video_association=False,
+        expects_pose=False,
+        uses_lidar_depth=False,
+    ),
+})
+if set(MODE_POLICIES) != set(CameraMode):
+    raise RuntimeError("MODE_POLICIES must define every CameraMode")
+
+
+@runtime_checkable
+class LoggingSink(Protocol):
+    """Logger calls available to one event dispatch."""
+
+    def on_calibration(self, event: CalibrationEvent) -> None: ...
+    def log_video(self, event: VideoSampleEvent, *, camera: CameraMode) -> None: ...
+    def log_pose(self, event: PoseSampleEvent) -> None: ...
+    def log_depth_pinhole(
+        self,
+        event: DepthSampleEvent,
+        pose: ArkitPoseEvent,
+    ) -> None: ...
+    def log_imu(self, event: ImuSampleEvent) -> None: ...
+    def log_lidar_depth(self, event: DepthSampleEvent) -> None: ...
+    def log_arkit_depth(
+        self,
+        event: DepthSampleEvent,
+        pose: ArkitPoseEvent | None,
+    ) -> None: ...
+    def log_confidence(
+        self,
+        event: ConfidenceSampleEvent,
+        *,
+        associated_with_depth: bool,
+    ) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _NullLogger:
+    """Discard logger calls while dispatch still advances association state."""
+
+    def on_calibration(self, _event: CalibrationEvent) -> None:
+        """Discard one calibration."""
+
+    def log_video(self, _event: VideoSampleEvent, *, camera: CameraMode) -> None:
+        """Discard one video sample."""
+
+    def log_pose(self, _event: PoseSampleEvent) -> None:
+        """Discard one pose sample."""
+
+    def log_depth_pinhole(
+        self,
+        _event: DepthSampleEvent,
+        _pose: ArkitPoseEvent,
+    ) -> None:
+        """Discard one depth-pinhole backfill."""
+
+    def log_imu(self, _event: ImuSampleEvent) -> None:
+        """Discard one IMU sample."""
+
+    def log_lidar_depth(self, _event: DepthSampleEvent) -> None:
+        """Discard one LiDAR depth sample."""
+
+    def log_arkit_depth(
+        self,
+        _event: DepthSampleEvent,
+        _pose: ArkitPoseEvent | None,
+    ) -> None:
+        """Discard one ARKit depth sample."""
+
+    def log_confidence(
+        self,
+        _event: ConfidenceSampleEvent,
+        *,
+        associated_with_depth: bool,
+    ) -> None:
+        """Discard one confidence sample."""
+
+
+_NULL_LOGGER: Final[LoggingSink] = _NullLogger()
 
 
 def build_configuration_request(
@@ -305,23 +412,19 @@ class CoordinatorRuntime:
         """Admit calibration to the generation-stamped logging queue."""
         with self._logging_boundary:
             self._logging_queue.put(
-                LoggingEnvelope(
-                    event=event,
-                    camera="",
-                    control_generation=0,
-                    recording_generation=self._logging_generation,
+                LoggingEnvelope.for_calibration(
+                    event,
+                    self._logging_generation,
                 )
             )
 
-    def _admit_logging(self, event: RerunLogEvent) -> None:
+    def _admit_logging(self, event: SampleLogEvent) -> None:
         """Queue one event with its immutable server-captured admission context."""
         with self._logging_boundary:
             self._logging_queue.put(
-                LoggingEnvelope(
-                    event=event,
-                    camera=event.admission_camera,
-                    control_generation=event.control_generation,
-                    recording_generation=self._logging_generation,
+                LoggingEnvelope.for_sample(
+                    event,
+                    self._logging_generation,
                 )
             )
 
@@ -356,54 +459,53 @@ class CoordinatorRuntime:
 
     def _log_current_event(self, envelope: LoggingEnvelope) -> None:
         """Map one event known to belong to the active viewer recording."""
+        current: bool = self._is_current_logging_generation(envelope)
+        sink: LoggingSink = self.logger if current else _NULL_LOGGER
         event: RerunLogEvent = envelope.event
         if isinstance(event, CalibrationEvent):
-            if self._is_current_logging_generation(envelope):
-                self.logger.on_calibration(event)
+            sink.on_calibration(event)
             return
-        camera: CameraMode = CameraMode(envelope.camera)
+        camera_name: str | None = envelope.camera
+        if camera_name is None:
+            raise ValueError("sample logging envelope is missing its camera mode")
+        camera: CameraMode = CameraMode(camera_name)
+        policy: ModePolicy = MODE_POLICIES[camera]
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
-            if self._is_current_logging_generation(envelope):
-                self.logger.log_video(event, camera=camera)
-            if camera == ARKIT_CAMERA:
+            sink.log_video(event, camera=camera)
+            if policy.wants_video_association:
                 self.associator.add_video(event)
         elif isinstance(event, PoseSampleEvent):
-            if self._is_current_logging_generation(envelope):
-                self.logger.log_pose(event)
+            sink.log_pose(event)
             backfill: DepthBackfill | None = (
                 self.associator.add_pose(event)
                 if isinstance(event, ArkitPoseEvent)
                 else None
             )
-            if (
-                backfill is not None
-                and self._is_current_logging_generation(envelope)
-            ):
-                self.logger.log_depth_pinhole(backfill.depth, backfill.pose)
+            if backfill is not None:
+                sink.log_depth_pinhole(backfill.depth, backfill.pose)
         elif isinstance(event, ImuSampleEvent):
-            if self._is_current_logging_generation(envelope):
-                self.logger.log_imu(event)
+            sink.log_imu(event)
         elif isinstance(event, DepthSampleEvent):
             associated: AssociatedFrame | None = self.associator.add_depth(event)
-            expects_pose: bool = camera == ARKIT_CAMERA
             depth_key: tuple[str, int, int] = (
                 event.node_id,
                 event.stream_epoch,
                 event.capture_id,
             )
-            if not expects_pose or self._remember_associated_log(
+            if not policy.expects_pose or self._remember_associated_log(
                 self._associated_depth_logged,
                 depth_key,
             ):
-                if self._is_current_logging_generation(envelope):
-                    if camera == CameraMode.DUAL:
-                        self.logger.log_lidar_depth(event)
-                    else:
-                        self.logger.log_arkit_depth(
-                            event,
-                            associated.pose if expects_pose and associated is not None else None,
-                        )
+                if policy.uses_lidar_depth:
+                    sink.log_lidar_depth(event)
+                else:
+                    sink.log_arkit_depth(
+                        event,
+                        associated.pose
+                        if policy.expects_pose and associated is not None
+                        else None,
+                    )
             if associated is not None and associated.confidence is not None:
                 confidence_key: tuple[str, int, int] = (
                     event.node_id,
@@ -414,14 +516,12 @@ class CoordinatorRuntime:
                     self._associated_confidence_logged,
                     confidence_key,
                 ):
-                    if self._is_current_logging_generation(envelope):
-                        self.logger.log_confidence(
-                            associated.confidence,
-                            associated_with_depth=expects_pose,
-                        )
+                    sink.log_confidence(
+                        associated.confidence,
+                        associated_with_depth=policy.expects_pose,
+                    )
         else:
             associated: AssociatedFrame | None = self.associator.add_confidence(event)
-            expects_pose = camera == ARKIT_CAMERA
             confidence_key: tuple[str, int, int] = (
                 event.node_id,
                 event.stream_epoch,
@@ -430,8 +530,10 @@ class CoordinatorRuntime:
             if associated is not None and self._remember_associated_log(
                 self._associated_confidence_logged, confidence_key
             ):
-                if self._is_current_logging_generation(envelope):
-                    self.logger.log_confidence(event, associated_with_depth=expects_pose)
+                sink.log_confidence(
+                    event,
+                    associated_with_depth=policy.expects_pose,
+                )
         self._track_receive(event.receive_monotonic)
 
     def _is_current_logging_generation(self, envelope: LoggingEnvelope) -> bool:

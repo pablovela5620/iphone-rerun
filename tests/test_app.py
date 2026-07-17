@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 import iphone_rerun.app as app_module
-from iphone_rerun.app import ARKIT_CAMERA, CoordinatorRuntime
+from iphone_rerun.app import ARKIT_CAMERA, MODE_POLICIES, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.rerun_stream import DisposableEventQueue, LoggingEnvelope
 from iphone_rerun.samples import (
@@ -41,9 +41,17 @@ class RecordingLogger:
         self.depth_calls: list[bool] = []
         self.confidence_calls: list[bool] = []
         self.video_cameras: list[str] = []
+        self.pose_calls: int = 0
 
     def log_pose(self, _event: PoseSampleEvent) -> None:
         """Accept one pose without recording extra detail."""
+        self.pose_calls += 1
+
+    def log_imu(self, _event: ImuSampleEvent) -> None:
+        """Accept one IMU sample without recording extra detail."""
+
+    def on_calibration(self, _event: CalibrationEvent) -> None:
+        """Accept one calibration without recording extra detail."""
 
     def log_video(self, _event: VideoSampleEvent, *, camera: str) -> None:
         """Record the immutable admission camera used for video."""
@@ -134,6 +142,17 @@ def multimodal_events() -> tuple[PoseSampleEvent, DepthSampleEvent, ConfidenceSa
             data=b"\x02",
         ),
     )
+
+
+def test_mode_policies_exhaustively_define_association_behavior() -> None:
+    """Every camera mode makes its video and pose association policy explicit."""
+    assert set(MODE_POLICIES) == set(CameraMode)
+    assert MODE_POLICIES[CameraMode.ARKIT].wants_video_association
+    assert MODE_POLICIES[CameraMode.ARKIT].expects_pose
+    assert not MODE_POLICIES[CameraMode.DUAL].wants_video_association
+    assert not MODE_POLICIES[CameraMode.DUAL].expects_pose
+    assert not MODE_POLICIES[CameraMode.ULTRAWIDE].wants_video_association
+    assert not MODE_POLICIES[CameraMode.ULTRAWIDE].expects_pose
 
 
 @pytest.mark.parametrize("pose_first", [True, False])
@@ -355,20 +374,10 @@ def test_rotation_failure_keeps_current_recording(
     assert "viewer rotation failed: flush timed out" in capsys.readouterr().out
 
 
-def test_split_envelope_rechecks_generation_before_confidence() -> None:
-    """A capture boundary between depth and confidence suppresses the old tail."""
+def test_stale_dispatch_updates_association_through_one_generation_gate() -> None:
+    """A stale direct dispatch keeps association state but emits no logger calls."""
     runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
-
-    class BoundaryLogger(RecordingLogger):
-        def log_arkit_depth(
-            self,
-            event: DepthSampleEvent,
-            pose: ArkitPoseEvent | None,
-        ) -> None:
-            super().log_arkit_depth(event, pose)
-            runtime._logging_generation += 1
-
-    logger: BoundaryLogger = BoundaryLogger()
+    logger: RecordingLogger = RecordingLogger()
     runtime.logger = logger  # type: ignore[assignment]
     runtime.server = ArkitServer()  # type: ignore[assignment]
     runtime.associator = FrameAssociator()
@@ -377,17 +386,26 @@ def test_split_envelope_rechecks_generation_before_confidence() -> None:
     runtime._association_epochs = {}
     runtime._latency_lock = threading.Lock()
     runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
+    runtime._logging_generation = 1
     runtime._logging_in_flight = 0
     runtime._logging_rotating = False
     runtime._oldest_pending_receive_monotonic = None
-    pose, depth, confidence = multimodal_events()
-    runtime.associator.add_pose(pose)
-    runtime.associator.add_confidence(confidence)
+    pose, _depth, _confidence = multimodal_events()
+    envelope: LoggingEnvelope = LoggingEnvelope(pose, ARKIT_CAMERA, 1, 0)
+    gate_calls: list[LoggingEnvelope] = []
 
-    runtime._log_event(LoggingEnvelope(depth, ARKIT_CAMERA, 1, 0))
+    def stale_gate(candidate: LoggingEnvelope) -> bool:
+        gate_calls.append(candidate)
+        return False
 
-    assert logger.depth_calls == [True]
+    runtime._is_current_logging_generation = stale_gate  # type: ignore[method-assign]
+
+    runtime._log_current_event(envelope)
+
+    assert runtime.associator.orphan_pose_count == 1
+    assert gate_calls == [envelope]
+    assert logger.pose_calls == 0
+    assert logger.depth_calls == []
     assert logger.confidence_calls == []
 
 
@@ -426,6 +444,8 @@ def test_calibration_is_generation_stamped_and_logged_by_worker() -> None:
     assert logger.calibrations == []
     envelope: LoggingEnvelope | None = runtime._logging_queue.get(timeout=0.0)
     assert envelope is not None and envelope.recording_generation == 4
+    assert envelope.camera is None
+    assert envelope.control_generation is None
     runtime._log_event(envelope)
     assert logger.calibrations == [calibration]
 

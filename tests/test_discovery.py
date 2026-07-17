@@ -15,6 +15,7 @@ from iphone_rerun.discovery import (
     DiscoveredCoordinator,
     ServiceAdvertiser,
     browse_coordinators,
+    elect_single_coordinator,
     enforce_single_coordinator,
 )
 
@@ -99,6 +100,17 @@ def test_single_coordinator_guard_ignores_exact_own_identity(
     enforce_single_coordinator([own], own=own)
 
     assert capsys.readouterr().out == ""
+
+
+def test_post_advertise_election_returns_only_the_losing_contender() -> None:
+    """The stable minimum owner wins a converged simultaneous advertisement."""
+    coordinators: list[DiscoveredCoordinator] = [
+        DiscoveredCoordinator(SERVICE_NAME, "alpha.local", 50051, owner_id="a"),
+        DiscoveredCoordinator(SERVICE_NAME, "bravo.local", 50051, owner_id="b"),
+    ]
+
+    assert elect_single_coordinator(coordinators, "a") is None
+    assert elect_single_coordinator(coordinators, "b") == coordinators[0]
 
 
 def test_macos_browse_resolves_host_and_port_from_fake_result(

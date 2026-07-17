@@ -24,6 +24,13 @@ RerunLogEvent: TypeAlias = (
     | DepthSampleEvent
     | ConfidenceSampleEvent
 )
+SampleLogEvent: TypeAlias = (
+    VideoSampleEvent
+    | PoseSampleEvent
+    | ImuSampleEvent
+    | DepthSampleEvent
+    | ConfidenceSampleEvent
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,12 +39,40 @@ class LoggingEnvelope:
 
     event: RerunLogEvent
     """Accepted typed sample."""
-    camera: str
-    """Camera mode active at admission time."""
-    control_generation: int
-    """Control-connection generation active at admission time."""
+    camera: str | None
+    """Camera mode active at sample admission, or ``None`` for calibration."""
+    control_generation: int | None
+    """Control generation at sample admission, or ``None`` for calibration."""
     recording_generation: int
     """Viewer-recording generation active when the sample entered the queue."""
+
+    @classmethod
+    def for_sample(
+        cls,
+        event: SampleLogEvent,
+        recording_generation: int,
+    ) -> "LoggingEnvelope":
+        """Capture the complete admission context for one sample event."""
+        return cls(
+            event=event,
+            camera=event.admission_camera,
+            control_generation=event.control_generation,
+            recording_generation=recording_generation,
+        )
+
+    @classmethod
+    def for_calibration(
+        cls,
+        event: CalibrationEvent,
+        recording_generation: int,
+    ) -> "LoggingEnvelope":
+        """Build an envelope whose sample-only admission context is absent."""
+        return cls(
+            event=event,
+            camera=None,
+            control_generation=None,
+            recording_generation=recording_generation,
+        )
 
 
 class DisposableEventQueue:

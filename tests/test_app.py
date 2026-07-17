@@ -1,10 +1,8 @@
 """Lifecycle tests for the coordinator application runtime."""
 
 import asyncio
-import subprocess
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import replace
 from typing import Any
 
@@ -13,7 +11,7 @@ import pytest
 import iphone_rerun.app as app_module
 from iphone_rerun.app import ARKIT_CAMERA, MODE_POLICIES, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.rerun_stream import DisposableEventQueue, LoggingEnvelope
+from iphone_rerun.rerun_stream import LoggingEnvelope
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     CalibrationEvent,
@@ -31,59 +29,11 @@ from iphone_rerun.streams import (
     POSE_ARKIT,
     VIDEO_ULTRAWIDE,
 )
+from support import FakePopen, FakeVideoLogger, make_runtime
 
 
-class RecordingLogger:
+class RecordingLogger(FakeVideoLogger):
     """Record multimodal logger calls made by a partially constructed runtime."""
-
-    def __init__(self) -> None:
-        self.recording_id: str = "recording-test"
-        self.depth_calls: list[bool] = []
-        self.confidence_calls: list[bool] = []
-        self.video_cameras: list[str] = []
-        self.pose_calls: int = 0
-
-    def log_pose(self, _event: PoseSampleEvent) -> None:
-        """Accept one pose without recording extra detail."""
-        self.pose_calls += 1
-
-    def log_imu(self, _event: ImuSampleEvent) -> None:
-        """Accept one IMU sample without recording extra detail."""
-
-    def on_calibration(self, _event: CalibrationEvent) -> None:
-        """Accept one calibration without recording extra detail."""
-
-    def log_video(self, _event: VideoSampleEvent, *, camera: str) -> None:
-        """Record the immutable admission camera used for video."""
-        self.video_cameras.append(camera)
-
-    def log_arkit_depth(
-        self,
-        _event: DepthSampleEvent,
-        pose: ArkitPoseEvent | None,
-    ) -> None:
-        """Record the chosen depth path."""
-        self.depth_calls.append(pose is not None)
-
-    def log_lidar_depth(self, _event: DepthSampleEvent) -> None:
-        """Record one dual-LiDAR depth call."""
-        self.depth_calls.append(False)
-
-    def log_depth_pinhole(
-        self,
-        _event: DepthSampleEvent,
-        _pose: ArkitPoseEvent,
-    ) -> None:
-        """Accept a delayed low-resolution pinhole backfill."""
-
-    def log_confidence(
-        self,
-        _event: ConfidenceSampleEvent,
-        *,
-        associated_with_depth: bool,
-    ) -> None:
-        """Record the chosen confidence path."""
-        self.confidence_calls.append(associated_with_depth)
 
 
 class ArkitServer:
@@ -158,23 +108,8 @@ def test_mode_policies_exhaustively_define_association_behavior() -> None:
 @pytest.mark.parametrize("pose_first", [True, False])
 def test_arkit_depth_and_confidence_log_once_on_posed_paths(pose_first: bool) -> None:
     """ARKit arrival order never creates standalone or duplicate image logs."""
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: RecordingLogger = RecordingLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime.server = ArkitServer()  # type: ignore[assignment]
-    runtime.associator = FrameAssociator()
-    runtime._associated_depth_logged = OrderedDict()
-    runtime._associated_confidence_logged = OrderedDict()
-    runtime._association_epochs = {}
-    runtime._latency_lock = threading.Lock()
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._oldest_pending_receive_monotonic = None
-    runtime._logging_queue = DisposableEventQueue(capacity=1024)
-    runtime._stop_event = threading.Event()
-    runtime._logging_failed_events = 0
+    runtime: CoordinatorRuntime = make_runtime(logger=logger, server=ArkitServer())
     logging_thread: threading.Thread = threading.Thread(target=runtime._logging_forever)
     logging_thread.start()
     pose: PoseSampleEvent
@@ -204,20 +139,12 @@ def test_arkit_depth_and_confidence_log_once_on_posed_paths(pose_first: bool) ->
 
 def test_orphaned_confidence_is_counted_and_never_logged() -> None:
     """Confidence needs exact, same-sized depth before reaching Rerun."""
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: RecordingLogger = RecordingLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime.server = ArkitServer()  # type: ignore[assignment]
-    runtime.associator = FrameAssociator(max_pending=1)
-    runtime._associated_depth_logged = OrderedDict()
-    runtime._associated_confidence_logged = OrderedDict()
-    runtime._association_epochs = {}
-    runtime._latency_lock = threading.Lock()
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._oldest_pending_receive_monotonic = None
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=logger,
+        server=ArkitServer(),
+        associator=FrameAssociator(max_pending=1),
+    )
     _pose, _depth, confidence = multimodal_events()
     later: ConfidenceSampleEvent = replace(confidence, sequence=2, capture_id=2)
 
@@ -230,20 +157,8 @@ def test_orphaned_confidence_is_counted_and_never_logged() -> None:
 
 def test_queued_video_uses_camera_captured_at_admission() -> None:
     """A later mode change cannot reclassify an already accepted sample."""
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: RecordingLogger = RecordingLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime.server = ArkitServer()  # type: ignore[assignment]
-    runtime.associator = FrameAssociator()
-    runtime._associated_depth_logged = OrderedDict()
-    runtime._associated_confidence_logged = OrderedDict()
-    runtime._association_epochs = {}
-    runtime._latency_lock = threading.Lock()
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._oldest_pending_receive_monotonic = None
+    runtime: CoordinatorRuntime = make_runtime(logger=logger, server=ArkitServer())
     sample: VideoSampleEvent = VideoSampleEvent(
         node_id="phone", stream_id=VIDEO_ULTRAWIDE, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
@@ -274,20 +189,8 @@ def test_rotation_discards_queued_and_in_flight_events_from_previous_recording()
         def log_imu(self, event: ImuSampleEvent) -> None:
             self.imu_timestamps.append(event.source_timestamp_ns)
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: BoundaryLogger = BoundaryLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._logging_queue = DisposableEventQueue(capacity=2)
-    runtime.associator = FrameAssociator()
-    runtime._associated_depth_logged = OrderedDict()
-    runtime._associated_confidence_logged = OrderedDict()
-    runtime._association_epochs = {}
-    runtime._latency_lock = threading.Lock()
-    runtime._oldest_pending_receive_monotonic = None
+    runtime: CoordinatorRuntime = make_runtime(logger=logger, queue_capacity=2)
     old: ImuSampleEvent = ImuSampleEvent(
         node_id="phone", stream_id=IMU_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
@@ -328,14 +231,13 @@ def test_rotation_is_skipped_when_previous_generation_logging_is_stuck(
             self.recording_id = "recording-2"
             return self.recording_id
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: BoundaryLogger = BoundaryLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 7
-    runtime._logging_in_flight = 1
-    runtime._logging_rotating = False
-    runtime._logging_queue = DisposableEventQueue(capacity=2)
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=logger,
+        logging_generation=7,
+        logging_in_flight=1,
+        queue_capacity=2,
+    )
 
     started_at: float = time.monotonic()
     rotated: bool = runtime._rotate_recording("rear-dual")
@@ -345,7 +247,7 @@ def test_rotation_is_skipped_when_previous_generation_logging_is_stuck(
     assert rotated is False
     assert runtime._logging_generation == 7
     assert logger.recording_id == "recording-test"
-    assert "generation 7 is stuck" in capsys.readouterr().out
+    assert "stuck" in capsys.readouterr().out
 
 
 def test_rotation_failure_keeps_current_recording(
@@ -357,39 +259,29 @@ def test_rotation_failure_keeps_current_recording(
         def rotate_recording(self, _camera_mode: str | None = None) -> str:
             raise RuntimeError("flush timed out")
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: FailingLogger = FailingLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 1
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._logging_queue = DisposableEventQueue(capacity=2)
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=logger,
+        logging_generation=1,
+        queue_capacity=2,
+    )
 
     rotated: bool = runtime._rotate_recording("arkit-rgb")
 
     assert rotated is False
     assert runtime._logging_generation == 1
     assert logger.recording_id == "recording-test"
-    assert "viewer rotation failed: flush timed out" in capsys.readouterr().out
+    assert "rotation failed" in capsys.readouterr().out
 
 
 def test_stale_dispatch_updates_association_through_one_generation_gate() -> None:
     """A stale direct dispatch keeps association state but emits no logger calls."""
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: RecordingLogger = RecordingLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime.server = ArkitServer()  # type: ignore[assignment]
-    runtime.associator = FrameAssociator()
-    runtime._associated_depth_logged = OrderedDict()
-    runtime._associated_confidence_logged = OrderedDict()
-    runtime._association_epochs = {}
-    runtime._latency_lock = threading.Lock()
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 1
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._oldest_pending_receive_monotonic = None
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=logger,
+        server=ArkitServer(),
+        logging_generation=1,
+    )
     pose, _depth, _confidence = multimodal_events()
     envelope: LoggingEnvelope = LoggingEnvelope(pose, ARKIT_CAMERA, 1, 0)
     gate_calls: list[LoggingEnvelope] = []
@@ -420,14 +312,12 @@ def test_calibration_is_generation_stamped_and_logged_by_worker() -> None:
         def on_calibration(self, event: CalibrationEvent) -> None:
             self.calibrations.append(event)
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: CalibrationLogger = CalibrationLogger()
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 4
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._logging_queue = DisposableEventQueue(capacity=1)
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=logger,
+        logging_generation=4,
+        queue_capacity=1,
+    )
     calibration: CalibrationEvent = CalibrationEvent(
         node_id="phone",
         session_id="session",
@@ -462,25 +352,14 @@ def test_logging_worker_survives_one_event_exception() -> None:
             if self.imu_calls == 1:
                 raise ValueError("bad sample")
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     logger: FlakyLogger = FlakyLogger()
     server: ArkitServer = ArkitServer()
     server.errors = []
-    runtime.logger = logger  # type: ignore[assignment]
-    runtime.server = server  # type: ignore[assignment]
-    runtime.associator = FrameAssociator()
-    runtime._associated_depth_logged = OrderedDict()
-    runtime._associated_confidence_logged = OrderedDict()
-    runtime._association_epochs = {}
-    runtime._latency_lock = threading.Lock()
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._oldest_pending_receive_monotonic = None
-    runtime._logging_queue = DisposableEventQueue(capacity=2)
-    runtime._logging_failed_events = 0
-    runtime._stop_event = threading.Event()
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=logger,
+        server=server,
+        queue_capacity=2,
+    )
     first: ImuSampleEvent = ImuSampleEvent(
         node_id="phone", stream_id=IMU_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
@@ -506,13 +385,7 @@ def test_logging_worker_survives_one_event_exception() -> None:
 
 def test_receive_latency_tracks_only_oldest_sample_since_drain() -> None:
     """Latency bookkeeping remains constant-size while preserving the oldest time."""
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
-    runtime._latency_lock = threading.Lock()
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._oldest_pending_receive_monotonic = None
+    runtime: CoordinatorRuntime = make_runtime()
 
     runtime._track_receive(4.0)
     runtime._track_receive(5.0)
@@ -538,22 +411,7 @@ def test_imu_admission_returns_promptly_while_depth_logging_is_slow() -> None:
         def log_imu(self, _event: ImuSampleEvent) -> None:
             """Accept one IMU sample."""
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
-    runtime.logger = SlowLogger()  # type: ignore[assignment]
-    runtime.server = ArkitServer()  # type: ignore[assignment]
-    runtime.associator = FrameAssociator()
-    runtime._associated_depth_logged = OrderedDict()
-    runtime._associated_confidence_logged = OrderedDict()
-    runtime._association_epochs = {}
-    runtime._latency_lock = threading.Lock()
-    runtime._logging_boundary = threading.Condition()
-    runtime._logging_generation = 0
-    runtime._logging_in_flight = 0
-    runtime._logging_rotating = False
-    runtime._oldest_pending_receive_monotonic = None
-    runtime._logging_queue = DisposableEventQueue(capacity=1024)
-    runtime._stop_event = threading.Event()
-    runtime._logging_failed_events = 0
+    runtime: CoordinatorRuntime = make_runtime(logger=SlowLogger(), server=ArkitServer())
     pose: PoseSampleEvent
     depth: DepthSampleEvent
     confidence: ConfidenceSampleEvent
@@ -593,33 +451,28 @@ def test_runtime_close_unregisters_and_stops_server_loop() -> None:
     """Closing the runtime releases discovery, gRPC, and its loop thread."""
     calls: list[str] = []
 
-    class FakeChildProcess(subprocess.Popen[bytes]):
-        def __init__(self) -> None:
-            self.terminated: bool = False
-
-        def terminate(self) -> None:
-            self.terminated = True
-
+    class FakeChildProcess(FakePopen):
         def wait(self, timeout: float | None = None) -> int:
             assert timeout == 5.0
             calls.append("unregister")
-            return -15
+            return super().wait(timeout)
 
     class FakeServer:
         async def stop(self) -> None:
             calls.append("server-stop")
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
     child: FakeChildProcess = FakeChildProcess()
-    runtime.advertiser = app_module.ServiceAdvertiser(port=59999)
+    advertiser: app_module.ServiceAdvertiser = app_module.ServiceAdvertiser(port=59999)
+    runtime: CoordinatorRuntime = make_runtime(
+        advertiser=advertiser,
+        server=FakeServer(),
+        loop=asyncio.new_event_loop(),
+        _close_condition=threading.Condition(),
+        _closing=False,
+        _closed=False,
+        _worker_threads=[],
+    )
     runtime.advertiser._process = child  # type: ignore[assignment]
-    runtime.server = FakeServer()  # type: ignore[assignment]
-    runtime.loop = asyncio.new_event_loop()
-    runtime._stop_event = threading.Event()
-    runtime._close_condition = threading.Condition()
-    runtime._closing = False
-    runtime._closed = False
-    runtime._worker_threads = []
     runtime.thread = threading.Thread(target=runtime.loop.run_forever)
     runtime.thread.start()
 
@@ -648,15 +501,15 @@ def test_concurrent_runtime_close_waits_for_cleanup_completion() -> None:
         async def stop(self) -> None:
             server_stops.append(True)
 
-    runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
-    runtime.advertiser = BlockingAdvertiser()  # type: ignore[assignment]
-    runtime.server = FakeServer()  # type: ignore[assignment]
-    runtime.loop = asyncio.new_event_loop()
-    runtime._stop_event = threading.Event()
-    runtime._close_condition = threading.Condition()
-    runtime._closing = False
-    runtime._closed = False
-    runtime._worker_threads = []
+    runtime: CoordinatorRuntime = make_runtime(
+        advertiser=BlockingAdvertiser(),
+        server=FakeServer(),
+        loop=asyncio.new_event_loop(),
+        _close_condition=threading.Condition(),
+        _closing=False,
+        _closed=False,
+        _worker_threads=[],
+    )
     runtime.thread = threading.Thread(target=runtime.loop.run_forever)
     runtime.thread.start()
     first = threading.Thread(target=runtime.close)

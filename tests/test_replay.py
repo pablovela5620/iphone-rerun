@@ -2,7 +2,6 @@
 
 import random
 from pathlib import Path
-from typing import Any
 
 from mcap_protobuf.writer import Writer
 
@@ -21,32 +20,11 @@ from iphone_rerun.streams import CameraMode
 from iphone_rerun.v1 import calibration_pb2, common_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 
-class CountingLogger:
+from support import FakeVideoLogger, calibration_report
+
+
+class CountingLogger(FakeVideoLogger):
     """Minimal public VideoLogger mapping stub."""
-
-    def __init__(self) -> None:
-        self.events: list[Any] = []
-
-    def log_video(self, event: VideoSampleEvent, *, camera: CameraMode) -> None:
-        self.events.append((event, camera))
-
-    def log_pose(self, event: PoseSampleEvent) -> None:
-        self.events.append(event)
-
-    def log_imu(self, event: ImuSampleEvent) -> None:
-        self.events.append(event)
-
-    def log_arkit_depth(self, event: DepthSampleEvent, pose: ArkitPoseEvent | None) -> None:
-        self.events.append((event, pose is not None))
-
-    def log_lidar_depth(self, event: DepthSampleEvent) -> None:
-        self.events.append((event, True))
-
-    def log_confidence(self, event: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None:
-        self.events.append((event, associated_with_depth))
-
-    def on_calibration(self, event: CalibrationEvent) -> None:
-        self.events.append(event)
 
 
 def _identity(
@@ -112,18 +90,14 @@ def test_mcap_calibration_channel_decodes_and_replays_rig(tmp_path: Path) -> Non
     )
     with segment.open("wb") as output:
         writer: Writer = Writer(output, compression=None)
-        writer.write_message("calibration/ultrawide", calibration_pb2.CalibrationReport(
-            node_id="phone", session_id="session", stream_epoch=1,
-            cameras=[calibration_pb2.CameraCalibration(
-                stream_id="video/ultrawide",
-                intrinsics=pose_pb2.CameraIntrinsics(
-                    fx=494.3, fy=494.0, cx=640.0, cy=360.0, width=1280, height=720,
-                ),
-                parent_stream_id="video/wide",
+        writer.write_message(
+            "calibration/ultrawide",
+            calibration_report(
+                node_id="phone",
                 parent_from_camera=transform,
-                calibration_id=7,
-            )],
-        ), log_time=1)
+            ),
+            log_time=1,
+        )
         writer.write_message("video/ultrawide", video_pb2.VideoSample(
             identity=_identity("video/ultrawide", 1), keyframe=True, payload=b"frame",
         ), log_time=2)

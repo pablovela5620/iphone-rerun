@@ -1,4 +1,8 @@
-"""Lifecycle contract checks for iOS capture sources outside SwiftPM."""
+"""Frozen app-target source checks with no practical StreamCore behavioral twin.
+
+Do not add grep tests for new iOS logic here. Extract that logic into StreamCore
+and cover it with behavioral Swift tests instead.
+"""
 
 import plistlib
 from pathlib import Path
@@ -70,39 +74,6 @@ def test_dual_encoded_callback_does_not_spawn_one_main_actor_task_per_frame() ->
     assert "if mode == .dual { samplesEncoded = Int(snapshot.lastSequence) }" in source
 
 
-def test_imu_callbacks_reject_samples_queued_by_a_previous_capture() -> None:
-    """A stopped CoreMotion callback cannot enter the next capture's epoch."""
-    source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
-    start: str = source.split("func start(includeAttitude: Bool = false)", maxsplit=1)[1]
-    start = start.split("func stop()", maxsplit=1)[0]
-    stop: str = source.split("func stop()", maxsplit=1)[1]
-
-    assert "state.generation &+= 1" in start
-    assert "let generation = state.generation" in start
-    assert start.count("CaptureLifecycleGuard.isCurrent(") >= 2
-    callback_index: int = start.index("callback(")
-    lock_index: int = start.rindex("self.state.withLock", 0, callback_index)
-    assert lock_index < callback_index
-    assert "let values:" not in start
-    assert "state.active = false" in stop
-    assert "state.generation &+= 1" in stop
-
-
-def test_motion_attitude_uses_guarded_generation_and_in_flight_barrier() -> None:
-    """CoreMotion attitude cannot escape stop or a superseding capture."""
-    source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
-    motion: str = source.split("manager.startDeviceMotionUpdates", maxsplit=1)[1]
-    motion = motion.split("func stop()", maxsplit=1)[0]
-
-    assert "using: .xArbitraryZVertical" in motion
-    assert "CaptureLifecycleGuard.isCurrent(" in motion
-    assert "callbackGeneration: generation" in motion
-    callback_index: int = motion.index("callback(")
-    lock_index: int = motion.rindex("self.state.withLock", 0, callback_index)
-    assert lock_index < callback_index
-    assert "manager.stopDeviceMotionUpdates()" in source
-
-
 def test_core_motion_sources_have_a_truthful_bundle_usage_description() -> None:
     """Starting any CoreMotion service requires the app's motion disclosure."""
     source: str = Path("ios/iPhoneRerun/ImuSource.swift").read_text()
@@ -129,85 +100,6 @@ def test_video_payload_serialization_runs_outside_capture_mutex() -> None:
     assert "serializedData" not in locked
     assert submit.index("guard let accepted") < submit.index("sample.serializedData()")
     assert "captureSubmissionBarrier.stopAndWait()" in source
-
-
-def test_replacement_runtime_applies_full_depth_configuration_before_start() -> None:
-    """A reused capture source is reset from each new runtime before it can start."""
-    source: str = Path("ios/iPhoneRerun/StreamModel.swift").read_text()
-    connect: str = source.split("private func connect(host: String, port: Int) async", maxsplit=1)[1]
-    connect = connect.split("private func configureCaptureCallbacks", maxsplit=1)[0]
-    snapshot_index: int = connect.index("await runtime.appliedConfigurationSnapshot()")
-    reset_index: int = connect.index("await multiCamSource.setDepthEnabled(initialDepthEnabled)")
-    start_index: int = connect.index("await runtime.start()")
-    assert snapshot_index < reset_index < start_index
-
-
-def test_preview_handoff_is_bounded_off_queue_and_after_encoder_submission() -> None:
-    """Capture callbacks only retain a latest frame after submitting encode."""
-    for path, callback_start, callback_end in (
-        (
-            "ios/iPhoneRerun/ARKitSource.swift",
-            "func session(_ session: ARSession, didUpdate frame: ARFrame)",
-            "private static func extractDepth",
-        ),
-        (
-            "ios/iPhoneRerun/MultiCamSource.swift",
-            "func captureOutput(",
-            "func depthDataOutput(",
-        ),
-    ):
-        source = Path(path).read_text()
-        callback = source.split(callback_start, maxsplit=1)[1].split(callback_end, maxsplit=1)[0]
-        lookup = "callbacks.withLock({ $0.previewFrame })"
-        assert lookup in callback
-        assert "previewHandoff.submit(" in callback
-        assert callback.index("encoder.encode(") < callback.index("previewHandoff.submit(")
-        assert "makeSampleBuffer" not in callback
-        assert "preview(sampleBuffer)" not in callback
-        assert "CMSampleBufferGetSampleAttachmentsArray" not in callback
-
-    handoff = Path("ios/iPhoneRerun/PreviewFrameHandoff.swift").read_text()
-    assert 'label: "com.emve.iphonererun.preview-handoff' in handoff
-    assert "LatestFrameHandoff<CVPixelBuffer>" in handoff
-    assert "processor:" in handoff
-    assert "errorHandler:" in handoff
-
-    generic = Path(
-        "ios/StreamCore/Sources/StreamCore/LatestFrameHandoff.swift"
-    ).read_text()
-    assert "pending = Mutex<PendingFrame?>(nil)" in generic
-    assert "slot = frame" in generic
-    assert "guard shouldSchedule else { return }" in generic
-    assert generic.index("queue.async") < generic.index("private func drain()")
-
-
-def test_depth_preview_handoff_runs_after_stream_submit_and_off_capture_queue() -> None:
-    """Depth capture delegates submit streaming data before bounded preview work."""
-    arkit = Path("ios/iPhoneRerun/ARKitSource.swift").read_text()
-    arkit_callback = arkit.split(
-        "func session(_ session: ARSession, didUpdate frame: ARFrame)", maxsplit=1
-    )[1].split("private static func extractDepth", maxsplit=1)[0]
-    assert arkit_callback.index("$0.encodedSample") < arkit_callback.index(
-        "depthPreviewHandoff.submit("
-    )
-    assert "DepthPreviewColorizer" not in arkit_callback
-
-    multicam = Path("ios/iPhoneRerun/MultiCamSource.swift").read_text()
-    depth_callback = multicam.split("func depthDataOutput(", maxsplit=1)[1].split(
-        "private func encoder(", maxsplit=1
-    )[0]
-    assert depth_callback.index("$0.depthSample") < depth_callback.index(
-        "depthPreviewHandoff.submit("
-    )
-    assert "DepthPreviewColorizer" not in depth_callback
-
-    handoff = Path(
-        "ios/StreamCore/Sources/StreamCore/DepthPreviewSupport.swift"
-    ).read_text()
-    assert 'label: "com.emve.iphonererun.depth-preview-handoff' in handoff
-    assert "LatestFrameHandoff<PackedDepthBuffer>" in handoff
-    assert "processor: processor" in handoff
-    assert "errorHandler:" in handoff
 
 
 def test_preview_display_drops_frames_when_layer_is_not_ready() -> None:

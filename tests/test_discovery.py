@@ -18,6 +18,7 @@ from iphone_rerun.discovery import (
     elect_single_coordinator,
     enforce_single_coordinator,
 )
+from support import FakePopen
 
 
 @pytest.fixture(autouse=True)
@@ -239,26 +240,6 @@ def test_post_advertise_election_withdraws_losing_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Simultaneous empty browses converge after both owners advertise."""
-    class FakeProcess:
-        @classmethod
-        def __class_getitem__(cls, _item: object) -> type["FakeProcess"]:
-            return cls
-
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            self.returncode: int | None = None
-            self.terminated: bool = False
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-        def terminate(self) -> None:
-            self.terminated = True
-            self.returncode = -15
-
-        def wait(self, timeout: float | None = None) -> int:
-            assert timeout == 5.0
-            return self.returncode or 0
-
     browses: list[list[DiscoveredCoordinator]] = [
         [],
         [DiscoveredCoordinator(SERVICE_NAME, "studio.local", 50051, owner_id="a")],
@@ -267,7 +248,7 @@ def test_post_advertise_election_withdraws_losing_owner(
     monkeypatch.delenv("IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS", raising=False)
     monkeypatch.setattr(discovery, "browse_coordinators", lambda: browses.pop(0))
     monkeypatch.setattr(discovery, "registration_command", lambda _port, _owner="": ["fake-mdns"])
-    monkeypatch.setattr(discovery.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(discovery.subprocess, "Popen", FakePopen)
     advertiser = ServiceAdvertiser(port=59999, owner_id="b")
 
     with pytest.raises(RuntimeError, match="convergence elected"):
@@ -305,42 +286,27 @@ def test_unregister_terminates_child_spawned_during_stop(
     release_spawn: threading.Event = threading.Event()
     processes: list[Any] = []
 
-    class FakeProcess:
-        @classmethod
-        def __class_getitem__(cls, _item: object) -> type["FakeProcess"]:
-            return cls
-
+    class BlockingFakePopen(FakePopen):
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            self.exited: threading.Event = threading.Event()
-            self.terminated: bool = False
-            self.returncode: int | None = None
+            super().__init__(*_args, **_kwargs)
             processes.append(self)
             if len(processes) == 2:
                 spawn_started.set()
                 assert release_spawn.wait(timeout=1.0)
 
-        def poll(self) -> int | None:
-            return self.returncode
-
         def wait(self, timeout: float | None = None) -> int:
+            if timeout is not None:
+                assert timeout == 5.0
             assert self.exited.wait(timeout=timeout)
             if self.returncode is None:
                 self.returncode = 0
             return self.returncode
 
-        def terminate(self) -> None:
-            self.terminated = True
-            self.returncode = -15
-            self.exited.set()
-
-        def crash(self) -> None:
-            self.returncode = 1
-            self.exited.set()
 
     monkeypatch.delenv("IPHONE_RERUN_NO_ADVERTISE", raising=False)
     monkeypatch.setattr(discovery, "registration_command", lambda _port, _owner="": ["fake-mdns"])
     monkeypatch.setattr(discovery, "RESPAWN_DELAY_SECONDS", 0.0)
-    monkeypatch.setattr(discovery.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(discovery.subprocess, "Popen", BlockingFakePopen)
     monkeypatch.setattr(discovery.subprocess, "run", lambda *_args, **_kwargs: None)
     advertiser: ServiceAdvertiser = ServiceAdvertiser(port=59999)
     advertiser.register()

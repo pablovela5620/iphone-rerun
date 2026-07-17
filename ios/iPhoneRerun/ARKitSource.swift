@@ -1,10 +1,68 @@
 import ARKit
 import Foundation
+import SensorProto
 import StreamCore
 import Synchronization
 
 enum ARKitSourceError: Error {
     case unsupported
+}
+
+extension ARKitSource: CaptureSource {
+    var cameraName: String { "arkit-rgb" }
+    var videoStreamIDs: [String] { [Self.videoStreamID] }
+    var depthStreamID: String { NodeRuntimeStream.depth }
+    var includeAttitude: Bool { false }
+
+    func capabilities(imu: ImuCapabilities) -> NodeCapabilities {
+        NodeCapabilities.captureMode(
+            camera: cameraName,
+            videoStreamIDs: videoStreamIDs,
+            supportsImu: imu.available,
+            supportsMotionAttitude: imu.available && imu.attitudeAvailable,
+            supportsArkitDepth: ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth),
+            supportsLidarDepth: false
+        )
+    }
+
+    func calibrations() async -> [IphoneRerun_V1_CameraCalibration] { [] }
+
+    func configureRuntimeCallbacks(
+        submissions: CaptureRuntimeSubmissions,
+        onEncoded: @escaping @Sendable () -> Void,
+        onCounters: @escaping @Sendable (Int) -> Void,
+        onError: @escaping @Sendable (String) -> Void
+    ) {
+        onEncodedSample = { ptsNs, keyframe, config, data, metadata in
+            submissions.arkitFrame(ptsNs, keyframe, config, data, metadata)
+            onEncoded()
+        }
+        self.onCounters = onCounters
+        self.onError = onError
+    }
+
+    func clearRuntimeCallbacks() {
+        onEncodedSample = nil
+        onCounters = nil
+        onError = nil
+    }
+
+    func setPreviewTargets(
+        camera: @escaping @Sendable (CMSampleBuffer) -> Void,
+        depth: @escaping @Sendable (CMSampleBuffer) -> Void
+    ) {
+        onPreviewFrame = camera
+        onDepthPreviewFrame = depth
+    }
+
+    func clearPreviewTargets() {
+        onPreviewFrame = nil
+        onDepthPreviewFrame = nil
+    }
+
+    func samplesEncoded(from snapshot: NodeRuntimeSnapshot, currentValue: Int) -> Int {
+        currentValue
+    }
 }
 
 /// Gravity-aligned world tracking whose encoded access units retain metadata
@@ -32,10 +90,13 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var encodedCount = 0
     private var generation: UInt64 = 0
     private var depthEnabled = false
-    private let previewHandoff = PreviewFrameHandoff(labelSuffix: "arkit", logPrefix: "arkit")
-    private let depthPreviewHandoff = DepthPreviewFrameHandoff(
+    private let previewHandoff = LatestFrameHandoff<CVPixelBuffer>.cameraPreview(
         labelSuffix: "arkit",
-        errorHandler: { appLog.error("arkit: \($0)") }
+        onError: { appLog.error("arkit: preview sample creation failed: \($0)") }
+    )
+    private let depthPreviewHandoff = LatestFrameHandoff<PackedDepthBuffer>.depthPreview(
+        labelSuffix: "arkit",
+        onError: { appLog.error("arkit: depth preview sample creation failed: \($0)") }
     )
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
@@ -234,7 +295,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
             if let depth = metadata.depth,
                let preview = self.callbacks.withLock({ $0.depthPreviewFrame }) {
                 self.depthPreviewHandoff.submit(
-                    depth: PackedDepthBuffer(
+                    PackedDepthBuffer(
                         width: Int(depth.width),
                         height: Int(depth.height),
                         rowStrideBytes: Int(depth.width) * 2,
@@ -247,7 +308,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
         if let preview = callbacks.withLock({ $0.previewFrame }) {
             previewHandoff.submit(
-                imageBuffer: pixelBuffer,
+                pixelBuffer,
                 presentationTimeStamp: presentationTimeStamp,
                 target: preview
             )

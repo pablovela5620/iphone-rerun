@@ -1,8 +1,7 @@
 import Foundation
-import SensorProto
 
-/// Framework-neutral facts needed to capability-gate the LiDAR multicam leg.
-public struct MultiCamDepthCandidate: Sendable, Equatable {
+/// Framework-neutral facts needed to capability-gate the LiDAR dual-camera leg.
+public struct DualCameraDepthCandidate: Sendable, Equatable {
     public let isLidar: Bool
     public let pairedWithUltraWide: Bool
     public let width: Int
@@ -30,15 +29,7 @@ public struct MultiCamDepthCandidate: Sendable, Equatable {
     }
 }
 
-public enum MultiCamDepthSelection {
-    /// Resolves depth enablement from one runtime's complete applied configuration.
-    public static func depthEnabled(
-        in applied: IphoneRerun_V1_AppliedConfiguration,
-        streamID: String
-    ) -> Bool {
-        applied.streams.first { $0.streamID == streamID }?.enabled == true
-    }
-
+public enum DualCameraDepthPolicy {
     /// Returns whether an already-running capture needs its depth output wired.
     public static func shouldWireDepthOutput(
         depthEnabled: Bool,
@@ -50,7 +41,7 @@ public enum MultiCamDepthSelection {
     }
 
     /// LiDAR is eligible only for the exact supported-set and video/depth format contract.
-    public static func eligible(_ candidate: MultiCamDepthCandidate?) -> Bool {
+    public static func eligible(_ candidate: DualCameraDepthCandidate?) -> Bool {
         guard let candidate else { return false }
         return candidate.isLidar
             && candidate.pairedWithUltraWide

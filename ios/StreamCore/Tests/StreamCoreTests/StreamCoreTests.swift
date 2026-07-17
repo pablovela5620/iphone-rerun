@@ -194,12 +194,56 @@ import Testing
     #expect(receivedWidths.withLock { $0 } == [1, 3])
 }
 
-@Test func depthPreviewDemoGeneratorProducesValidMillimeters() {
-    let frame = DepthPreviewDemoGenerator.makeFrame(index: 17, width: 16, height: 12)
-    #expect(frame.width == 16)
-    #expect(frame.height == 12)
-    #expect(DepthPreviewNormalizer.validRange(in: frame)?.lowerBound ?? 0 > 0)
-    #expect(DepthPreviewNormalizer.validRange(in: frame)?.upperBound ?? 0 < 10_000)
+@Test func cameraPreviewFactoryProducesSampleBuffer() throws {
+    var storage: CVPixelBuffer?
+    CVPixelBufferCreate(
+        kCFAllocatorDefault, 3, 2, kCVPixelFormatType_32BGRA, nil, &storage
+    )
+    let received = DispatchSemaphore(value: 0)
+    let dimensions = Mutex<(width: Int, height: Int)?>(nil)
+    let errors = Mutex<[String]>([])
+    let handoff = LatestFrameHandoff<CVPixelBuffer>.cameraPreview(
+        labelSuffix: "camera-factory-test",
+        onError: { error in
+            errors.withLock { $0.append(String(describing: error)) }
+        }
+    )
+    handoff.submit(try #require(storage), presentationTimeStamp: .zero) { sample in
+        guard let imageBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
+        dimensions.withLock {
+            $0 = (CVPixelBufferGetWidth(imageBuffer), CVPixelBufferGetHeight(imageBuffer))
+        }
+        received.signal()
+    }
+
+    #expect(received.wait(timeout: .now() + 1) == .success)
+    #expect(dimensions.withLock { $0 }?.width == 3)
+    #expect(dimensions.withLock { $0 }?.height == 2)
+    #expect(errors.withLock { $0 }.isEmpty)
+}
+
+@Test func depthPreviewFactoryProducesSampleBuffer() {
+    let received = DispatchSemaphore(value: 0)
+    let dimensions = Mutex<(width: Int, height: Int)?>(nil)
+    let errors = Mutex<[String]>([])
+    let handoff = LatestFrameHandoff<PackedDepthBuffer>.depthPreview(
+        labelSuffix: "depth-factory-test",
+        onError: { error in
+            errors.withLock { $0.append(String(describing: error)) }
+        }
+    )
+    handoff.submit(packedDepth([500, 1_000], width: 2), presentationTimeStamp: .zero) { sample in
+        guard let imageBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
+        dimensions.withLock {
+            $0 = (CVPixelBufferGetWidth(imageBuffer), CVPixelBufferGetHeight(imageBuffer))
+        }
+        received.signal()
+    }
+
+    #expect(received.wait(timeout: .now() + 1) == .success)
+    #expect(dimensions.withLock { $0 }?.width == 2)
+    #expect(dimensions.withLock { $0 }?.height == 1)
+    #expect(errors.withLock { $0 }.isEmpty)
 }
 
 private func packedDepth(_ values: [UInt16], width: Int? = nil) -> PackedDepthBuffer {
@@ -333,41 +377,41 @@ private func packedDepth(_ values: [UInt16], width: Int? = nil) -> PackedDepthBu
 }
 
 @Test func lidarMulticamSelectionRequiresPairingAndDepthFormat() {
-    let eligible = MultiCamDepthCandidate(
+    let eligible = DualCameraDepthCandidate(
         isLidar: true, pairedWithUltraWide: true, width: 1280, height: 720,
         supports30FPS: true, isMultiCamSupported: true,
         depthFloat16PixelCounts: [256 * 192, 320 * 240]
     )
-    #expect(MultiCamDepthSelection.eligible(eligible))
-    #expect(!MultiCamDepthSelection.eligible(MultiCamDepthCandidate(
+    #expect(DualCameraDepthPolicy.eligible(eligible))
+    #expect(!DualCameraDepthPolicy.eligible(DualCameraDepthCandidate(
         isLidar: true, pairedWithUltraWide: false, width: 1280, height: 720,
         supports30FPS: true, isMultiCamSupported: true,
         depthFloat16PixelCounts: [256 * 192]
     )))
-    #expect(!MultiCamDepthSelection.eligible(MultiCamDepthCandidate(
+    #expect(!DualCameraDepthPolicy.eligible(DualCameraDepthCandidate(
         isLidar: true, pairedWithUltraWide: true, width: 1280, height: 720,
         supports30FPS: true, isMultiCamSupported: true,
         depthFloat16PixelCounts: []
     )))
-    #expect(MultiCamDepthSelection.largestDepthFormatIndex(
+    #expect(DualCameraDepthPolicy.largestDepthFormatIndex(
         pixelCounts: eligible.depthFloat16PixelCounts
     ) == 1)
 }
 
 @Test func depthOutputWiringIsRequestedOnlyForEligibleRunningCapture() {
-    #expect(MultiCamDepthSelection.shouldWireDepthOutput(
+    #expect(DualCameraDepthPolicy.shouldWireDepthOutput(
         depthEnabled: true, sessionRunning: true, lidarActive: true, hasDepthOutput: false
     ))
-    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+    #expect(!DualCameraDepthPolicy.shouldWireDepthOutput(
         depthEnabled: false, sessionRunning: true, lidarActive: true, hasDepthOutput: false
     ))
-    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+    #expect(!DualCameraDepthPolicy.shouldWireDepthOutput(
         depthEnabled: true, sessionRunning: false, lidarActive: true, hasDepthOutput: false
     ))
-    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+    #expect(!DualCameraDepthPolicy.shouldWireDepthOutput(
         depthEnabled: true, sessionRunning: true, lidarActive: false, hasDepthOutput: false
     ))
-    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+    #expect(!DualCameraDepthPolicy.shouldWireDepthOutput(
         depthEnabled: true, sessionRunning: true, lidarActive: true, hasDepthOutput: true
     ))
 }
@@ -382,27 +426,18 @@ private func packedDepth(_ values: [UInt16], width: Int? = nil) -> PackedDepthBu
     firstDual.streams[firstDual.streams.firstIndex {
         $0.streamID == NodeRuntimeStream.depthLidar
     }!].enabled = true
-    #expect(MultiCamDepthSelection.depthEnabled(
-        in: firstDual,
-        streamID: NodeRuntimeStream.depthLidar
-    ))
+    #expect(firstDual.streamEnabled(NodeRuntimeStream.depthLidar))
 
     let arkit = NodeCapabilities(streams: [
         NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
         NodeStreamCapability(streamID: NodeRuntimeStream.depth, supported: true),
     ]).initialAppliedConfiguration()
-    #expect(!MultiCamDepthSelection.depthEnabled(
-        in: arkit,
-        streamID: NodeRuntimeStream.depth
-    ))
+    #expect(!arkit.streamEnabled(NodeRuntimeStream.depth))
 
     let replacementDual = dualCapabilities.initialAppliedConfiguration()
-    let replacementDepthEnabled = MultiCamDepthSelection.depthEnabled(
-        in: replacementDual,
-        streamID: NodeRuntimeStream.depthLidar
-    )
+    let replacementDepthEnabled = replacementDual.streamEnabled(NodeRuntimeStream.depthLidar)
     #expect(!replacementDepthEnabled)
-    #expect(!MultiCamDepthSelection.shouldWireDepthOutput(
+    #expect(!DualCameraDepthPolicy.shouldWireDepthOutput(
         depthEnabled: replacementDepthEnabled,
         sessionRunning: false,
         lidarActive: true,

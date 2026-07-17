@@ -118,7 +118,7 @@ final class PreviewPairContainerView: UIView {
 
 /// Serializes every interaction with AVSampleBufferVideoRenderer. The mutex
 /// invalidates stale generations before queued renderer work can run.
-final class PreviewRendererExecutor: @unchecked Sendable {
+final class PreviewRendererExecutor: PreviewRenderTarget, @unchecked Sendable {
     private struct SendableSampleBuffer: @unchecked Sendable {
         let value: CMSampleBuffer
     }
@@ -215,40 +215,28 @@ struct CameraPreviewView: UIViewRepresentable {
         let view = PreviewPairContainerView()
         let cameraExecutor = PreviewRendererExecutor(
             displayLayer: view.cameraPreview.displayView.displayLayer,
-            didDisplayFirstFrame: { [weak previewPane = model.previewPane] generation in
-                previewPane?.didDisplayFirstFrame(generation: generation)
+            didDisplayFirstFrame: { [weak channel = model.cameraPreviewChannel] generation in
+                channel?.didDisplayFirstFrame(generation: generation)
             },
-            didFlush: { [weak previewPane = model.previewPane] generation in
-                previewPane?.didFlush(generation: generation)
+            didFlush: { [weak channel = model.cameraPreviewChannel] generation in
+                channel?.didFlush(generation: generation)
             }
         )
         let depthExecutor = PreviewRendererExecutor(
             displayLayer: view.depthPreview.displayView.displayLayer,
-            didDisplayFirstFrame: { [weak depthPreviewPane = model.depthPreviewPane] generation in
-                depthPreviewPane?.didDisplayFirstFrame(generation: generation)
+            didDisplayFirstFrame: { [weak channel = model.depthPreviewChannel] generation in
+                channel?.didDisplayFirstFrame(generation: generation)
             },
-            didFlush: { [weak depthPreviewPane = model.depthPreviewPane] generation in
-                depthPreviewPane?.didFlush(generation: generation)
+            didFlush: { [weak channel = model.depthPreviewChannel] generation in
+                channel?.didFlush(generation: generation)
             }
         )
         context.coordinator.cameraExecutor = cameraExecutor
         context.coordinator.depthExecutor = depthExecutor
         context.coordinator.model = model
         context.coordinator.installationToken = model.installPreviewTargets(
-            camera: PreviewRenderTargets(
-                activate: { generation in cameraExecutor.activate(generation: generation) },
-                enqueue: { sampleBuffer, generation in
-                    cameraExecutor.enqueue(sampleBuffer, generation: generation)
-                },
-                flush: { generation in cameraExecutor.flush(invalidatedBy: generation) }
-            ),
-            depth: PreviewRenderTargets(
-                activate: { generation in depthExecutor.activate(generation: generation) },
-                enqueue: { sampleBuffer, generation in
-                    depthExecutor.enqueue(sampleBuffer, generation: generation)
-                },
-                flush: { generation in depthExecutor.flush(invalidatedBy: generation) }
-            )
+            camera: cameraExecutor,
+            depth: depthExecutor
         )
         view.setDepthVisible(showsDepth)
         return view

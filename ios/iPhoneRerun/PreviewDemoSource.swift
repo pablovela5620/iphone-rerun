@@ -22,7 +22,10 @@ final class PreviewDemoSource: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var handler: (@Sendable (CMSampleBuffer) -> Void)?
     private var depthHandler: (@Sendable (CMSampleBuffer) -> Void)?
-    private let depthHandoff = DepthPreviewFrameHandoff(labelSuffix: "demo")
+    private let depthHandoff = LatestFrameHandoff<PackedDepthBuffer>.depthPreview(
+        labelSuffix: "demo",
+        onError: { appLog.error("preview demo: depth sample creation failed: \($0)") }
+    )
 
     func start(
         enqueue: @escaping @Sendable (CMSampleBuffer) -> Void,
@@ -51,7 +54,7 @@ final class PreviewDemoSource: @unchecked Sendable {
                 self.handler?(sample)
                 if let depthHandler = self.depthHandler {
                     self.depthHandoff.submit(
-                        depth: DepthPreviewDemoGenerator.makeFrame(index: frameIndex),
+                        DepthPreviewDemoGenerator.makeFrame(index: frameIndex),
                         presentationTimeStamp: CMTime(
                             value: CMTimeValue(frameIndex),
                             timescale: 30

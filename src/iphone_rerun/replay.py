@@ -23,9 +23,7 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
-    ARKIT_CAMERA,
-    DUAL_CAMERA,
-    ULTRAWIDE_CAMERA,
+    CameraMode,
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
@@ -45,7 +43,7 @@ class _NullBinarySink:
 class ReplayLogger(Protocol):
     """Existing VideoLogger event mapping consumed by authoritative replay."""
 
-    def log_video(self, event: VideoSampleEvent, *, camera: str) -> None: ...
+    def log_video(self, event: VideoSampleEvent, *, camera: CameraMode) -> None: ...
     def log_pose(self, event: PoseSampleEvent) -> None: ...
     def log_imu(self, event: ImuSampleEvent) -> None: ...
     def log_depth(
@@ -78,10 +76,14 @@ def _log_event(
 ) -> None:
     """Feed one master event through the same domain logger mapping as live."""
     if isinstance(event, VideoSampleEvent):
-        camera: str = (
-            ARKIT_CAMERA
+        camera: CameraMode = (
+            CameraMode.ARKIT
             if _capture_key(event) in poses_by_key
-            else DUAL_CAMERA if _epoch_key(event) in dual_epochs else ULTRAWIDE_CAMERA
+            else (
+                CameraMode.DUAL
+                if _epoch_key(event) in dual_epochs
+                else CameraMode.ULTRAWIDE
+            )
         )
         logger.log_video(event, camera=camera)
     elif isinstance(event, PoseSampleEvent):

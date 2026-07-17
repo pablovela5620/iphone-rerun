@@ -1,13 +1,24 @@
 """Logical stream identifiers shared by coordinator-side Python code."""
 
+from enum import StrEnum
 from typing import Final
 
 VIDEO_ULTRAWIDE: Final[str] = "video/ultrawide"
 VIDEO_WIDE: Final[str] = "video/wide"
+
+
+class CameraMode(StrEnum):
+    """Capture modes shared across the coordinator and iPhone wire protocol."""
+
+    ARKIT = "arkit-rgb"
+    DUAL = "rear-dual"
+    ULTRAWIDE = "rear-ultra-wide"
+
+
 # Cross-language capture-mode contract with Swift CaptureMode.cameraName.
-ARKIT_CAMERA: Final[str] = "arkit-rgb"
-DUAL_CAMERA: Final[str] = "rear-dual"
-ULTRAWIDE_CAMERA: Final[str] = "rear-ultra-wide"
+ARKIT_CAMERA: Final[str] = CameraMode.ARKIT
+DUAL_CAMERA: Final[str] = CameraMode.DUAL
+ULTRAWIDE_CAMERA: Final[str] = CameraMode.ULTRAWIDE
 POSE_ARKIT: Final[str] = "pose/arkit"
 POSE_MOTION: Final[str] = "pose/motion"
 IMU_MOTION: Final[str] = "imu/motion"

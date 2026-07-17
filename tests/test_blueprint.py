@@ -4,18 +4,18 @@ import pytest
 import rerun.blueprint as rrb
 
 from iphone_rerun.blueprint import make_node_blueprint
-from iphone_rerun.streams import dual_rig_entity
+from iphone_rerun.streams import CameraMode, dual_rig_entity
 
 
 @pytest.mark.parametrize(
     ("camera", "transform_entity"),
     [
-        ("rear-dual", dual_rig_entity("phone")),
-        ("arkit-rgb", "phone/world/camera"),
+        (CameraMode.DUAL, dual_rig_entity("phone")),
+        (CameraMode.ARKIT, "phone/world/camera"),
     ],
 )
 def test_pose_transform_is_strict_descendant_of_spatial_view_origin(
-    camera: str,
+    camera: CameraMode,
     transform_entity: str,
 ) -> None:
     """A spatial view contains, rather than originates at, its pose transform."""
@@ -27,7 +27,7 @@ def test_pose_transform_is_strict_descendant_of_spatial_view_origin(
 
 def test_dual_camera_blueprint_places_two_camera_views_over_imu() -> None:
     """Dual mode exposes its rig and two cameras above both IMU plots."""
-    blueprint: rrb.Blueprint = make_node_blueprint("phone", "rear-dual")
+    blueprint: rrb.Blueprint = make_node_blueprint("phone", CameraMode.DUAL)
     root = blueprint.root_container
     top = root.contents[0]
     bottom = root.contents[1]
@@ -47,8 +47,8 @@ def test_dual_camera_blueprint_places_two_camera_views_over_imu() -> None:
 
 def test_dual_camera_blueprint_adds_depth_only_when_seen() -> None:
     """Dual LiDAR upgrades the layout without an empty non-LiDAR pane."""
-    without_depth = make_node_blueprint("phone", "rear-dual")
-    with_depth = make_node_blueprint("phone", "rear-dual", has_depth=True)
+    without_depth = make_node_blueprint("phone", CameraMode.DUAL)
+    with_depth = make_node_blueprint("phone", CameraMode.DUAL, has_depth=True)
 
     assert [view.name for view in without_depth.root_container.contents[0].contents] == [
         "rig", "wide", "ultrawide"
@@ -63,7 +63,7 @@ def test_dual_camera_blueprint_adds_depth_only_when_seen() -> None:
 
 def test_arkit_blueprint_uses_lowres_depth_camera() -> None:
     """ARKit depth and confidence views originate at the scaled pinhole."""
-    blueprint: rrb.Blueprint = make_node_blueprint("phone", "arkit-rgb")
+    blueprint: rrb.Blueprint = make_node_blueprint("phone", CameraMode.ARKIT)
     top = blueprint.root_container.contents[0]
     depth_column = top.contents[2]
 

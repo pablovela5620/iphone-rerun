@@ -23,6 +23,7 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
+    CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
     IMU_MOTION,
@@ -228,7 +229,7 @@ def test_queued_video_uses_camera_captured_at_admission() -> None:
         admission_camera=ARKIT_CAMERA, control_generation=1,
         keyframe=True, codec_config_id=1, payload=b"frame", send_timestamp_ns=2,
     )
-    runtime.server.camera = "ultrawide"
+    runtime.server.camera = CameraMode.ULTRAWIDE
 
     runtime._log_event(LoggingEnvelope(sample, sample.admission_camera, 1, 0))
 

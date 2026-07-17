@@ -42,6 +42,7 @@ from iphone_rerun.samples import (
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
 from iphone_rerun.streams import (
     ARKIT_CAMERA,
+    CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
     DEPTH_LIDAR,
@@ -303,7 +304,8 @@ class CoordinatorRuntime:
                 return False
             try:
                 try:
-                    recording_id: str = self.logger.rotate_recording(camera_mode)
+                    mode: CameraMode = CameraMode(camera_mode)
+                    recording_id: str = self.logger.rotate_recording(mode)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
                     return False
@@ -391,11 +393,11 @@ class CoordinatorRuntime:
     def _log_current_event(self, envelope: LoggingEnvelope) -> None:
         """Map one event known to belong to the active viewer recording."""
         event: RerunLogEvent = envelope.event
-        camera: str = envelope.camera
         if isinstance(event, CalibrationEvent):
             if self._is_current_logging_generation(envelope):
                 self.logger.on_calibration(event)
             return
+        camera: CameraMode = CameraMode(envelope.camera)
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
             if self._is_current_logging_generation(envelope):

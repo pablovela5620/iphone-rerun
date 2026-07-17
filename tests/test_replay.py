@@ -16,6 +16,7 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
+from iphone_rerun.streams import CameraMode
 from iphone_rerun.v1 import calibration_pb2, common_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 
@@ -25,7 +26,7 @@ class CountingLogger:
     def __init__(self) -> None:
         self.events: list[Any] = []
 
-    def log_video(self, event: VideoSampleEvent, *, camera: str) -> None:
+    def log_video(self, event: VideoSampleEvent, *, camera: CameraMode) -> None:
         self.events.append((event, camera))
 
     def log_pose(self, event: PoseSampleEvent) -> None:

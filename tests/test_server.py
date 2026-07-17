@@ -23,6 +23,7 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
+    CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
     DEPTH_LIDAR,
@@ -1769,7 +1770,7 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
             hello=control_pb2.NodeHello(
                 protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="new-phone",
-                camera="ultrawide",
+                camera=CameraMode.ULTRAWIDE,
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
                         capability_pb2.StreamCapability(

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 import math
 from threading import Condition, Lock
 from time import monotonic
-from typing import Any, Final, Protocol, Self, TypeAlias, runtime_checkable
+from typing import Any, Final, Protocol, Self, TypeAlias, assert_never, runtime_checkable
 from uuid import uuid4
 
 import numpy as np
@@ -24,11 +24,9 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
-    ARKIT_CAMERA,
+    CameraMode,
     DEPTH_LIDAR,
-    DUAL_CAMERA,
     POSE_MOTION,
-    VIDEO_WIDE,
     arkit_pinhole_entity,
     arkit_pinhole_lowres_entity,
     dual_camera_entity,
@@ -120,14 +118,17 @@ def _motion_rig_quaternion(
     )
 
 
-def _mode_application_id(application_id: str, camera_mode: str | None) -> str:
+def _mode_application_id(application_id: str, camera_mode: CameraMode | None) -> str:
     """Return the stable viewer application identifier for a capture mode."""
-    suffix_by_mode: dict[str, str] = {
-        ARKIT_CAMERA: "arkit",
-        DUAL_CAMERA: "dual",
-    }
-    suffix: str | None = suffix_by_mode.get(camera_mode or "")
-    return application_id if suffix is None else f"{application_id}-{suffix}"
+    match camera_mode:
+        case CameraMode.ARKIT:
+            return f"{application_id}-arkit"
+        case CameraMode.DUAL:
+            return f"{application_id}-dual"
+        case CameraMode.ULTRAWIDE | None:
+            return application_id
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 def _calibration_key(pinhole: Pinhole) -> CalibrationKey:
@@ -393,9 +394,9 @@ class VideoLogger:
     """Latest dual-rig attitude replay state, isolated by node."""
     _motion_coordinates_logged: bool = False
     """Whether the global dual rig root coordinate system was logged."""
-    _mode_by_node: dict[str, tuple[str, int, str]] = field(default_factory=dict)
+    _mode_by_node: dict[str, tuple[str, int, CameraMode]] = field(default_factory=dict)
     """Latest session, epoch, and camera mode observed for each node."""
-    _blueprint_camera_by_node: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    _blueprint_camera_by_node: dict[str, tuple[CameraMode, bool]] = field(default_factory=dict)
     """Camera mode and depth-presence layout last sent for each node."""
     _latest_time_seconds_by_node: dict[str, float] = field(default_factory=dict)
     """Latest normalized logged time for each node."""
@@ -447,7 +448,7 @@ class VideoLogger:
         with self._lock:
             return self._recording_id
 
-    def rotate_recording(self, camera_mode: str | None = None) -> str:
+    def rotate_recording(self, camera_mode: CameraMode | None = None) -> str:
         """Start a fresh viewer recording while preserving unread old bytes."""
         with self._lock:
             old_tail: bytes | None = self.stream.read(flush_timeout_sec=2.0)
@@ -491,19 +492,21 @@ class VideoLogger:
         Args:
             sample: Ingest sample containing Annex-B H.264 bytes.
         """
-        self.log_video(sample, camera="ultrawide")
+        self.log_video(sample, camera=CameraMode.ULTRAWIDE)
 
-    def log_video(self, sample: VideoSampleEvent, *, camera: str) -> None:
+    def log_video(self, sample: VideoSampleEvent, *, camera: CameraMode) -> None:
         """Log one video sample immediately to its node-and-mode entity."""
         stream_camera: str = sample.stream_id.removeprefix("video/")
         # Video logs one level BELOW the camera entity so the calibration
         # Pinhole is an ancestor — required for the 3D rig view to project
         # the image plane (mirrors ARKitScenes' cam/pinhole/video).
-        entity_path: str = (
-            f"{arkit_pinhole_entity(sample.node_id)}/video"
-            if camera == "arkit-rgb"
-            else dual_video_entity(sample.node_id, stream_camera)
-        )
+        match camera:
+            case CameraMode.ARKIT:
+                entity_path: str = f"{arkit_pinhole_entity(sample.node_id)}/video"
+            case CameraMode.DUAL | CameraMode.ULTRAWIDE:
+                entity_path = dual_video_entity(sample.node_id, stream_camera)
+            case _ as unreachable:
+                assert_never(unreachable)
         with self._lock:
             relative_seconds: float = self._set_time(sample)
             calibration_key: tuple[str, str, int, str] = (
@@ -547,7 +550,7 @@ class VideoLogger:
                     self._set_time(sample)
                     self._ensure_dual_lowres_pinhole(sample)
                 return
-            mode: tuple[str, int, str] | None = self._mode_by_node.get(calibration.node_id)
+            mode: tuple[str, int, CameraMode] | None = self._mode_by_node.get(calibration.node_id)
             if (
                 mode is not None
                 and mode[:2] == (calibration.session_id, calibration.stream_epoch)
@@ -601,10 +604,10 @@ class VideoLogger:
         with self._lock:
             self._set_time(sample)
             if sample.stream_id == POSE_MOTION:
-                self._record_mode(sample, DUAL_CAMERA)
+                self._record_mode(sample, CameraMode.DUAL)
                 self._log_motion_pose(sample)
             else:
-                self._record_mode(sample, "arkit-rgb")
+                self._record_mode(sample, CameraMode.ARKIT)
                 self._log_pose(sample)
 
     def log_imu(self, sample: ImuSampleEvent) -> None:
@@ -688,10 +691,10 @@ class VideoLogger:
 
     def _upgrade_dual_depth_blueprint(self, node_id: str) -> None:
         """Expose the LiDAR pane as soon as one admitted depth sample arrives."""
-        layout: tuple[str, bool] = (DUAL_CAMERA, True)
+        layout: tuple[CameraMode, bool] = (CameraMode.DUAL, True)
         if self._blueprint_camera_by_node.get(node_id) != layout:
             self.recording.send_blueprint(
-                make_node_blueprint(node_id, DUAL_CAMERA, has_depth=True)
+                make_node_blueprint(node_id, CameraMode.DUAL, has_depth=True)
             )
             self._blueprint_camera_by_node[node_id] = layout
 
@@ -750,7 +753,11 @@ class VideoLogger:
         if frame.video is not None:
             self.log_video(
                 frame.video,
-                camera="arkit-rgb" if frame.pose is not None else "ultrawide",
+                camera=(
+                    CameraMode.ARKIT
+                    if frame.pose is not None
+                    else CameraMode.ULTRAWIDE
+                ),
             )
 
     def _set_time(
@@ -772,28 +779,31 @@ class VideoLogger:
     def _record_mode(
         self,
         sample: VideoSampleEvent | PoseSampleEvent,
-        camera: str,
+        camera: CameraMode,
     ) -> None:
         """Track node mode and discard snapshots invalidated by transitions."""
-        previous: tuple[str, int, str] | None = self._mode_by_node.get(sample.node_id)
-        if camera == DUAL_CAMERA:
-            self._replay_by_node.pop(sample.node_id, None)
-            if previous is not None and previous[:2] != (
-                sample.session_id,
-                sample.stream_epoch,
-            ):
-                self._motion_replay_by_node.pop(sample.node_id, None)
-        else:
-            self._motion_replay_by_node.pop(sample.node_id, None)
-            if previous is not None and previous[:2] != (
-                sample.session_id,
-                sample.stream_epoch,
-            ):
+        previous: tuple[str, int, CameraMode] | None = self._mode_by_node.get(sample.node_id)
+        match camera:
+            case CameraMode.DUAL:
                 self._replay_by_node.pop(sample.node_id, None)
+                if previous is not None and previous[:2] != (
+                    sample.session_id,
+                    sample.stream_epoch,
+                ):
+                    self._motion_replay_by_node.pop(sample.node_id, None)
+            case CameraMode.ARKIT | CameraMode.ULTRAWIDE:
+                self._motion_replay_by_node.pop(sample.node_id, None)
+                if previous is not None and previous[:2] != (
+                    sample.session_id,
+                    sample.stream_epoch,
+                ):
+                    self._replay_by_node.pop(sample.node_id, None)
+            case _ as unreachable:
+                assert_never(unreachable)
         self._mode_by_node[sample.node_id] = (sample.session_id, sample.stream_epoch, camera)
-        existing: tuple[str, bool] | None = self._blueprint_camera_by_node.get(sample.node_id)
+        existing: tuple[CameraMode, bool] | None = self._blueprint_camera_by_node.get(sample.node_id)
         has_depth: bool = existing[1] if existing is not None and existing[0] == camera else False
-        layout: tuple[str, bool] = (camera, has_depth)
+        layout: tuple[CameraMode, bool] = (camera, has_depth)
         if self._blueprint_camera_by_node.get(sample.node_id) != layout:
             self.recording.send_blueprint(
                 make_node_blueprint(sample.node_id, camera, has_depth=has_depth)
@@ -1018,7 +1028,7 @@ class VideoLogger:
             # Blueprints ride the stream, so late-joining viewers need the
             # layout resent alongside the static state.
             for node_id, layout in sorted(self._blueprint_camera_by_node.items()):
-                camera: str = layout[0]
+                camera: CameraMode = layout[0]
                 has_depth: bool = layout[1]
                 self.recording.send_blueprint(
                     make_node_blueprint(node_id, camera, has_depth=has_depth)
@@ -1070,7 +1080,7 @@ class VideoLogger:
             for calibration in self._calibrations_by_stream.values():
                 if not calibration.stream_id.startswith("video/"):
                     continue
-                mode: tuple[str, int, str] | None = self._mode_by_node.get(calibration.node_id)
+                mode: tuple[str, int, CameraMode] | None = self._mode_by_node.get(calibration.node_id)
                 if mode is not None and mode[:2] == (
                     calibration.session_id,
                     calibration.stream_epoch,

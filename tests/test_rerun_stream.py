@@ -5,8 +5,9 @@ import json
 import math
 from pathlib import Path
 from threading import Lock
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
+from beartype.roar import BeartypeCallHintParamViolation
 import pytest
 import rerun as rr
 
@@ -28,6 +29,7 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
+    CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
     DEPTH_LIDAR,
@@ -576,7 +578,7 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
 
     logger.log_pose(motion)
     assert "synthetic-cam" in logger._motion_replay_by_node
-    logger.log_video(fallback_video, camera="rear-ultra-wide")
+    logger.log_video(fallback_video, camera=CameraMode.ULTRAWIDE)
     assert "synthetic-cam" not in logger._motion_replay_by_node
 
     logger.log_pose(replace(
@@ -619,7 +621,7 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
     )
     logger.log_video(
         event(encoded[0], epoch=1, timestamp_ns=10_000_000_000),
-        camera="rear-dual",
+        camera=CameraMode.DUAL,
     )
 
     ultrawide_logs: list[tuple[Any, bool]] = [
@@ -761,7 +763,7 @@ def test_dual_lidar_replay_resends_lowres_pinhole_and_depth_layout() -> None:
         encoded[0], epoch=1, timestamp_ns=10_000_000_000
     )
     wide_sample = replace(wide_sample, stream_id=VIDEO_WIDE)
-    logger.log_video(wide_sample, camera="rear-dual")
+    logger.log_video(wide_sample, camera=CameraMode.DUAL)
     logger.log_depth(depth_event(stream_id=DEPTH_LIDAR), associated_with_pose=False)
     recording.logs.clear()
     recording.blueprints.clear()
@@ -819,9 +821,9 @@ def test_dropped_pose_never_delays_or_reroutes_arkit_video() -> None:
     first: VideoSampleEvent = event(encoded[0], epoch=1, timestamp_ns=10_000_000_000)
     second: VideoSampleEvent = event(encoded[1], epoch=1, timestamp_ns=10_500_000_000)
 
-    logger.log_video(first, camera="arkit-rgb")
+    logger.log_video(first, camera=CameraMode.ARKIT)
     logger.log_pose(pose_event(capture_id=2, timestamp_ns=10_500_000_000))
-    logger.log_video(second, camera="arkit-rgb")
+    logger.log_video(second, camera=CameraMode.ARKIT)
 
     video_paths: list[str] = [
         path
@@ -873,7 +875,7 @@ def test_ultrawide_mode_clears_stale_arkit_replay() -> None:
     )
     logger.log_video(
         event(encoded[0], epoch=2, timestamp_ns=11_000_000_000),
-        camera="rear-ultra-wide",
+        camera=CameraMode.ULTRAWIDE,
     )
     recording.logs.clear()
     recording.times.clear()
@@ -953,10 +955,12 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
     logger.drain()
     logger.log_video(
         event(encoded[0], epoch=1, timestamp_ns=10_000_000_000),
-        camera="ultrawide",
+        camera=CameraMode.ULTRAWIDE,
     )
     original_recording_id: str = logger.recording_id
-    assert logger._blueprint_camera_by_node == {"synthetic-cam": ("ultrawide", False)}
+    assert logger._blueprint_camera_by_node == {
+        "synthetic-cam": (CameraMode.ULTRAWIDE, False)
+    }
 
     rotated_recording_id: str = logger.rotate_recording()
 
@@ -967,26 +971,34 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
 
     logger.log_video(
         event(encoded[1], epoch=1, timestamp_ns=10_500_000_000),
-        camera="ultrawide",
+        camera=CameraMode.ULTRAWIDE,
     )
-    assert logger._blueprint_camera_by_node == {"synthetic-cam": ("ultrawide", False)}
+    assert logger._blueprint_camera_by_node == {
+        "synthetic-cam": (CameraMode.ULTRAWIDE, False)
+    }
     assert logger.drain()
 
 
-def test_mode_application_id_maps_capture_mode_with_base_fallback() -> None:
-    """Application layouts are stable per capture mode with a base fallback."""
-    assert _mode_application_id("iphone-rerun", "arkit-rgb") == "iphone-rerun-arkit"
-    assert _mode_application_id("iphone-rerun", "rear-dual") == "iphone-rerun-dual"
-    assert _mode_application_id("iphone-rerun", "unknown") == "iphone-rerun"
+def test_mode_application_id_maps_every_capture_mode() -> None:
+    """Application layouts are stable for every admitted capture mode."""
+    assert _mode_application_id("iphone-rerun", CameraMode.ARKIT) == "iphone-rerun-arkit"
+    assert _mode_application_id("iphone-rerun", CameraMode.DUAL) == "iphone-rerun-dual"
+    assert _mode_application_id("iphone-rerun", CameraMode.ULTRAWIDE) == "iphone-rerun"
     assert _mode_application_id("iphone-rerun", None) == "iphone-rerun"
+
+
+def test_mode_application_id_rejects_unknown_mode() -> None:
+    """An unknown mode cannot silently reuse the base application id."""
+    with pytest.raises((AssertionError, BeartypeCallHintParamViolation)):
+        _mode_application_id("iphone-rerun", cast(CameraMode, "unknown"))
 
 
 def test_rotations_in_same_mode_share_application_id_with_fresh_recording_ids() -> None:
     """Same-mode captures reuse layout scope while retaining recording identity."""
     logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-test")
-    first_recording_id: str = logger.rotate_recording("rear-dual")
+    first_recording_id: str = logger.rotate_recording(CameraMode.DUAL)
     first_application_id: str = logger.recording.get_application_id()
-    second_recording_id: str = logger.rotate_recording("rear-dual")
+    second_recording_id: str = logger.rotate_recording(CameraMode.DUAL)
 
     assert first_application_id == "iphone-rerun-test-dual"
     assert logger.recording.get_application_id() == first_application_id
@@ -1013,10 +1025,10 @@ def test_node_blueprint_sent_once_per_camera_mode_not_per_epoch() -> None:
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=2, duration_seconds=1.5,
     )
-    logger.log_video(event(samples[0], epoch=1, timestamp_ns=1_000_000_000), camera="arkit-rgb")
-    logger.log_video(event(samples[1], epoch=2, timestamp_ns=2_000_000_000), camera="arkit-rgb")
+    logger.log_video(event(samples[0], epoch=1, timestamp_ns=1_000_000_000), camera=CameraMode.ARKIT)
+    logger.log_video(event(samples[1], epoch=2, timestamp_ns=2_000_000_000), camera=CameraMode.ARKIT)
     assert len(recording.blueprints) == 1
-    logger.log_video(event(samples[2], epoch=3, timestamp_ns=3_000_000_000), camera="ultrawide")
+    logger.log_video(event(samples[2], epoch=3, timestamp_ns=3_000_000_000), camera=CameraMode.ULTRAWIDE)
     assert len(recording.blueprints) == 2
     # A late-joining viewer replays static state and must get the layout too.
     logger.replay_static_state()

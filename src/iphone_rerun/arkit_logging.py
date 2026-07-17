@@ -1,0 +1,202 @@
+"""ARKit world, trajectory, depth geometry, and replay logging."""
+
+from collections import deque
+from dataclasses import dataclass, field, replace
+from typing import Any, Final, TypeAlias
+
+import numpy as np
+import rerun as rr
+
+from iphone_rerun.camera_geometry import (
+    CalibrationKey,
+    LowresCalibrationKey,
+    Pinhole,
+    calibration_key,
+    ensure_lowres_pinhole,
+    pinhole_archetype,
+)
+from iphone_rerun.samples import ConfidenceSampleEvent, DepthSampleEvent, PoseSampleEvent
+from iphone_rerun.streams import arkit_pinhole_entity, arkit_pinhole_lowres_entity
+
+TRAJECTORY_LOG_STRIDE: Final[int] = 6
+WorldKey: TypeAlias = tuple[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaySnapshot:
+    """Complete late-join ARKit state for one node and epoch."""
+
+    epoch: int
+    """Capture epoch owning the node-local ARKit world."""
+    time_seconds: float
+    """Latest logged node time at which the snapshot must be replayed."""
+    translation: tuple[float, float, float]
+    """Latest camera translation in the node-local world."""
+    quaternion_xyzw: tuple[float, float, float, float]
+    """Latest camera rotation in xyzw order."""
+    pinhole: Pinhole
+    """Latest exact camera pinhole."""
+    lowres_pinhole: Pinhole | None
+    """Latest depth-resolution camera pinhole."""
+    trajectory: tuple[tuple[float, float, float], ...]
+    """Current bounded camera trajectory strip."""
+
+
+@dataclass(slots=True)
+class ArkitNodeLogger:
+    """Own all per-recording ARKit state.
+
+    The facade invokes every method while holding its single recording lock.
+    """
+
+    recording: Any
+    """Recording receiving ARKit archetypes."""
+    trajectory_capacity: int
+    """Maximum positions retained per node-local world."""
+    _world_logged_by_node: set[str] = field(default_factory=set)
+    """Nodes whose static Y-up coordinates were logged."""
+    _last_calibration_by_world: dict[WorldKey, CalibrationKey] = field(default_factory=dict)
+    """Last full-resolution calibration per world."""
+    _last_lowres_calibration_by_world: dict[WorldKey, LowresCalibrationKey] = field(default_factory=dict)
+    """Last depth-resolution calibration per world."""
+    _trajectory_by_world: dict[WorldKey, deque[tuple[float, float, float]]] = field(default_factory=dict)
+    """Bounded camera positions per world."""
+    _trajectory_pose_count_by_world: dict[WorldKey, int] = field(default_factory=dict)
+    """Pose count controlling trajectory log cadence."""
+    replay_by_node: dict[str, ReplaySnapshot] = field(default_factory=dict)
+    """Complete current replay state per node."""
+    _confidence_annotations_logged: set[str] = field(default_factory=set)
+    """Confidence paths with static annotations already logged."""
+
+    def __post_init__(self) -> None:
+        """Validate capacity."""
+        if self.trajectory_capacity <= 0:
+            raise ValueError("trajectory_capacity must be positive")
+
+    def reset(self, recording: Any) -> None:
+        """Reset recording-scoped state and switch the recording sink."""
+        self.recording = recording
+        self._world_logged_by_node.clear()
+        self._last_calibration_by_world.clear()
+        self._last_lowres_calibration_by_world.clear()
+        self._trajectory_by_world.clear()
+        self._trajectory_pose_count_by_world.clear()
+        self.replay_by_node.clear()
+        self._confidence_annotations_logged.clear()
+
+    def clear_replay(self, node_id: str) -> None:
+        """Discard replay state invalidated by a mode or run transition."""
+        self.replay_by_node.pop(node_id, None)
+
+    def update_replay_time(self, node_id: str, stream_epoch: int, time_seconds: float) -> None:
+        """Advance a current snapshot to the time of a matching video sample."""
+        snapshot: ReplaySnapshot | None = self.replay_by_node.get(node_id)
+        if snapshot is not None and snapshot.epoch == stream_epoch:
+            self.replay_by_node[node_id] = replace(snapshot, time_seconds=time_seconds)
+
+    def log_pose(self, sample: PoseSampleEvent, time_seconds: float) -> None:
+        """Log one camera transform, calibration, and bounded trajectory."""
+        if sample.translation is None or sample.intrinsics_fx_fy_cx_cy is None or sample.resolution_wh is None:
+            raise ValueError("pose/arkit requires translation and camera intrinsics")
+        previous_snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
+        prefix: str = f"{sample.node_id}/world"
+        if sample.node_id not in self._world_logged_by_node:
+            self.recording.log(prefix, rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+            self._world_logged_by_node.add(sample.node_id)
+        self._log_transform(prefix, sample.translation, sample.quaternion_xyzw)
+        pinhole: Pinhole = (*sample.intrinsics_fx_fy_cx_cy, *sample.resolution_wh)
+        calibration: CalibrationKey = calibration_key(pinhole)
+        world_key: WorldKey = (sample.node_id, sample.stream_epoch)
+        if self._last_calibration_by_world.get(world_key) != calibration:
+            self.recording.log(arkit_pinhole_entity(sample.node_id), pinhole_archetype(*pinhole))
+            self._last_calibration_by_world[world_key] = calibration
+        trajectory: deque[tuple[float, float, float]] = self._trajectory_by_world.setdefault(
+            world_key, deque(maxlen=self.trajectory_capacity)
+        )
+        trajectory.append(sample.translation)
+        pose_count: int = self._trajectory_pose_count_by_world.get(world_key, 0) + 1
+        self._trajectory_pose_count_by_world[world_key] = pose_count
+        if pose_count == 1 or pose_count % TRAJECTORY_LOG_STRIDE == 0:
+            self._log_trajectory(prefix, tuple(trajectory))
+        lowres_pinhole: Pinhole | None = None
+        if previous_snapshot is not None and previous_snapshot.epoch == sample.stream_epoch:
+            if calibration_key(previous_snapshot.pinhole) == calibration:
+                lowres_pinhole = previous_snapshot.lowres_pinhole
+        self.replay_by_node[sample.node_id] = ReplaySnapshot(
+            epoch=sample.stream_epoch,
+            time_seconds=time_seconds,
+            translation=sample.translation,
+            quaternion_xyzw=sample.quaternion_xyzw,
+            pinhole=pinhole,
+            lowres_pinhole=lowres_pinhole,
+            trajectory=tuple(trajectory),
+        )
+
+    def ensure_lowres_pinhole(self, sample: DepthSampleEvent, pose: PoseSampleEvent) -> None:
+        """Log depth intrinsics derived only from the exact associated pose."""
+        if (
+            pose.node_id != sample.node_id
+            or pose.session_id != sample.session_id
+            or pose.stream_epoch != sample.stream_epoch
+            or pose.capture_id != sample.capture_id
+        ):
+            raise ValueError("depth and pose association identities differ")
+        if pose.intrinsics_fx_fy_cx_cy is None or pose.resolution_wh is None:
+            raise ValueError("pose/arkit requires camera intrinsics")
+        source_pinhole: Pinhole = (*pose.intrinsics_fx_fy_cx_cy, *pose.resolution_wh)
+        dedupe_value: LowresCalibrationKey = (*calibration_key(source_pinhole), (sample.width, sample.height))
+        world_key: WorldKey = (sample.node_id, sample.stream_epoch)
+        lowres_pinhole: Pinhole = ensure_lowres_pinhole(
+            self.recording,
+            arkit_pinhole_lowres_entity(sample.node_id),
+            self._last_lowres_calibration_by_world,
+            world_key,
+            dedupe_value,
+            source_pinhole,
+            (sample.width, sample.height),
+        )
+        snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
+        if snapshot is not None and snapshot.epoch == sample.stream_epoch:
+            self.replay_by_node[sample.node_id] = replace(snapshot, lowres_pinhole=lowres_pinhole)
+
+    def log_confidence(self, sample: ConfidenceSampleEvent, associated_with_depth: bool) -> None:
+        """Log categorical ARKit confidence with static annotations."""
+        entity_path: str = (
+            f"{arkit_pinhole_lowres_entity(sample.node_id)}/confidence"
+            if associated_with_depth
+            else f"confidence/{sample.node_id}"
+        )
+        if entity_path not in self._confidence_annotations_logged:
+            self.recording.log(entity_path, rr.AnnotationContext([(0, "low"), (1, "medium"), (2, "high")]), static=True)
+            self._confidence_annotations_logged.add(entity_path)
+        confidence_hw: np.ndarray = np.ndarray(
+            shape=(sample.height, sample.width), dtype=np.uint8, buffer=sample.data, strides=(sample.row_stride_bytes, 1)
+        )
+        if sample.row_stride_bytes != sample.width:
+            confidence_hw = confidence_hw.copy()
+        self.recording.log(entity_path, rr.SegmentationImage(confidence_hw))
+
+    def replay_static_state(self) -> None:
+        """Re-log complete current ARKit state for every node."""
+        for node_id, snapshot in sorted(self.replay_by_node.items()):
+            prefix: str = f"{node_id}/world"
+            self.recording.set_time("video", duration=snapshot.time_seconds)
+            self.recording.log(prefix, rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+            self._log_transform(prefix, snapshot.translation, snapshot.quaternion_xyzw)
+            self.recording.log(arkit_pinhole_entity(node_id), pinhole_archetype(*snapshot.pinhole))
+            if snapshot.lowres_pinhole is not None:
+                self.recording.log(arkit_pinhole_lowres_entity(node_id), pinhole_archetype(*snapshot.lowres_pinhole))
+            self._log_trajectory(prefix, snapshot.trajectory)
+
+    def _log_transform(
+        self, prefix: str, translation: tuple[float, float, float], quaternion_xyzw: tuple[float, float, float, float]
+    ) -> None:
+        """Log one camera transform below a node-local world prefix."""
+        self.recording.log(
+            f"{prefix}/camera",
+            rr.Transform3D(translation=translation, quaternion=rr.Quaternion(xyzw=list(quaternion_xyzw))),
+        )
+
+    def _log_trajectory(self, prefix: str, trajectory: tuple[tuple[float, float, float], ...]) -> None:
+        """Log one current bounded trajectory below a node-local world."""
+        self.recording.log(f"{prefix}/trajectory", rr.LineStrips3D([list(trajectory)]))

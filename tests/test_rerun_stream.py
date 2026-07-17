@@ -19,6 +19,8 @@ from iphone_rerun.rerun_stream import (
     _mode_application_id,
     _motion_rig_quaternion,
 )
+from iphone_rerun.camera_geometry import BlueprintLayout
+from iphone_rerun.dual_logging import DepthMapSnapshot
 from iphone_rerun.samples import (
     AssociatedFrame,
     CalibrationEvent,
@@ -305,7 +307,7 @@ def test_delayed_depth_uses_capture_matched_pose_without_regressing_replay_time(
             1.0,
         ]
     ]
-    assert logger._replay_by_node["synthetic-cam"].time_seconds == 1.0
+    assert logger._arkit.replay_by_node["synthetic-cam"].time_seconds == 1.0
 
 
 def test_depth_before_pose_backfills_pinhole_at_depth_time() -> None:
@@ -326,7 +328,7 @@ def test_depth_before_pose_backfills_pinhole_at_depth_time() -> None:
 
     assert recording.logs[-1][0] == "synthetic-cam/world/camera/pinhole_lowres"
     assert recording.times[-1] == ("video", 0.0)
-    assert logger._replay_by_node["synthetic-cam"].time_seconds == pytest.approx(0.1)
+    assert logger._arkit.replay_by_node["synthetic-cam"].time_seconds == pytest.approx(0.1)
 
 
 def test_rotate_recording_clears_lowres_pinhole_dedupe_state() -> None:
@@ -577,9 +579,9 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
     fallback_video: VideoSampleEvent = event(encoded[0], epoch=1, timestamp_ns=2_000_000_000)
 
     logger.log_pose(motion)
-    assert "synthetic-cam" in logger._motion_replay_by_node
+    assert "synthetic-cam" in logger._dual.motion_replay_by_node
     logger.log_video(fallback_video, camera=CameraMode.ULTRAWIDE)
-    assert "synthetic-cam" not in logger._motion_replay_by_node
+    assert "synthetic-cam" not in logger._dual.motion_replay_by_node
 
     logger.log_pose(replace(
         motion,
@@ -588,7 +590,7 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
         source_timestamp_ns=3_000_000_000,
         quaternion_xyzw=(0.0, 0.0, 2**-0.5, 2**-0.5),
     ))
-    rebuilt: tuple[float, float, float, float] = logger._motion_replay_by_node[
+    rebuilt: tuple[float, float, float, float] = logger._dual.motion_replay_by_node[
         "synthetic-cam"
     ].quaternion_xyzw
     assert rebuilt == pytest.approx(_motion_rig_quaternion((0.0, 0.0, 2**-0.5, 2**-0.5)))
@@ -669,7 +671,14 @@ def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layo
     assert "video/synthetic-cam/wide/pinhole_lowres" not in paths
     assert paths.count("video/synthetic-cam/wide/pinhole_lowres/depth") == 1
     assert len(recording.blueprints) == 1
-    assert logger._blueprint_camera_by_node["synthetic-cam"] == (DUAL_CAMERA, True)
+    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(DUAL_CAMERA, True)
+    assert logger._dual.last_depth_by_node["synthetic-cam"] == DepthMapSnapshot(
+        width=256,
+        height=192,
+        source_timestamp_ns=10_000_000_000,
+        session_id="session",
+        stream_epoch=1,
+    )
 
     recording.logs.clear()
     recording.blueprints.clear()
@@ -742,7 +751,7 @@ def test_interleaved_dual_video_preserves_depth_blueprint_upgrade() -> None:
     logger.log_video(replace(video, sequence=3, capture_id=3), camera=DUAL_CAMERA)
 
     assert len(recording.blueprints) == 2
-    assert logger._blueprint_camera_by_node["synthetic-cam"] == (DUAL_CAMERA, True)
+    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(DUAL_CAMERA, True)
 
 
 def test_dual_lidar_replay_resends_lowres_pinhole_and_depth_layout() -> None:
@@ -958,23 +967,23 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
         camera=CameraMode.ULTRAWIDE,
     )
     original_recording_id: str = logger.recording_id
-    assert logger._blueprint_camera_by_node == {
-        "synthetic-cam": (CameraMode.ULTRAWIDE, False)
+    assert logger._blueprints.layouts_by_node == {
+        "synthetic-cam": BlueprintLayout(CameraMode.ULTRAWIDE, False)
     }
 
     rotated_recording_id: str = logger.rotate_recording()
 
     assert rotated_recording_id != original_recording_id
     assert logger.recording_id == rotated_recording_id
-    assert logger._blueprint_camera_by_node == {}
+    assert logger._blueprints.layouts_by_node == {}
     assert logger.drain()
 
     logger.log_video(
         event(encoded[1], epoch=1, timestamp_ns=10_500_000_000),
         camera=CameraMode.ULTRAWIDE,
     )
-    assert logger._blueprint_camera_by_node == {
-        "synthetic-cam": (CameraMode.ULTRAWIDE, False)
+    assert logger._blueprints.layouts_by_node == {
+        "synthetic-cam": BlueprintLayout(CameraMode.ULTRAWIDE, False)
     }
     assert logger.drain()
 

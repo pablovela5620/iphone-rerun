@@ -24,12 +24,12 @@ from iphone_rerun.discovery import (
     ServiceAdvertiser,
 )
 from iphone_rerun.fanout import ChunkFanout, stream_from
-from iphone_rerun.rerun_stream import (
+from iphone_rerun.logging_queue import (
     DisposableEventQueue,
     LoggingEnvelope,
     RerunLogEvent,
-    VideoLogger,
 )
+from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
     AssociatedFrame,
     CalibrationEvent,

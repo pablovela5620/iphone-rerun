@@ -30,18 +30,19 @@ from iphone_rerun.logging_queue import (
     RerunLogEvent as RerunLogEvent,
 )
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     AssociatedFrame,
     CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
+    MotionAttitudeEvent,
     PoseSampleEvent,
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
     CameraMode,
     DEPTH_LIDAR,
-    POSE_MOTION,
     arkit_pinhole_entity,
     arkit_pinhole_lowres_entity,
     dual_depth_entity,
@@ -260,7 +261,7 @@ class VideoLogger:
         with self._lock:
             self._sync_recording_sinks()
             relative_seconds: float = self._set_time(sample)
-            if sample.stream_id == POSE_MOTION:
+            if isinstance(sample, MotionAttitudeEvent):
                 self._record_mode(sample, CameraMode.DUAL)
                 self._dual.log_motion_pose(sample, relative_seconds)
             else:
@@ -279,35 +280,40 @@ class VideoLogger:
             for axis, value in zip("xyz", sample.angular_velocity_xyz, strict=True):
                 self.recording.log(f"imu/gyro/{axis}", rr.Scalars(value))
 
-    def log_depth(
-        self, sample: DepthSampleEvent, *, associated_with_pose: bool, associated_pose: PoseSampleEvent | None = None
-    ) -> None:
-        """Log a uint16 millimeter image at its associated or standalone path."""
-        is_dual_lidar: bool = sample.stream_id == DEPTH_LIDAR
+    def log_arkit_depth(self, sample: DepthSampleEvent, pose: ArkitPoseEvent | None) -> None:
+        """Log ARKit depth at its posed or standalone entity path."""
         entity_path: str = (
-            dual_depth_entity(sample.node_id)
-            if is_dual_lidar
-            else f"{arkit_pinhole_lowres_entity(sample.node_id)}/depth"
-            if associated_with_pose
+            f"{arkit_pinhole_lowres_entity(sample.node_id)}/depth"
+            if pose is not None
             else f"depth/{sample.node_id}"
         )
         with self._lock:
             self._sync_recording_sinks()
             self._set_time(sample)
-            if associated_pose is not None:
-                self._arkit.ensure_lowres_pinhole(sample, associated_pose)
-            if is_dual_lidar:
-                depth: DepthMapSnapshot = self._dual.remember_depth(sample)
-                self._blueprints.send(sample.node_id, CameraMode.DUAL, has_depth=True)
-                self._dual.ensure_lowres_pinhole(sample.node_id, sample.session_id, sample.stream_epoch, depth)
-            depth_hw: np.ndarray = np.ndarray(
-                shape=(sample.height, sample.width), dtype="<u2", buffer=sample.data, strides=(sample.row_stride_bytes, 2)
-            )
-            if sample.row_stride_bytes != sample.width * 2:
-                depth_hw = depth_hw.copy()
-            self.recording.log(entity_path, rr.DepthImage(depth_hw, meter=1000.0))
+            if pose is not None:
+                self._arkit.ensure_lowres_pinhole(sample, pose)
+            self._log_depth_image(sample, entity_path)
 
-    def log_depth_pinhole(self, sample: DepthSampleEvent, associated_pose: PoseSampleEvent) -> None:
+    def log_lidar_depth(self, sample: DepthSampleEvent) -> None:
+        """Log dual-camera LiDAR depth and retain its calibration snapshot."""
+        with self._lock:
+            self._sync_recording_sinks()
+            self._set_time(sample)
+            depth: DepthMapSnapshot = self._dual.remember_depth(sample)
+            self._blueprints.send(sample.node_id, CameraMode.DUAL, has_depth=True)
+            self._dual.ensure_lowres_pinhole(sample.node_id, sample.session_id, sample.stream_epoch, depth)
+            self._log_depth_image(sample, dual_depth_entity(sample.node_id))
+
+    def _log_depth_image(self, sample: DepthSampleEvent, entity_path: str) -> None:
+        """Log one depth image while the facade lock is held."""
+        depth_hw: np.ndarray = np.ndarray(
+            shape=(sample.height, sample.width), dtype="<u2", buffer=sample.data, strides=(sample.row_stride_bytes, 2)
+        )
+        if sample.row_stride_bytes != sample.width * 2:
+            depth_hw = depth_hw.copy()
+        self.recording.log(entity_path, rr.DepthImage(depth_hw, meter=1000.0))
+
+    def log_depth_pinhole(self, sample: DepthSampleEvent, associated_pose: ArkitPoseEvent) -> None:
         """Backfill exact-pose low-resolution intrinsics at the depth timestamp."""
         with self._lock:
             self._sync_recording_sinks()

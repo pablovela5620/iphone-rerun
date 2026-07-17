@@ -14,6 +14,7 @@ from iphone_rerun.mcap_events import (
 )
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
@@ -46,13 +47,8 @@ class ReplayLogger(Protocol):
     def log_video(self, event: VideoSampleEvent, *, camera: CameraMode) -> None: ...
     def log_pose(self, event: PoseSampleEvent) -> None: ...
     def log_imu(self, event: ImuSampleEvent) -> None: ...
-    def log_depth(
-        self,
-        event: DepthSampleEvent,
-        *,
-        associated_with_pose: bool,
-        associated_pose: PoseSampleEvent | None = None,
-    ) -> None: ...
+    def log_arkit_depth(self, event: DepthSampleEvent, pose: ArkitPoseEvent | None) -> None: ...
+    def log_lidar_depth(self, event: DepthSampleEvent) -> None: ...
     def log_confidence(self, event: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None: ...
     def on_calibration(self, event: CalibrationEvent) -> None: ...
 
@@ -70,7 +66,7 @@ def _epoch_key(event: SampleEventBase) -> tuple[str, str, int]:
 def _log_event(
     logger: ReplayLogger,
     event: MasterEvent,
-    poses_by_key: dict[tuple[str, str, int, int], PoseSampleEvent],
+    poses_by_key: dict[tuple[str, str, int, int], ArkitPoseEvent],
     depth_keys: set[tuple[str, str, int, int]],
     dual_epochs: set[tuple[str, str, int]],
 ) -> None:
@@ -91,12 +87,11 @@ def _log_event(
     elif isinstance(event, ImuSampleEvent):
         logger.log_imu(event)
     elif isinstance(event, DepthSampleEvent):
-        pose: PoseSampleEvent | None = poses_by_key.get(_capture_key(event))
-        logger.log_depth(
-            event,
-            associated_with_pose=pose is not None,
-            associated_pose=pose,
-        )
+        if _epoch_key(event) in dual_epochs:
+            logger.log_lidar_depth(event)
+        else:
+            pose: ArkitPoseEvent | None = poses_by_key.get(_capture_key(event))
+            logger.log_arkit_depth(event, pose)
     elif isinstance(event, ConfidenceSampleEvent):
         logger.log_confidence(event, associated_with_depth=_capture_key(event) in depth_keys)
     elif isinstance(event, CalibrationEvent):
@@ -143,7 +138,7 @@ def replay_recording(
     else:
         active_logger = logger
     segments: list[Path] = accepted_segment_paths(root, recording_id)
-    poses_by_key: dict[tuple[str, str, int, int], PoseSampleEvent] = {}
+    poses_by_key: dict[tuple[str, str, int, int], ArkitPoseEvent] = {}
     depth_keys: set[tuple[str, str, int, int]] = set()
     video_topics_by_epoch: dict[tuple[str, str, int], set[str]] = {}
     inventory_names: frozenset[str] = frozenset((
@@ -155,7 +150,7 @@ def replay_recording(
         # Association pass: decode only pose/depth so video payloads are not
         # materialized twice per replay.
         for event in iter_segment_events(segment, only=inventory_names):
-            if isinstance(event, PoseSampleEvent):
+            if isinstance(event, ArkitPoseEvent):
                 poses_by_key[_capture_key(event)] = event
             elif isinstance(event, DepthSampleEvent):
                 depth_keys.add(_capture_key(event))

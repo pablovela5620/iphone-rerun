@@ -14,7 +14,7 @@ from iphone_rerun.camera_geometry import (
     motion_rig_quaternion,
     pinhole_archetype,
 )
-from iphone_rerun.samples import CalibrationEvent, DepthSampleEvent, PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import CalibrationEvent, DepthSampleEvent, MotionAttitudeEvent, VideoSampleEvent
 from iphone_rerun.streams import (
     DEPTH_LIDAR,
     dual_camera_entity,
@@ -92,7 +92,7 @@ class DualRigLogger:
         """Discard attitude replay invalidated by a mode or run transition."""
         self.motion_replay_by_node.pop(node_id, None)
 
-    def log_motion_pose(self, sample: PoseSampleEvent, time_seconds: float) -> None:
+    def log_motion_pose(self, sample: MotionAttitudeEvent, time_seconds: float) -> None:
         """Log one mapped dual-rig rotation without a translation measurement."""
         if not self._motion_coordinates_logged:
             self.recording.log("video", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)

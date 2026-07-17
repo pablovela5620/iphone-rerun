@@ -15,6 +15,7 @@ from iphone_rerun.app import ARKIT_CAMERA, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.rerun_stream import DisposableEventQueue, LoggingEnvelope
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
@@ -48,20 +49,22 @@ class RecordingLogger:
         """Record the immutable admission camera used for video."""
         self.video_cameras.append(camera)
 
-    def log_depth(
+    def log_arkit_depth(
         self,
         _event: DepthSampleEvent,
-        *,
-        associated_with_pose: bool,
-        associated_pose: PoseSampleEvent | None = None,
+        pose: ArkitPoseEvent | None,
     ) -> None:
         """Record the chosen depth path."""
-        self.depth_calls.append(associated_with_pose)
+        self.depth_calls.append(pose is not None)
+
+    def log_lidar_depth(self, _event: DepthSampleEvent) -> None:
+        """Record one dual-LiDAR depth call."""
+        self.depth_calls.append(False)
 
     def log_depth_pinhole(
         self,
         _event: DepthSampleEvent,
-        _pose: PoseSampleEvent,
+        _pose: ArkitPoseEvent,
     ) -> None:
         """Accept a delayed low-resolution pinhole backfill."""
 
@@ -104,7 +107,7 @@ def multimodal_events() -> tuple[PoseSampleEvent, DepthSampleEvent, ConfidenceSa
         "control_generation": 1,
     }
     return (
-        PoseSampleEvent(
+        ArkitPoseEvent(
             **common,
             stream_id=POSE_ARKIT,
             translation=(0.0, 0.0, 0.0),
@@ -357,18 +360,12 @@ def test_split_envelope_rechecks_generation_before_confidence() -> None:
     runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
 
     class BoundaryLogger(RecordingLogger):
-        def log_depth(
+        def log_arkit_depth(
             self,
             event: DepthSampleEvent,
-            *,
-            associated_with_pose: bool,
-            associated_pose: PoseSampleEvent | None = None,
+            pose: ArkitPoseEvent | None,
         ) -> None:
-            super().log_depth(
-                event,
-                associated_with_pose=associated_with_pose,
-                associated_pose=associated_pose,
-            )
+            super().log_arkit_depth(event, pose)
             runtime._logging_generation += 1
 
     logger: BoundaryLogger = BoundaryLogger()
@@ -509,20 +506,14 @@ def test_imu_admission_returns_promptly_while_depth_logging_is_slow() -> None:
     release_depth: threading.Event = threading.Event()
 
     class SlowLogger(RecordingLogger):
-        def log_depth(
+        def log_arkit_depth(
             self,
             event: DepthSampleEvent,
-            *,
-            associated_with_pose: bool,
-            associated_pose: PoseSampleEvent | None = None,
+            pose: ArkitPoseEvent | None,
         ) -> None:
             depth_started.set()
             release_depth.wait(timeout=1.0)
-            super().log_depth(
-                event,
-                associated_with_pose=associated_with_pose,
-                associated_pose=associated_pose,
-            )
+            super().log_arkit_depth(event, pose)
 
         def log_imu(self, _event: ImuSampleEvent) -> None:
             """Accept one IMU sample."""

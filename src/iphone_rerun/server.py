@@ -28,6 +28,7 @@ from iphone_rerun.samples import (
     ImuSampleEvent,
     PoseSampleEvent,
     VideoSampleEvent,
+    pose_event_from_proto,
 )
 from iphone_rerun.status import ThermalStatus
 from iphone_rerun.streams import (
@@ -924,19 +925,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 continue
             gap: int = acceptance[0]
             receive_monotonic: float = acceptance[1]
-            event: VideoSampleEvent = VideoSampleEvent(
-                node_id=identity.node_id,
-                stream_id=identity.stream_id,
-                session_id=identity.session_id,
-                stream_epoch=identity.stream_epoch,
-                sequence=identity.sequence,
-                capture_id=identity.capture_id,
-                source_timestamp_ns=identity.source_timestamp_ns,
-                clock_domain_id=identity.clock_domain_id,
-                keyframe=sample.keyframe,
-                codec_config_id=sample.codec_config_id,
-                payload=sample.payload,
-                send_timestamp_ns=sample.send_timestamp_ns,
+            event: VideoSampleEvent = VideoSampleEvent.from_proto(
+                sample,
                 receive_monotonic=receive_monotonic,
                 admission_camera=acceptance[2],
                 control_generation=acceptance[3],
@@ -974,45 +964,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 continue
             gap: int = acceptance[0]
             receive_monotonic: float = acceptance[1]
-            event: PoseSampleEvent = PoseSampleEvent(
-                node_id=identity.node_id,
-                stream_id=identity.stream_id,
-                session_id=identity.session_id,
-                stream_epoch=identity.stream_epoch,
-                sequence=identity.sequence,
-                capture_id=identity.capture_id,
-                source_timestamp_ns=identity.source_timestamp_ns,
-                clock_domain_id=identity.clock_domain_id,
-                translation=(
-                    None
-                    if identity.stream_id == POSE_MOTION
-                    else (
-                        sample.pose.translation_x,
-                        sample.pose.translation_y,
-                        sample.pose.translation_z,
-                    )
-                ),
-                quaternion_xyzw=(
-                    sample.pose.quaternion_x,
-                    sample.pose.quaternion_y,
-                    sample.pose.quaternion_z,
-                    sample.pose.quaternion_w,
-                ),
-                intrinsics_fx_fy_cx_cy=(
-                    (
-                        sample.intrinsics.fx,
-                        sample.intrinsics.fy,
-                        sample.intrinsics.cx,
-                        sample.intrinsics.cy,
-                    )
-                    if sample.HasField("intrinsics")
-                    else None
-                ),
-                resolution_wh=(
-                    (sample.intrinsics.width, sample.intrinsics.height)
-                    if sample.HasField("intrinsics")
-                    else None
-                ),
+            event: PoseSampleEvent = pose_event_from_proto(
+                sample,
                 receive_monotonic=receive_monotonic,
                 admission_camera=acceptance[2],
                 control_generation=acceptance[3],
@@ -1041,20 +994,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             )
             if acceptance is None:
                 continue
-            event: ImuSampleEvent = ImuSampleEvent(
-                node_id=identity.node_id,
-                stream_id=identity.stream_id,
-                session_id=identity.session_id,
-                stream_epoch=identity.stream_epoch,
-                sequence=identity.sequence,
-                capture_id=identity.capture_id,
-                source_timestamp_ns=identity.source_timestamp_ns,
-                clock_domain_id=identity.clock_domain_id,
+            event: ImuSampleEvent = ImuSampleEvent.from_proto(
+                sample,
                 receive_monotonic=acceptance[1],
                 admission_camera=acceptance[2],
                 control_generation=acceptance[3],
-                acceleration_xyz=(sample.accel_x, sample.accel_y, sample.accel_z),
-                angular_velocity_xyz=(sample.gyro_x, sample.gyro_y, sample.gyro_z),
             )
             self._on_imu(event)
             received_count += 1
@@ -1077,22 +1021,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             )
             if acceptance is None:
                 continue
-            event: DepthSampleEvent = DepthSampleEvent(
-                node_id=identity.node_id,
-                stream_id=identity.stream_id,
-                session_id=identity.session_id,
-                stream_epoch=identity.stream_epoch,
-                sequence=identity.sequence,
-                capture_id=identity.capture_id,
-                source_timestamp_ns=identity.source_timestamp_ns,
-                clock_domain_id=identity.clock_domain_id,
+            event: DepthSampleEvent = DepthSampleEvent.from_proto(
+                sample,
                 receive_monotonic=acceptance[1],
-                width=sample.width,
-                height=sample.height,
-                row_stride_bytes=sample.row_stride_bytes,
-                unit_scale=sample.unit_scale,
-                invalid_value=sample.invalid_value,
-                data=sample.data,
                 admission_camera=acceptance[2],
                 control_generation=acceptance[3],
             )
@@ -1125,20 +1056,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             )
             if acceptance is None:
                 continue
-            event: ConfidenceSampleEvent = ConfidenceSampleEvent(
-                node_id=identity.node_id,
-                stream_id=identity.stream_id,
-                session_id=identity.session_id,
-                stream_epoch=identity.stream_epoch,
-                sequence=identity.sequence,
-                capture_id=identity.capture_id,
-                source_timestamp_ns=identity.source_timestamp_ns,
-                clock_domain_id=identity.clock_domain_id,
+            event: ConfidenceSampleEvent = ConfidenceSampleEvent.from_proto(
+                sample,
                 receive_monotonic=acceptance[1],
-                width=sample.width,
-                height=sample.height,
-                row_stride_bytes=sample.row_stride_bytes,
-                data=sample.data,
                 admission_camera=acceptance[2],
                 control_generation=acceptance[3],
             )

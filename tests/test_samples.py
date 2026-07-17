@@ -4,8 +4,70 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from iphone_rerun.samples import CalibrationEvent, SampleEventBase, VideoSampleEvent
-from iphone_rerun.v1 import calibration_pb2, pose_pb2
+from iphone_rerun.samples import (
+    ArkitPoseEvent,
+    CalibrationEvent,
+    MotionAttitudeEvent,
+    SampleEventBase,
+    VideoSampleEvent,
+    pose_event_from_proto,
+)
+from iphone_rerun.v1 import calibration_pb2, common_pb2, pose_pb2
+
+
+def test_pose_factory_selects_honest_stream_variant() -> None:
+    """The protobuf boundary maps each pose stream to its measured domain shape."""
+    identity: common_pb2.SampleIdentity = common_pb2.SampleIdentity(
+        node_id="phone",
+        stream_id="pose/arkit",
+        session_id="session",
+        stream_epoch=1,
+        sequence=2,
+        capture_id=3,
+        source_timestamp_ns=4,
+        clock_domain_id="clock",
+    )
+    arkit_proto: pose_pb2.PoseSample = pose_pb2.PoseSample(
+        identity=identity,
+        pose=pose_pb2.CameraPose(
+            translation_x=1.0,
+            translation_y=2.0,
+            translation_z=3.0,
+            quaternion_w=1.0,
+        ),
+        intrinsics=pose_pb2.CameraIntrinsics(
+            fx=100.0,
+            fy=101.0,
+            cx=50.0,
+            cy=51.0,
+            width=192,
+            height=108,
+        ),
+    )
+    motion_proto: pose_pb2.PoseSample = pose_pb2.PoseSample()
+    motion_proto.CopyFrom(arkit_proto)
+    motion_proto.identity.stream_id = "pose/motion"
+    motion_proto.ClearField("intrinsics")
+
+    arkit: ArkitPoseEvent | MotionAttitudeEvent = pose_event_from_proto(
+        arkit_proto,
+        receive_monotonic=5.0,
+        admission_camera="arkit-rgb",
+        control_generation=6,
+    )
+    motion: ArkitPoseEvent | MotionAttitudeEvent = pose_event_from_proto(motion_proto)
+
+    assert isinstance(arkit, ArkitPoseEvent)
+    assert arkit.translation == (1.0, 2.0, 3.0)
+    assert arkit.intrinsics_fx_fy_cx_cy == (100.0, 101.0, 50.0, 51.0)
+    assert arkit.resolution_wh == (192, 108)
+    assert (arkit.receive_monotonic, arkit.admission_camera, arkit.control_generation) == (
+        5.0,
+        "arkit-rgb",
+        6,
+    )
+    assert isinstance(motion, MotionAttitudeEvent)
+    assert motion.quaternion_xyzw == (0.0, 0.0, 0.0, 1.0)
 
 
 def test_calibration_event_factory_preserves_camera_and_report_identity() -> None:

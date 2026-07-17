@@ -17,7 +17,7 @@ import gradio as gr
 import gradio_rerun
 from serde.json import to_json
 
-from iphone_rerun.association import FrameAssociator
+from iphone_rerun.association import DepthBackfill, FrameAssociator
 from iphone_rerun.discovery import (
     SERVICE_TYPE,
     CoordinatorAlreadyAdvertisingError,
@@ -31,6 +31,7 @@ from iphone_rerun.logging_queue import (
 )
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     AssociatedFrame,
     CalibrationEvent,
     ConfidenceSampleEvent,
@@ -407,18 +408,16 @@ class CoordinatorRuntime:
         elif isinstance(event, PoseSampleEvent):
             if self._is_current_logging_generation(envelope):
                 self.logger.log_pose(event)
-            associated: AssociatedFrame | None = (
+            backfill: DepthBackfill | None = (
                 self.associator.add_pose(event)
-                if event.stream_id == POSE_ARKIT
+                if isinstance(event, ArkitPoseEvent)
                 else None
             )
             if (
-                associated is not None
-                and associated.depth is not None
-                and associated.pose is not None
+                backfill is not None
                 and self._is_current_logging_generation(envelope)
             ):
-                self.logger.log_depth_pinhole(associated.depth, associated.pose)
+                self.logger.log_depth_pinhole(backfill.depth, backfill.pose)
         elif isinstance(event, ImuSampleEvent):
             if self._is_current_logging_generation(envelope):
                 self.logger.log_imu(event)
@@ -435,11 +434,13 @@ class CoordinatorRuntime:
                 depth_key,
             ):
                 if self._is_current_logging_generation(envelope):
-                    self.logger.log_depth(
-                        event,
-                        associated_with_pose=expects_pose,
-                        associated_pose=None if associated is None else associated.pose,
-                    )
+                    if camera == CameraMode.DUAL:
+                        self.logger.log_lidar_depth(event)
+                    else:
+                        self.logger.log_arkit_depth(
+                            event,
+                            associated.pose if expects_pose and associated is not None else None,
+                        )
             if associated is not None and associated.confidence is not None:
                 confidence_key: tuple[str, int, int] = (
                     event.node_id,

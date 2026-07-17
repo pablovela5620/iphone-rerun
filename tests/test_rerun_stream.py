@@ -22,11 +22,13 @@ from iphone_rerun.rerun_stream import (
 from iphone_rerun.camera_geometry import BlueprintLayout
 from iphone_rerun.dual_logging import DepthMapSnapshot
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     AssociatedFrame,
     CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
+    MotionAttitudeEvent,
     PoseSampleEvent,
     VideoSampleEvent,
 )
@@ -84,10 +86,10 @@ def pose_event(
     timestamp_ns: int = 10_000_000_000,
     translation: tuple[float, float, float] = (1.0, 2.0, 3.0),
     intrinsics: tuple[float, float, float, float] = (1500.0, 1500.0, 960.0, 540.0),
-) -> PoseSampleEvent:
+) -> ArkitPoseEvent:
     """Build a canonical ARKit pose domain event."""
     half_sqrt_two: float = 2**-0.5
-    return PoseSampleEvent(
+    return ArkitPoseEvent(
         node_id="synthetic-cam",
         stream_id=POSE_ARKIT,
         session_id="session",
@@ -195,13 +197,14 @@ def test_imu_depth_and_confidence_map_to_v45_entity_paths() -> None:
             angular_velocity_xyz=(4.0, 5.0, 6.0),
         )
     )
-    logger.log_depth(
-        DepthSampleEvent(
+    arkit_depth: DepthSampleEvent = DepthSampleEvent(
             **common, stream_id=DEPTH_ARKIT, width=2, height=1,
             row_stride_bytes=4, unit_scale=0.001, invalid_value=0,
             data=b"\xe8\x03\x00\x00",
-        ),
-        associated_with_pose=True,
+    )
+    logger.log_arkit_depth(
+        arkit_depth,
+        replace(pose_event(capture_id=1), node_id="phone"),
     )
     logger.log_confidence(
         ConfidenceSampleEvent(
@@ -227,13 +230,10 @@ def test_depth_logs_deduplicated_scaled_lowres_pinhole() -> None:
     logger, recording = fake_logger()
     logger.log_pose(pose_event())
 
-    logger.log_depth(
-        depth_event(), associated_with_pose=True, associated_pose=pose_event()
-    )
-    logger.log_depth(
+    logger.log_arkit_depth(depth_event(), pose_event())
+    logger.log_arkit_depth(
         depth_event(capture_id=2),
-        associated_with_pose=True,
-        associated_pose=pose_event(capture_id=2),
+        pose_event(capture_id=2),
     )
 
     lowres_logs: list[rr.Pinhole] = [
@@ -251,10 +251,9 @@ def test_depth_logs_deduplicated_scaled_lowres_pinhole() -> None:
     third_pose: PoseSampleEvent = pose_event(
         capture_id=3, intrinsics=(1501.0, 1501.0, 961.0, 541.0)
     )
-    logger.log_depth(
+    logger.log_arkit_depth(
         depth_event(capture_id=3),
-        associated_with_pose=True,
-        associated_pose=third_pose,
+        third_pose,
     )
 
     lowres_logs = [
@@ -283,10 +282,9 @@ def test_delayed_depth_uses_capture_matched_pose_without_regressing_replay_time(
     logger.log_pose(first_pose)
     logger.log_pose(second_pose)
 
-    logger.log_depth(
+    logger.log_arkit_depth(
         depth_event(capture_id=1, timestamp_ns=10_000_000_000),
-        associated_with_pose=True,
-        associated_pose=first_pose,
+        first_pose,
     )
 
     lowres_logs: list[rr.Pinhole] = [
@@ -317,7 +315,7 @@ def test_depth_before_pose_backfills_pinhole_at_depth_time() -> None:
     logger, recording = fake_logger()
     depth: DepthSampleEvent = depth_event(timestamp_ns=10_000_000_000)
     pose: PoseSampleEvent = pose_event(timestamp_ns=10_100_000_000)
-    logger.log_depth(depth, associated_with_pose=True)
+    logger.log_arkit_depth(depth, None)
     assert not any(
         path == "synthetic-cam/world/camera/pinhole_lowres"
         for path, _archetype, _static in recording.logs
@@ -337,17 +335,13 @@ def test_rotate_recording_clears_lowres_pinhole_dedupe_state() -> None:
     recording: FakeRecording
     logger, recording = fake_logger()
     logger.log_pose(pose_event())
-    logger.log_depth(
-        depth_event(), associated_with_pose=True, associated_pose=pose_event()
-    )
+    logger.log_arkit_depth(depth_event(), pose_event())
     logger.rotate_recording()
     rotated_recording: FakeRecording = FakeRecording()
     logger.recording = rotated_recording
     logger.stream = FakeBinaryStream()
     logger.log_pose(pose_event())
-    logger.log_depth(
-        depth_event(), associated_with_pose=True, associated_pose=pose_event()
-    )
+    logger.log_arkit_depth(depth_event(), pose_event())
 
     assert [
         path
@@ -372,7 +366,7 @@ def test_unassociated_depth_uses_standalone_node_path() -> None:
         parent_from_camera=(),
         calibration_id=1,
     ))
-    logger.log_depth(
+    logger.log_arkit_depth(
         DepthSampleEvent(
             node_id="phone", stream_id=DEPTH_ARKIT, session_id="session",
             stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
@@ -380,7 +374,7 @@ def test_unassociated_depth_uses_standalone_node_path() -> None:
             width=1, height=1, row_stride_bytes=2, unit_scale=0.001,
             invalid_value=0, data=b"\xe8\x03",
         ),
-        associated_with_pose=False,
+        None,
     )
     assert recording.logs[0][0] == "depth/phone"
 
@@ -519,13 +513,12 @@ def test_motion_pose_logs_rotation_only_coordinates_once_and_replays() -> None:
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
-    sample: PoseSampleEvent = PoseSampleEvent(
+    sample: MotionAttitudeEvent = MotionAttitudeEvent(
         node_id="phone", stream_id=POSE_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1_000_000_000,
         clock_domain_id="mach_absolute", receive_monotonic=1.0,
         admission_camera=DUAL_CAMERA, control_generation=1,
-        translation=None, quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
-        intrinsics_fx_fy_cx_cy=None, resolution_wh=None,
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
     )
 
     logger.log_pose(sample)
@@ -565,13 +558,12 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
-    motion: PoseSampleEvent = PoseSampleEvent(
+    motion: MotionAttitudeEvent = MotionAttitudeEvent(
         node_id="synthetic-cam", stream_id=POSE_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1_000_000_000,
         clock_domain_id="mach_absolute", receive_monotonic=1.0,
         admission_camera=DUAL_CAMERA, control_generation=1,
-        translation=None, quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
-        intrinsics_fx_fy_cx_cy=None, resolution_wh=None,
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
     )
     encoded: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=2, duration_seconds=0.5,
@@ -662,10 +654,7 @@ def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layo
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
-    logger.log_depth(
-        depth_event(stream_id=DEPTH_LIDAR, width=256, height=192),
-        associated_with_pose=False,
-    )
+    logger.log_lidar_depth(depth_event(stream_id=DEPTH_LIDAR, width=256, height=192))
 
     paths: list[str] = [path for path, _archetype, _static in recording.logs]
     assert "video/synthetic-cam/wide/pinhole_lowres" not in paths
@@ -699,7 +688,7 @@ def test_dual_lidar_calibration_backfills_scaled_pinhole_at_depth_timestamp() ->
         height=240,
         timestamp_ns=12_000_000_000,
     )
-    logger.log_depth(sample, associated_with_pose=False)
+    logger.log_lidar_depth(sample)
     logger.on_calibration(CalibrationEvent(
         node_id="synthetic-cam",
         session_id="session",
@@ -746,7 +735,7 @@ def test_interleaved_dual_video_preserves_depth_blueprint_upgrade() -> None:
     )
 
     logger.log_video(video, camera=DUAL_CAMERA)
-    logger.log_depth(depth_event(stream_id=DEPTH_LIDAR), associated_with_pose=False)
+    logger.log_lidar_depth(depth_event(stream_id=DEPTH_LIDAR))
     logger.log_video(replace(video, sequence=2, capture_id=2), camera=DUAL_CAMERA)
     logger.log_video(replace(video, sequence=3, capture_id=3), camera=DUAL_CAMERA)
 
@@ -773,7 +762,7 @@ def test_dual_lidar_replay_resends_lowres_pinhole_and_depth_layout() -> None:
     )
     wide_sample = replace(wide_sample, stream_id=VIDEO_WIDE)
     logger.log_video(wide_sample, camera=CameraMode.DUAL)
-    logger.log_depth(depth_event(stream_id=DEPTH_LIDAR), associated_with_pose=False)
+    logger.log_lidar_depth(depth_event(stream_id=DEPTH_LIDAR))
     recording.logs.clear()
     recording.blueprints.clear()
 
@@ -851,9 +840,7 @@ def test_late_join_replays_complete_node_snapshot_at_latest_time() -> None:
     recording: FakeRecording
     logger, recording = fake_logger()
     logger.log_frame(AssociatedFrame(video=None, pose=pose_event()))
-    logger.log_depth(
-        depth_event(), associated_with_pose=True, associated_pose=pose_event()
-    )
+    logger.log_arkit_depth(depth_event(), pose_event())
     recording.logs.clear()
     recording.times.clear()
 

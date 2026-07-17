@@ -2,15 +2,15 @@
 
 from _thread import LockType
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import TypeAlias
 
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     AssociatedFrame,
     ConfidenceSampleEvent,
     DepthSampleEvent,
-    PoseSampleEvent,
     VideoSampleEvent,
 )
 
@@ -33,6 +33,16 @@ class AssociationStats:
     """Pose orphans evicted from bounded accounting."""
 
 
+@dataclass(frozen=True, slots=True)
+class DepthBackfill:
+    """One association newly completed by an arriving ARKit pose."""
+
+    depth: DepthSampleEvent
+    """Previously received depth image now carrying exact pose geometry."""
+    pose: ArkitPoseEvent
+    """Newly received exact-capture ARKit pose."""
+
+
 class FrameAssociator:
     """Verify capture identities without gating either ingest stream."""
 
@@ -47,7 +57,7 @@ class FrameAssociator:
         self._lock: LockType = Lock()
         self._max_pending: int = max_pending
         self._videos: OrderedDict[AssociationKey, VideoSampleEvent] = OrderedDict()
-        self._poses: OrderedDict[AssociationKey, PoseSampleEvent] = OrderedDict()
+        self._poses: OrderedDict[AssociationKey, ArkitPoseEvent] = OrderedDict()
         self._seen_videos: OrderedDict[AssociationKey, None] = OrderedDict()
         self._seen_poses: OrderedDict[AssociationKey, None] = OrderedDict()
         self._depths: OrderedDict[AssociationKey, DepthSampleEvent] = OrderedDict()
@@ -81,7 +91,7 @@ class FrameAssociator:
                 self.duplicate_video_count += 1
                 return
             self._remember(self._seen_videos, key)
-            pose: PoseSampleEvent | None = self._poses.pop(key, None)
+            pose: ArkitPoseEvent | None = self._poses.pop(key, None)
             if pose is not None:
                 self._record_match(video, pose)
                 return
@@ -90,8 +100,8 @@ class FrameAssociator:
                 self._videos.popitem(last=False)
                 self.evicted_video_count += 1
 
-    def add_pose(self, pose: PoseSampleEvent) -> AssociatedFrame | None:
-        """Account for one pose and return a completed depth association."""
+    def add_pose(self, pose: ArkitPoseEvent) -> DepthBackfill | None:
+        """Account for a pose and return only a newly depth-completed association."""
         key: AssociationKey = self._key(pose)
         with self._lock:
             if key in self._seen_poses:
@@ -102,24 +112,15 @@ class FrameAssociator:
             if video is not None:
                 self._record_match(video, pose, key)
                 matched: AssociatedFrame | None = self._associated.get(key)
-                return (
-                    matched
-                    if matched is not None and matched.depth is not None
-                    else None
-                )
+                return DepthBackfill(matched.depth, pose) if matched is not None and matched.depth is not None else None
             existing: AssociatedFrame | None = self._associated.get(key)
             if existing is not None:
-                updated: AssociatedFrame = AssociatedFrame(
-                    existing.video,
-                    pose,
-                    existing.depth,
-                    existing.confidence,
-                )
+                updated: AssociatedFrame = replace(existing, pose=pose)
                 self._record_associated(
                     key,
                     updated,
                 )
-                return updated if updated.depth is not None else None
+                return DepthBackfill(updated.depth, pose) if updated.depth is not None else None
             self._poses[key] = pose
             depth: DepthSampleEvent | None = self._depths.pop(key, None)
             if depth is not None:
@@ -133,7 +134,7 @@ class FrameAssociator:
                     confidence,
                 )
                 self._record_associated(key, associated)
-                return associated
+                return DepthBackfill(depth, pose)
             if len(self._poses) > self._max_pending:
                 self._poses.popitem(last=False)
                 self.evicted_pose_count += 1
@@ -144,16 +145,15 @@ class FrameAssociator:
         key: AssociationKey = self._key(depth)
         with self._lock:
             existing: AssociatedFrame | None = self._associated.get(key)
-            pose: PoseSampleEvent | None = self._poses.get(key)
+            pose: ArkitPoseEvent | None = self._poses.get(key)
             confidence: ConfidenceSampleEvent | None = self._matching_confidence(
                 key, depth
             )
             if existing is not None or pose is not None or confidence is not None:
-                associated: AssociatedFrame = AssociatedFrame(
-                    existing.video if existing is not None else None,
-                    existing.pose if existing is not None else pose,
-                    depth,
-                    confidence,
+                associated: AssociatedFrame = (
+                    replace(existing, depth=depth, confidence=confidence)
+                    if existing is not None
+                    else AssociatedFrame(None, pose, depth, confidence)
                 )
                 self._record_associated(key, associated)
                 return associated
@@ -171,12 +171,7 @@ class FrameAssociator:
                 if not self._same_dimensions(associated.depth, confidence):
                     self.orphan_confidence_count += 1
                     return None
-                updated: AssociatedFrame = AssociatedFrame(
-                    associated.video,
-                    associated.pose,
-                    associated.depth,
-                    confidence,
-                )
+                updated: AssociatedFrame = replace(associated, confidence=confidence)
                 self._record_associated(key, updated)
                 return updated
             depth: DepthSampleEvent | None = self._depths.pop(key, None)
@@ -209,7 +204,7 @@ class FrameAssociator:
     def _record_match(
         self,
         video: VideoSampleEvent,
-        pose: PoseSampleEvent,
+        pose: ArkitPoseEvent,
         key: AssociationKey | None = None,
     ) -> None:
         """Record one exact-key match while holding the accounting lock."""
@@ -270,7 +265,7 @@ class FrameAssociator:
 
     @staticmethod
     def _key(
-        sample: VideoSampleEvent | PoseSampleEvent | DepthSampleEvent | ConfidenceSampleEvent,
+        sample: VideoSampleEvent | ArkitPoseEvent | DepthSampleEvent | ConfidenceSampleEvent,
     ) -> AssociationKey:
         """Return the protocol's exclusive cross-stream association key."""
         return (sample.node_id, sample.stream_epoch, sample.capture_id)

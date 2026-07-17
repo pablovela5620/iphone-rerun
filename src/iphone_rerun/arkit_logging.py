@@ -15,7 +15,7 @@ from iphone_rerun.camera_geometry import (
     ensure_lowres_pinhole,
     pinhole_archetype,
 )
-from iphone_rerun.samples import ConfidenceSampleEvent, DepthSampleEvent, PoseSampleEvent
+from iphone_rerun.samples import ArkitPoseEvent, ConfidenceSampleEvent, DepthSampleEvent
 from iphone_rerun.streams import arkit_pinhole_entity, arkit_pinhole_lowres_entity
 
 TRAJECTORY_LOG_STRIDE: Final[int] = 6
@@ -94,10 +94,8 @@ class ArkitNodeLogger:
         if snapshot is not None and snapshot.epoch == stream_epoch:
             self.replay_by_node[node_id] = replace(snapshot, time_seconds=time_seconds)
 
-    def log_pose(self, sample: PoseSampleEvent, time_seconds: float) -> None:
+    def log_pose(self, sample: ArkitPoseEvent, time_seconds: float) -> None:
         """Log one camera transform, calibration, and bounded trajectory."""
-        if sample.translation is None or sample.intrinsics_fx_fy_cx_cy is None or sample.resolution_wh is None:
-            raise ValueError("pose/arkit requires translation and camera intrinsics")
         previous_snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
         prefix: str = f"{sample.node_id}/world"
         if sample.node_id not in self._world_logged_by_node:
@@ -132,7 +130,7 @@ class ArkitNodeLogger:
             trajectory=tuple(trajectory),
         )
 
-    def ensure_lowres_pinhole(self, sample: DepthSampleEvent, pose: PoseSampleEvent) -> None:
+    def ensure_lowres_pinhole(self, sample: DepthSampleEvent, pose: ArkitPoseEvent) -> None:
         """Log depth intrinsics derived only from the exact associated pose."""
         if (
             pose.node_id != sample.node_id
@@ -141,8 +139,6 @@ class ArkitNodeLogger:
             or pose.capture_id != sample.capture_id
         ):
             raise ValueError("depth and pose association identities differ")
-        if pose.intrinsics_fx_fy_cx_cy is None or pose.resolution_wh is None:
-            raise ValueError("pose/arkit requires camera intrinsics")
         source_pinhole: Pinhole = (*pose.intrinsics_fx_fy_cx_cy, *pose.resolution_wh)
         dedupe_value: LowresCalibrationKey = (*calibration_key(source_pinhole), (sample.width, sample.height))
         world_key: WorldKey = (sample.node_id, sample.stream_epoch)

@@ -9,6 +9,7 @@ from mcap_protobuf.writer import Writer
 from iphone_rerun.mcap_events import accepted_segment_paths, iter_segment_events
 from iphone_rerun.replay import replay_recording
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     ConfidenceSampleEvent,
     CalibrationEvent,
     DepthSampleEvent,
@@ -35,14 +36,11 @@ class CountingLogger:
     def log_imu(self, event: ImuSampleEvent) -> None:
         self.events.append(event)
 
-    def log_depth(
-        self,
-        event: DepthSampleEvent,
-        *,
-        associated_with_pose: bool,
-        associated_pose: PoseSampleEvent | None = None,
-    ) -> None:
-        self.events.append((event, associated_with_pose))
+    def log_arkit_depth(self, event: DepthSampleEvent, pose: ArkitPoseEvent | None) -> None:
+        self.events.append((event, pose is not None))
+
+    def log_lidar_depth(self, event: DepthSampleEvent) -> None:
+        self.events.append((event, True))
 
     def log_confidence(self, event: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None:
         self.events.append((event, associated_with_depth))
@@ -201,6 +199,10 @@ def test_replay_classifies_camera_mode_per_session_epoch(tmp_path: Path) -> None
         ), log_time=1)
         writer.write_message("pose/arkit", pose_pb2.PoseSample(
             identity=_identity("pose/arkit", 1, epoch=1),
+            pose=pose_pb2.CameraPose(quaternion_w=1.0),
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=1.0, fy=1.0, width=1, height=1,
+            ),
         ), log_time=2)
         writer.write_message("video/ultrawide", video_pb2.VideoSample(
             identity=_identity("video/ultrawide", 1, epoch=2), keyframe=True, payload=b"ultra",

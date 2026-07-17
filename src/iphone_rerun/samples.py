@@ -1,8 +1,10 @@
 """Domain events accepted by coordinator consumers."""
 
 from dataclasses import dataclass, field
+from typing import TypeAlias
 
-from iphone_rerun.v1 import calibration_pb2
+from iphone_rerun.streams import POSE_MOTION
+from iphone_rerun.v1 import calibration_pb2, common_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 
 @dataclass(slots=True, frozen=True)
@@ -97,19 +99,154 @@ class VideoSampleEvent(SampleEventBase):
     send_timestamp_ns: int
     """Node-clock timestamp when the sample was handed to gRPC."""
 
+    @classmethod
+    def from_proto(
+        cls,
+        sample: video_pb2.VideoSample,
+        *,
+        receive_monotonic: float = 0.0,
+        admission_camera: str = "",
+        control_generation: int = 0,
+    ) -> "VideoSampleEvent":
+        """Build one accepted video event from its wire sample."""
+        identity: common_pb2.SampleIdentity = sample.identity
+        return cls(
+            node_id=identity.node_id,
+            stream_id=identity.stream_id,
+            session_id=identity.session_id,
+            stream_epoch=identity.stream_epoch,
+            sequence=identity.sequence,
+            capture_id=identity.capture_id,
+            source_timestamp_ns=identity.source_timestamp_ns,
+            clock_domain_id=identity.clock_domain_id,
+            receive_monotonic=receive_monotonic,
+            admission_camera=admission_camera,
+            control_generation=control_generation,
+            keyframe=sample.keyframe,
+            codec_config_id=sample.codec_config_id,
+            payload=sample.payload,
+            send_timestamp_ns=sample.send_timestamp_ns,
+        )
+
 
 @dataclass(slots=True, frozen=True)
-class PoseSampleEvent(SampleEventBase):
-    """One accepted full ARKit pose or orientation-only motion sample."""
+class ArkitPoseEvent(SampleEventBase):
+    """One accepted full ARKit camera pose with required camera geometry."""
 
-    translation: tuple[float, float, float] | None
-    """Measured ARKit camera position in meters; absent for motion attitude."""
+    translation: tuple[float, float, float]
+    """Measured ARKit camera position in meters."""
     quaternion_xyzw: tuple[float, float, float, float]
     """Camera-to-world rotation quaternion in xyzw order."""
-    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float] | None
-    """ARKit focal lengths and principal point, absent for motion attitude."""
-    resolution_wh: tuple[int, int] | None
-    """ARKit capture resolution, absent for motion attitude."""
+    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float]
+    """ARKit focal lengths and principal point."""
+    resolution_wh: tuple[int, int]
+    """ARKit capture resolution."""
+
+    @classmethod
+    def from_proto(
+        cls,
+        sample: pose_pb2.PoseSample,
+        *,
+        receive_monotonic: float = 0.0,
+        admission_camera: str = "",
+        control_generation: int = 0,
+    ) -> "ArkitPoseEvent":
+        """Build one full ARKit pose from its validated wire sample."""
+        if not sample.HasField("intrinsics"):
+            raise ValueError("pose/arkit requires translation and camera intrinsics")
+        identity: common_pb2.SampleIdentity = sample.identity
+        return cls(
+            node_id=identity.node_id,
+            stream_id=identity.stream_id,
+            session_id=identity.session_id,
+            stream_epoch=identity.stream_epoch,
+            sequence=identity.sequence,
+            capture_id=identity.capture_id,
+            source_timestamp_ns=identity.source_timestamp_ns,
+            clock_domain_id=identity.clock_domain_id,
+            receive_monotonic=receive_monotonic,
+            admission_camera=admission_camera,
+            control_generation=control_generation,
+            translation=(
+                sample.pose.translation_x,
+                sample.pose.translation_y,
+                sample.pose.translation_z,
+            ),
+            quaternion_xyzw=(
+                sample.pose.quaternion_x,
+                sample.pose.quaternion_y,
+                sample.pose.quaternion_z,
+                sample.pose.quaternion_w,
+            ),
+            intrinsics_fx_fy_cx_cy=(
+                sample.intrinsics.fx,
+                sample.intrinsics.fy,
+                sample.intrinsics.cx,
+                sample.intrinsics.cy,
+            ),
+            resolution_wh=(sample.intrinsics.width, sample.intrinsics.height),
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class MotionAttitudeEvent(SampleEventBase):
+    """One accepted orientation-only CoreMotion attitude sample."""
+
+    quaternion_xyzw: tuple[float, float, float, float]
+    """Device attitude quaternion in xyzw order."""
+
+    @classmethod
+    def from_proto(
+        cls,
+        sample: pose_pb2.PoseSample,
+        *,
+        receive_monotonic: float = 0.0,
+        admission_camera: str = "",
+        control_generation: int = 0,
+    ) -> "MotionAttitudeEvent":
+        """Build one orientation-only attitude from its validated wire sample."""
+        identity: common_pb2.SampleIdentity = sample.identity
+        return cls(
+            node_id=identity.node_id,
+            stream_id=identity.stream_id,
+            session_id=identity.session_id,
+            stream_epoch=identity.stream_epoch,
+            sequence=identity.sequence,
+            capture_id=identity.capture_id,
+            source_timestamp_ns=identity.source_timestamp_ns,
+            clock_domain_id=identity.clock_domain_id,
+            receive_monotonic=receive_monotonic,
+            admission_camera=admission_camera,
+            control_generation=control_generation,
+            quaternion_xyzw=(
+                sample.pose.quaternion_x,
+                sample.pose.quaternion_y,
+                sample.pose.quaternion_z,
+                sample.pose.quaternion_w,
+            ),
+        )
+
+
+PoseSampleEvent: TypeAlias = ArkitPoseEvent | MotionAttitudeEvent
+
+
+def pose_event_from_proto(
+    sample: pose_pb2.PoseSample,
+    *,
+    receive_monotonic: float = 0.0,
+    admission_camera: str = "",
+    control_generation: int = 0,
+) -> PoseSampleEvent:
+    """Build the pose variant identified by the sample's wire stream."""
+    event_type: type[ArkitPoseEvent] | type[MotionAttitudeEvent] = (
+        MotionAttitudeEvent if sample.identity.stream_id == POSE_MOTION else ArkitPoseEvent
+    )
+    return event_type.from_proto(
+        sample,
+        receive_monotonic=receive_monotonic,
+        admission_camera=admission_camera,
+        control_generation=control_generation,
+    )
 
 
 @dataclass(slots=True, frozen=True)
@@ -120,6 +257,29 @@ class ImuSampleEvent(SampleEventBase):
     """Raw acceleration in g along the device x, y, and z axes."""
     angular_velocity_xyz: tuple[float, float, float]
     """Raw angular velocity in radians per second along x, y, and z."""
+
+    @classmethod
+    def from_proto(
+        cls,
+        sample: imu_pb2.ImuSample,
+        *,
+        receive_monotonic: float = 0.0,
+        admission_camera: str = "",
+        control_generation: int = 0,
+    ) -> "ImuSampleEvent":
+        """Build one accepted IMU event from its wire sample."""
+        identity: common_pb2.SampleIdentity = sample.identity
+        return cls(
+            node_id=identity.node_id, stream_id=identity.stream_id,
+            session_id=identity.session_id, stream_epoch=identity.stream_epoch,
+            sequence=identity.sequence, capture_id=identity.capture_id,
+            source_timestamp_ns=identity.source_timestamp_ns,
+            clock_domain_id=identity.clock_domain_id,
+            receive_monotonic=receive_monotonic,
+            admission_camera=admission_camera, control_generation=control_generation,
+            acceleration_xyz=(sample.accel_x, sample.accel_y, sample.accel_z),
+            angular_velocity_xyz=(sample.gyro_x, sample.gyro_y, sample.gyro_z),
+        )
 
 
 @dataclass(slots=True, frozen=True)
@@ -139,6 +299,30 @@ class DepthSampleEvent(SampleEventBase):
     data: bytes
     """Row-major uint16 little-endian image bytes."""
 
+    @classmethod
+    def from_proto(
+        cls,
+        sample: depth_pb2.DepthSample,
+        *,
+        receive_monotonic: float = 0.0,
+        admission_camera: str = "",
+        control_generation: int = 0,
+    ) -> "DepthSampleEvent":
+        """Build one accepted depth event from its wire sample."""
+        identity: common_pb2.SampleIdentity = sample.identity
+        return cls(
+            node_id=identity.node_id, stream_id=identity.stream_id,
+            session_id=identity.session_id, stream_epoch=identity.stream_epoch,
+            sequence=identity.sequence, capture_id=identity.capture_id,
+            source_timestamp_ns=identity.source_timestamp_ns,
+            clock_domain_id=identity.clock_domain_id,
+            receive_monotonic=receive_monotonic,
+            admission_camera=admission_camera, control_generation=control_generation,
+            width=sample.width, height=sample.height,
+            row_stride_bytes=sample.row_stride_bytes, unit_scale=sample.unit_scale,
+            invalid_value=sample.invalid_value, data=sample.data,
+        )
+
 
 @dataclass(slots=True, frozen=True)
 class ConfidenceSampleEvent(SampleEventBase):
@@ -153,6 +337,29 @@ class ConfidenceSampleEvent(SampleEventBase):
     data: bytes
     """Row-major confidence values: zero low, one medium, two high."""
 
+    @classmethod
+    def from_proto(
+        cls,
+        sample: depth_pb2.ConfidenceSample,
+        *,
+        receive_monotonic: float = 0.0,
+        admission_camera: str = "",
+        control_generation: int = 0,
+    ) -> "ConfidenceSampleEvent":
+        """Build one accepted confidence event from its wire sample."""
+        identity: common_pb2.SampleIdentity = sample.identity
+        return cls(
+            node_id=identity.node_id, stream_id=identity.stream_id,
+            session_id=identity.session_id, stream_epoch=identity.stream_epoch,
+            sequence=identity.sequence, capture_id=identity.capture_id,
+            source_timestamp_ns=identity.source_timestamp_ns,
+            clock_domain_id=identity.clock_domain_id,
+            receive_monotonic=receive_monotonic,
+            admission_camera=admission_camera, control_generation=control_generation,
+            width=sample.width, height=sample.height,
+            row_stride_bytes=sample.row_stride_bytes, data=sample.data,
+        )
+
 
 @dataclass(slots=True, frozen=True)
 class AssociatedFrame:
@@ -160,7 +367,7 @@ class AssociatedFrame:
 
     video: VideoSampleEvent | None
     """Encoded RGB sample, or None when it was dropped upstream."""
-    pose: PoseSampleEvent | None
+    pose: ArkitPoseEvent | None
     """ARKit pose sample, or None for unposed or dropped-pose video."""
     depth: DepthSampleEvent | None = None
     """Depth image from this capture, or None when absent."""

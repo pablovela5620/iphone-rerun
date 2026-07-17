@@ -15,6 +15,7 @@ from iphone_rerun.association import FrameAssociator
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
 from iphone_rerun.server import AppliedStreamHealth, CoordinatorServer, StreamHealth
 from iphone_rerun.samples import (
+    MotionAttitudeEvent,
     CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
@@ -1020,10 +1021,8 @@ async def test_dual_motion_pose_is_admitted_without_intrinsics(
         summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(samples())
 
     assert summary.received_count == 1
+    assert isinstance(events[0], MotionAttitudeEvent)
     assert events[0].stream_id == POSE_MOTION
-    assert events[0].translation is None
-    assert events[0].intrinsics_fx_fy_cx_cy is None
-    assert events[0].resolution_wh is None
 
 
 @pytest.mark.anyio

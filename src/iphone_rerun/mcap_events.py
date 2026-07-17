@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeAlias, TypedDict
+from typing import TypeAlias
 
 from google.protobuf.message import DecodeError, Message
 from mcap.reader import make_reader
@@ -17,6 +17,7 @@ from iphone_rerun.samples import (
     ImuSampleEvent,
     PoseSampleEvent,
     VideoSampleEvent,
+    pose_event_from_proto,
 )
 from iphone_rerun.v1 import calibration_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
@@ -28,20 +29,6 @@ MasterEvent: TypeAlias = (
     | ConfidenceSampleEvent
     | CalibrationEvent
 )
-
-
-class SampleCommon(TypedDict):
-    """Typed constructor fields shared by identity-bearing master events."""
-
-    node_id: str
-    stream_id: str
-    session_id: str
-    stream_epoch: int
-    sequence: int
-    capture_id: int
-    source_timestamp_ns: int
-    clock_domain_id: str
-    receive_monotonic: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,69 +82,16 @@ def domain_event(message: Message) -> MasterEvent | None:
             session_id=generated.session_id,
             stream_epoch=generated.stream_epoch,
         )
-    identity = generated.identity
-    common: SampleCommon = {
-        "node_id": identity.node_id,
-        "stream_id": identity.stream_id,
-        "session_id": identity.session_id,
-        "stream_epoch": identity.stream_epoch,
-        "sequence": identity.sequence,
-        "capture_id": identity.capture_id,
-        "source_timestamp_ns": identity.source_timestamp_ns,
-        "clock_domain_id": identity.clock_domain_id,
-        "receive_monotonic": 0.0,
-    }
     if isinstance(generated, video_pb2.VideoSample):
-        return VideoSampleEvent(
-            **common,
-            keyframe=generated.keyframe,
-            codec_config_id=generated.codec_config_id,
-            payload=generated.payload,
-            send_timestamp_ns=generated.send_timestamp_ns,
-        )
+        return VideoSampleEvent.from_proto(generated)
     if isinstance(generated, pose_pb2.PoseSample):
-        return PoseSampleEvent(
-            **common,
-            translation=(
-                None
-                if identity.stream_id == "pose/motion"
-                else (generated.pose.translation_x, generated.pose.translation_y, generated.pose.translation_z)
-            ),
-            quaternion_xyzw=(
-                generated.pose.quaternion_x, generated.pose.quaternion_y,
-                generated.pose.quaternion_z, generated.pose.quaternion_w,
-            ),
-            intrinsics_fx_fy_cx_cy=(
-                (
-                    generated.intrinsics.fx, generated.intrinsics.fy,
-                    generated.intrinsics.cx, generated.intrinsics.cy,
-                )
-                if generated.HasField("intrinsics")
-                else None
-            ),
-            resolution_wh=(
-                (generated.intrinsics.width, generated.intrinsics.height)
-                if generated.HasField("intrinsics")
-                else None
-            ),
-        )
+        return pose_event_from_proto(generated)
     if isinstance(generated, imu_pb2.ImuSample):
-        return ImuSampleEvent(
-            **common,
-            acceleration_xyz=(generated.accel_x, generated.accel_y, generated.accel_z),
-            angular_velocity_xyz=(generated.gyro_x, generated.gyro_y, generated.gyro_z),
-        )
+        return ImuSampleEvent.from_proto(generated)
     if isinstance(generated, depth_pb2.DepthSample):
-        return DepthSampleEvent(
-            **common, width=generated.width, height=generated.height,
-            row_stride_bytes=generated.row_stride_bytes, unit_scale=generated.unit_scale,
-            invalid_value=generated.invalid_value, data=generated.data,
-        )
+        return DepthSampleEvent.from_proto(generated)
     if isinstance(generated, depth_pb2.ConfidenceSample):
-        return ConfidenceSampleEvent(
-            **common, width=generated.width, height=generated.height,
-            row_stride_bytes=generated.row_stride_bytes, data=generated.data,
-        )
+        return ConfidenceSampleEvent.from_proto(generated)
     return None
 
 

@@ -4,15 +4,20 @@ import SwiftUI
 struct IPhoneRerunApp: App {
     var body: some Scene {
         WindowGroup {
+#if DEBUG
             if let probeMode = CameraConcurrencyProbe.launchMode() {
                 ProbeView(mode: probeMode)
             } else {
                 StreamView()
             }
+#else
+            StreamView()
+#endif
         }
     }
 }
 
+#if DEBUG
 /// Diagnostic screen for `--camera-probe <mode>` launches: runs one
 /// dual-camera concurrency probe and reports through the console log.
 struct ProbeView: View {
@@ -34,6 +39,7 @@ struct ProbeView: View {
         }
     }
 }
+#endif
 
 /// Diagnostic-only screen: shows connection state and counters, no controls.
 struct StreamView: View {

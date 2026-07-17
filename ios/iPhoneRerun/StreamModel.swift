@@ -46,6 +46,55 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     }
 }
 
+struct PreviewRenderTargets {
+    let activate: @Sendable (UInt64) -> Void
+    let enqueue: @Sendable (CMSampleBuffer, UInt64) -> Void
+    let flush: @Sendable (UInt64) -> Void
+}
+
+@Observable
+@MainActor
+final class PreviewPaneState {
+    private(set) var hasFrame = false
+
+    @ObservationIgnored private var targets: PreviewRenderTargets?
+    @ObservationIgnored private var activeGeneration: UInt64?
+
+    func install(_ targets: PreviewRenderTargets) {
+        self.targets = targets
+    }
+
+    func uninstall() {
+        targets = nil
+        activeGeneration = nil
+        hasFrame = false
+    }
+
+    func activate(generation: UInt64) -> (@Sendable (CMSampleBuffer) -> Void)? {
+        guard let targets else { return nil }
+        activeGeneration = generation
+        hasFrame = false
+        targets.activate(generation)
+        return { sampleBuffer in targets.enqueue(sampleBuffer, generation) }
+    }
+
+    func flush(invalidatedBy generation: UInt64) {
+        activeGeneration = generation
+        targets?.flush(generation)
+        hasFrame = false
+    }
+
+    func didDisplayFirstFrame(generation: UInt64) {
+        guard generation == activeGeneration, targets != nil else { return }
+        hasFrame = true
+    }
+
+    func didFlush(generation: UInt64) {
+        guard generation == activeGeneration else { return }
+        hasFrame = false
+    }
+}
+
 /// Wires Bonjour discovery to one generation-guarded capture source and the
 /// gRPC runtime. The picker is diagnostic; launch configuration can select
 /// the mode without interacting with the phone.
@@ -62,7 +111,8 @@ final class StreamModel {
     private(set) var drops: UInt64 = 0
     private(set) var sequence: UInt64 = 0
     private(set) var lastError: String?
-    private(set) var previewHasFrame = false
+    var previewHasFrame: Bool { previewPane.hasFrame }
+    var depthPreviewHasFrame: Bool { depthPreviewPane.hasFrame }
 
     var mode: CaptureMode = .dual {
         didSet {
@@ -83,9 +133,10 @@ final class StreamModel {
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
     private var sourceRetryPending = false
-    @ObservationIgnored private var previewActivateTarget: (@Sendable (UInt64) -> Void)?
-    @ObservationIgnored private var previewEnqueueTarget: (@Sendable (CMSampleBuffer, UInt64) -> Void)?
-    @ObservationIgnored private var previewFlushTarget: (@Sendable (UInt64) -> Void)?
+    private var captureActive = false
+    private var depthPreviewEnabled = false
+    @ObservationIgnored let previewPane = PreviewPaneState()
+    @ObservationIgnored let depthPreviewPane = PreviewPaneState()
     @ObservationIgnored private let previewDemo = PreviewDemoSource()
     @ObservationIgnored private var previewGeneration: UInt64 = 0
     @ObservationIgnored private var previewInstallationToken: UInt64 = 0
@@ -178,10 +229,12 @@ final class StreamModel {
                 onStartCapture: { [weak self, imuSource] in
                     await self?.activatePreviewCallbacks(for: selectedMode)
                     try await source.start()
+                    await self?.setCaptureActive(true)
                     imuSource.start(includeAttitude: selectedMode == .dual)
                 },
                 onStopCapture: { [weak self, imuSource] in
                     imuSource.stop()
+                    await self?.setCaptureActive(false)
                     await source.stop()
                     await self?.clearPreviewCallbacksAndFlush()
                 },
@@ -198,6 +251,7 @@ final class StreamModel {
                         in: applied,
                         streamID: depthStreamID
                     )
+                    await self?.applyDepthEnabledState(enabled)
                     if selectedMode == .arkit {
                         await self?.arkitSource.setDepthEnabled(enabled)
                     } else {
@@ -223,6 +277,7 @@ final class StreamModel {
             streamID: selectedMode == .arkit
                 ? NodeRuntimeStream.depth : NodeRuntimeStream.depthLidar
         )
+        depthPreviewEnabled = initialDepthEnabled
         if selectedMode == .arkit {
             await arkitSource.setDepthEnabled(initialDepthEnabled)
         } else {
@@ -312,9 +367,8 @@ final class StreamModel {
     }
 
     func installPreviewTargets(
-        activate: @escaping @Sendable (UInt64) -> Void,
-        enqueue: @escaping @Sendable (CMSampleBuffer, UInt64) -> Void,
-        flush: @escaping @Sendable (UInt64) -> Void
+        camera: PreviewRenderTargets,
+        depth: PreviewRenderTargets
     ) -> UInt64 {
         if activePreviewInstallationToken != nil {
             clearPreviewCallbacksAndFlush()
@@ -322,9 +376,8 @@ final class StreamModel {
         previewInstallationToken &+= 1
         let installationToken = previewInstallationToken
         activePreviewInstallationToken = installationToken
-        previewActivateTarget = activate
-        previewEnqueueTarget = enqueue
-        previewFlushTarget = flush
+        previewPane.install(camera)
+        depthPreviewPane.install(depth)
         if runtime != nil || PreviewDemoSource.isRequested {
             activatePreviewCallbacks(for: mode)
         }
@@ -337,39 +390,51 @@ final class StreamModel {
         // keep-alive in clearPreviewCallbacksAndFlush cannot restart.
         activePreviewInstallationToken = nil
         clearPreviewCallbacksAndFlush()
-        previewActivateTarget = nil
-        previewEnqueueTarget = nil
-        previewFlushTarget = nil
-    }
-
-    func previewDidDisplayFirstFrame(generation: UInt64) {
-        guard generation == previewGeneration,
-              activePreviewInstallationToken != nil else { return }
-        previewHasFrame = true
-    }
-
-    func previewDidFlush(generation: UInt64) {
-        guard generation == previewGeneration else { return }
-        previewHasFrame = false
+        previewPane.uninstall()
+        depthPreviewPane.uninstall()
     }
 
     private func activatePreviewCallbacks(for mode: CaptureMode) {
-        guard let activate = previewActivateTarget,
-              let enqueue = previewEnqueueTarget else { return }
         previewGeneration &+= 1
         let generation = previewGeneration
-        activate(generation)
-        let target: @Sendable (CMSampleBuffer) -> Void = { sampleBuffer in
-            enqueue(sampleBuffer, generation)
-        }
+        guard let target = previewPane.activate(generation: generation),
+              let depthTarget = depthPreviewPane.activate(generation: generation) else { return }
         if PreviewDemoSource.isRequested {
             arkitSource.onPreviewFrame = nil
+            arkitSource.onDepthPreviewFrame = nil
             multiCamSource.onPreviewFrame = nil
-            previewDemo.start(enqueue: target)
+            multiCamSource.onDepthPreviewFrame = nil
+            previewDemo.start(enqueue: target, depthEnqueue: depthTarget)
         } else {
             arkitSource.onPreviewFrame = mode == .arkit ? target : nil
+            arkitSource.onDepthPreviewFrame = mode == .arkit ? depthTarget : nil
             multiCamSource.onPreviewFrame = mode == .dual ? target : nil
+            multiCamSource.onDepthPreviewFrame = mode == .dual ? depthTarget : nil
         }
+    }
+
+    private func setCaptureActive(_ active: Bool) {
+        captureActive = active
+    }
+
+    private func applyDepthEnabledState(_ enabled: Bool) {
+        guard depthPreviewEnabled != enabled else { return }
+        depthPreviewEnabled = enabled
+        guard captureActive else { return }
+        restartPreviewCallbacksForDepthChange()
+    }
+
+    private func restartPreviewCallbacksForDepthChange() {
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        previewPane.flush(invalidatedBy: generation)
+        depthPreviewPane.flush(invalidatedBy: generation)
+        arkitSource.onPreviewFrame = nil
+        arkitSource.onDepthPreviewFrame = nil
+        multiCamSource.onPreviewFrame = nil
+        multiCamSource.onDepthPreviewFrame = nil
+        previewDemo.stop()
+        activatePreviewCallbacks(for: mode)
     }
 
     private func clearPreviewCallbacksAndFlush() {
@@ -378,11 +443,13 @@ final class StreamModel {
         // The renderer token is invalidated synchronously before callback
         // removal, so a capture callback that already loaded its closure can
         // only queue work that the renderer executor will reject.
-        previewFlushTarget?(invalidatedGeneration)
+        previewPane.flush(invalidatedBy: invalidatedGeneration)
+        depthPreviewPane.flush(invalidatedBy: invalidatedGeneration)
         arkitSource.onPreviewFrame = nil
+        arkitSource.onDepthPreviewFrame = nil
         multiCamSource.onPreviewFrame = nil
+        multiCamSource.onDepthPreviewFrame = nil
         previewDemo.stop()
-        previewHasFrame = false
         // The simulator demo fixture survives connect/mode churn for as long
         // as a preview installation is live; device builds compile this out.
         if PreviewDemoSource.isRequested, activePreviewInstallationToken != nil {

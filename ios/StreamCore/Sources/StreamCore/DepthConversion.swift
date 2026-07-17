@@ -5,6 +5,16 @@ public struct PackedDepthBuffer: Sendable, Equatable {
     public let height: Int
     public let rowStrideBytes: Int
     public let data: Data
+
+    public init(width: Int, height: Int, rowStrideBytes: Int, data: Data) {
+        precondition(width >= 0 && height >= 0)
+        precondition(rowStrideBytes >= width * MemoryLayout<UInt16>.size)
+        precondition(data.count >= rowStrideBytes * height)
+        self.width = width
+        self.height = height
+        self.rowStrideBytes = rowStrideBytes
+        self.data = data
+    }
 }
 
 /// Framework-neutral depth extracted from one ARFrame. Tests can fabricate

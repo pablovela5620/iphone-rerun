@@ -1,6 +1,7 @@
 import Foundation
 import CoreMedia
 import CoreVideo
+import Synchronization
 import Testing
 @testable import StreamCore
 
@@ -73,6 +74,145 @@ import Testing
     #expect(CMFormatDescriptionGetMediaSubType(firstFormat) == kCVPixelFormatType_32BGRA)
     #expect(CMFormatDescriptionGetMediaSubType(secondFormat) == kCVPixelFormatType_32ARGB)
     #expect(factory.cachedFormatDescription === secondFormat)
+}
+
+@Test func turboLookupTableHasExpectedEndpointsAndHueProgression() {
+    #expect(TurboColormap.lookupTable.count == 256)
+    #expect(TurboColormap.lookupTable.first == TurboColor(red: 35, green: 23, blue: 27))
+    #expect(TurboColormap.lookupTable.last == TurboColor(red: 144, green: 13, blue: 0))
+    let cool = TurboColormap.lookupTable[64]
+    let middle = TurboColormap.lookupTable[128]
+    let warm = TurboColormap.lookupTable[192]
+    #expect(cool.blue > cool.red)
+    #expect(middle.green > middle.blue)
+    #expect(warm.red > warm.blue)
+}
+
+@Test func depthPreviewNormalizerExcludesInvalidZeroAndGuardsConstantFrames() {
+    let varied = packedDepth([0, 900, 1_800, 0])
+    #expect(DepthPreviewNormalizer.validRange(in: varied) == 900...1_800)
+    let constantRange = DepthPreviewNormalizer.validRange(in: packedDepth([1_200, 1_200]))
+    #expect(constantRange == 1_200...1_200)
+    #expect(DepthPreviewNormalizer.lookupIndex(for: 1_200, range: 1_200...1_200) == 128)
+    #expect(DepthPreviewNormalizer.validRange(in: packedDepth([0, 0])) == nil)
+}
+
+@Test func depthPreviewColorizerProducesIOSurfaceBGRAAtDepthDimensions() throws {
+    let pixelBuffer = try DepthPreviewColorizer().colorize(packedDepth([0, 500, 1_000, 2_000], width: 2))
+    #expect(CVPixelBufferGetWidth(pixelBuffer) == 2)
+    #expect(CVPixelBufferGetHeight(pixelBuffer) == 2)
+    #expect(CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA)
+    #expect(CVPixelBufferGetIOSurface(pixelBuffer) != nil)
+}
+
+@Test func depthPreviewColorizerReusesPoolForMatchingDimensions() throws {
+    let colorizer = DepthPreviewColorizer()
+    _ = try colorizer.colorize(packedDepth([500, 1_000], width: 2))
+    _ = try colorizer.colorize(packedDepth([1_500, 2_000], width: 2))
+    #expect(colorizer.poolCreationCount == 1)
+}
+
+@Test func depthPreviewColorizerRebuildsPoolWhenDimensionsChange() throws {
+    let colorizer = DepthPreviewColorizer()
+    _ = try colorizer.colorize(packedDepth([500, 1_000], width: 2))
+    _ = try colorizer.colorize(packedDepth([500, 1_000, 1_500], width: 3))
+    #expect(colorizer.poolCreationCount == 2)
+}
+
+@Test func depthPreviewColorizerSerializesConcurrentAlternatingDimensions() throws {
+    let colorizer = DepthPreviewColorizer()
+    let failures = Mutex<[String]>([])
+    let iterations = 400
+
+    DispatchQueue.concurrentPerform(iterations: iterations) { index in
+        let width = index.isMultiple(of: 2) ? 2 : 3
+        let height = index.isMultiple(of: 2) ? 2 : 1
+        let values = (0..<(width * height)).map { UInt16(500 + $0) }
+        do {
+            let pixelBuffer = try colorizer.colorize(packedDepth(values, width: width))
+            if CVPixelBufferGetWidth(pixelBuffer) != width
+                || CVPixelBufferGetHeight(pixelBuffer) != height {
+                failures.withLock {
+                    $0.append(
+                        "input=\(width)x\(height), output="
+                            + "\(CVPixelBufferGetWidth(pixelBuffer))x"
+                            + "\(CVPixelBufferGetHeight(pixelBuffer))"
+                    )
+                }
+            }
+        } catch {
+            failures.withLock { $0.append(String(describing: error)) }
+        }
+    }
+
+    #expect(failures.withLock { $0 }.isEmpty)
+    #expect((1...iterations).contains(colorizer.poolCreationCount))
+    _ = try colorizer.colorize(packedDepth([500, 1_000], width: 2))
+    let settledPoolCreationCount = colorizer.poolCreationCount
+    _ = try colorizer.colorize(packedDepth([1_500, 2_000], width: 2))
+    #expect(colorizer.poolCreationCount == settledPoolCreationCount)
+}
+
+@Test func latestFrameHandoffReplacesAnOccupiedSlotWithTheLatestFrame() throws {
+    let processingStarted = DispatchSemaphore(value: 0)
+    let releaseProcessing = DispatchSemaphore(value: 0)
+    let receivedTwo = DispatchSemaphore(value: 0)
+    let factory = PreviewSampleBufferFactory()
+    let receivedWidths = Mutex<[Int]>([])
+    let handoff = LatestFrameHandoff<PackedDepthBuffer>(
+        label: "com.emve.iphonererun.latest-frame-handoff.test",
+        processor: { depth, timestamp in
+        if depth.width == 1 {
+            processingStarted.signal()
+            releaseProcessing.wait()
+        }
+        var storage: CVPixelBuffer?
+        CVPixelBufferCreate(
+            kCFAllocatorDefault, depth.width, 1, kCVPixelFormatType_32BGRA, nil, &storage
+        )
+        return try factory.makeSampleBuffer(
+            imageBuffer: #require(storage), presentationTimeStamp: timestamp
+        )
+        },
+        errorHandler: { _ in }
+    )
+    let target: LatestFrameHandoff<PackedDepthBuffer>.Target = { sample in
+        let width = CVPixelBufferGetWidth(CMSampleBufferGetImageBuffer(sample)!)
+        let count = receivedWidths.withLock { values in
+            values.append(width)
+            return values.count
+        }
+        if count == 2 { receivedTwo.signal() }
+    }
+
+    handoff.submit(packedDepth([1], width: 1), presentationTimeStamp: .zero, target: target)
+    #expect(processingStarted.wait(timeout: .now() + 1) == .success)
+    handoff.submit(packedDepth([1, 2], width: 2), presentationTimeStamp: .zero, target: target)
+    handoff.submit(packedDepth([1, 2, 3], width: 3), presentationTimeStamp: .zero, target: target)
+    releaseProcessing.signal()
+    #expect(receivedTwo.wait(timeout: .now() + 1) == .success)
+    #expect(receivedWidths.withLock { $0 } == [1, 3])
+}
+
+@Test func depthPreviewDemoGeneratorProducesValidMillimeters() {
+    let frame = DepthPreviewDemoGenerator.makeFrame(index: 17, width: 16, height: 12)
+    #expect(frame.width == 16)
+    #expect(frame.height == 12)
+    #expect(DepthPreviewNormalizer.validRange(in: frame)?.lowerBound ?? 0 > 0)
+    #expect(DepthPreviewNormalizer.validRange(in: frame)?.upperBound ?? 0 < 10_000)
+}
+
+private func packedDepth(_ values: [UInt16], width: Int? = nil) -> PackedDepthBuffer {
+    let width = width ?? values.count
+    let height = values.count / width
+    var data = Data(count: values.count * 2)
+    data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+        for (index, value) in values.enumerated() {
+            bytes[index * 2] = UInt8(truncatingIfNeeded: value)
+            bytes[index * 2 + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        }
+    }
+    return PackedDepthBuffer(width: width, height: height, rowStrideBytes: width * 2, data: data)
 }
 
 // MARK: - Bounded queue

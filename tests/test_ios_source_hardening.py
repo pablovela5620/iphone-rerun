@@ -168,10 +168,46 @@ def test_preview_handoff_is_bounded_off_queue_and_after_encoder_submission() -> 
 
     handoff = Path("ios/iPhoneRerun/PreviewFrameHandoff.swift").read_text()
     assert 'label: "com.emve.iphonererun.preview-handoff' in handoff
-    assert "pending = Mutex<PendingFrame?>(nil)" in handoff
-    assert "slot = frame" in handoff
-    assert "guard shouldSchedule else { return }" in handoff
-    assert handoff.index("queue.async") < handoff.index("factory.makeSampleBuffer")
+    assert "LatestFrameHandoff<CVPixelBuffer>" in handoff
+    assert "processor:" in handoff
+    assert "errorHandler:" in handoff
+
+    generic = Path(
+        "ios/StreamCore/Sources/StreamCore/LatestFrameHandoff.swift"
+    ).read_text()
+    assert "pending = Mutex<PendingFrame?>(nil)" in generic
+    assert "slot = frame" in generic
+    assert "guard shouldSchedule else { return }" in generic
+    assert generic.index("queue.async") < generic.index("private func drain()")
+
+
+def test_depth_preview_handoff_runs_after_stream_submit_and_off_capture_queue() -> None:
+    """Depth capture delegates submit streaming data before bounded preview work."""
+    arkit = Path("ios/iPhoneRerun/ARKitSource.swift").read_text()
+    arkit_callback = arkit.split(
+        "func session(_ session: ARSession, didUpdate frame: ARFrame)", maxsplit=1
+    )[1].split("private static func extractDepth", maxsplit=1)[0]
+    assert arkit_callback.index("$0.encodedSample") < arkit_callback.index(
+        "depthPreviewHandoff.submit("
+    )
+    assert "DepthPreviewColorizer" not in arkit_callback
+
+    multicam = Path("ios/iPhoneRerun/MultiCamSource.swift").read_text()
+    depth_callback = multicam.split("func depthDataOutput(", maxsplit=1)[1].split(
+        "private func encoder(", maxsplit=1
+    )[0]
+    assert depth_callback.index("$0.depthSample") < depth_callback.index(
+        "depthPreviewHandoff.submit("
+    )
+    assert "DepthPreviewColorizer" not in depth_callback
+
+    handoff = Path(
+        "ios/StreamCore/Sources/StreamCore/DepthPreviewSupport.swift"
+    ).read_text()
+    assert 'label: "com.emve.iphonererun.depth-preview-handoff' in handoff
+    assert "LatestFrameHandoff<PackedDepthBuffer>" in handoff
+    assert "processor: processor" in handoff
+    assert "errorHandler:" in handoff
 
 
 def test_preview_display_drops_frames_when_layer_is_not_ready() -> None:
@@ -196,8 +232,70 @@ def test_preview_renderer_lifecycle_is_generation_ordered() -> None:
     model = Path("ios/iPhoneRerun/StreamModel.swift").read_text()
     clear = model.split("private func clearPreviewCallbacksAndFlush()", maxsplit=1)[1]
     clear = clear.split("private func restartForModeChange", maxsplit=1)[0]
-    assert clear.index("previewGeneration &+= 1") < clear.index("previewFlushTarget?")
-    assert clear.index("previewFlushTarget?") < clear.index("arkitSource.onPreviewFrame = nil")
+    assert clear.index("previewGeneration &+= 1") < clear.index("previewPane.flush(")
+    assert clear.index("previewPane.flush(") < clear.index("arkitSource.onPreviewFrame = nil")
+    assert clear.index("depthPreviewPane.flush(") < clear.index(
+        "arkitSource.onDepthPreviewFrame = nil"
+    )
+
+
+def test_depth_preview_has_independent_latch_and_paired_installation() -> None:
+    source = Path("ios/iPhoneRerun/StreamModel.swift").read_text()
+    assert "final class PreviewPaneState" in source
+    assert "private(set) var hasFrame = false" in source
+    assert "var previewHasFrame: Bool { previewPane.hasFrame }" in source
+    assert "var depthPreviewHasFrame: Bool { depthPreviewPane.hasFrame }" in source
+    assert "let previewPane = PreviewPaneState()" in source
+    assert "let depthPreviewPane = PreviewPaneState()" in source
+    assert "camera: PreviewRenderTargets" in source
+    assert "depth: PreviewRenderTargets" in source
+    assert "func didDisplayFirstFrame(generation: UInt64)" in source
+    assert "func didFlush(generation: UInt64)" in source
+    assert "guard generation == activeGeneration" in source
+    clear = source.split("private func clearPreviewCallbacksAndFlush()", maxsplit=1)[1]
+    clear = clear.split("private func restartForModeChange", maxsplit=1)[0]
+    assert "previewPane.flush(invalidatedBy: invalidatedGeneration)" in clear
+    assert "depthPreviewPane.flush(invalidatedBy: invalidatedGeneration)" in clear
+
+    view = Path("ios/iPhoneRerun/CameraPreviewView.swift").read_text()
+    assert view.count("PreviewRendererExecutor(") >= 2
+    assert "enum PreviewPane" not in view
+    assert "private weak var model: StreamModel?" not in view
+    assert "didDisplayFirstFrame:" in view
+    assert "didFlush:" in view
+    assert 'accessibilityIdentifier = "depth-preview"' in view
+
+
+def test_depth_toggle_restarts_both_preview_panes_on_the_new_generation() -> None:
+    """A live depth toggle rejects stale work and only the new generation relatches."""
+    source = Path("ios/iPhoneRerun/StreamModel.swift").read_text()
+    handler = source.split(
+        "private func applyDepthEnabledState(", maxsplit=1
+    )[1].split("private func", maxsplit=1)[0]
+    assert "guard depthPreviewEnabled != enabled else { return }" in handler
+    assert handler.index("depthPreviewEnabled = enabled") < handler.index(
+        "guard captureActive else { return }"
+    )
+    assert "restartPreviewCallbacksForDepthChange()" in handler
+
+    restart = source.split(
+        "private func restartPreviewCallbacksForDepthChange()", maxsplit=1
+    )[1].split("private func", maxsplit=1)[0]
+    assert restart.index("previewGeneration &+= 1") < restart.index(
+        "previewPane.flush(invalidatedBy: generation)"
+    )
+    assert restart.index("previewPane.flush(invalidatedBy: generation)") < restart.index(
+        "depthPreviewPane.flush(invalidatedBy: generation)"
+    )
+    assert restart.index("depthPreviewPane.flush(invalidatedBy: generation)") < restart.index(
+        "activatePreviewCallbacks(for: mode)"
+    )
+
+    pane = source.split("final class PreviewPaneState", maxsplit=1)[1].split(
+        "/// Wires Bonjour", maxsplit=1
+    )[0]
+    assert "hasFrame = false" in pane
+    assert "guard generation == activeGeneration, targets != nil else { return }" in pane
 
 
 def test_preview_demo_is_simulator_only_and_replaceable() -> None:
@@ -206,6 +304,9 @@ def test_preview_demo_is_simulator_only_and_replaceable() -> None:
     assert "#if targetEnvironment(simulator)" in source
     assert "return false" in source
     assert "handler = enqueue" in source
+    assert "depthHandler = depthEnqueue" in source
+    assert "DepthPreviewDemoGenerator.makeFrame" in source
+    assert "depthHandoff.submit(" in source
     stop = source.split("func stop()", maxsplit=1)[1]
     assert "timer?.setEventHandler {}" in stop
     assert "handler = nil" in stop

@@ -44,6 +44,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
         var previewFrame: PreviewFrameCallback?
+        var depthPreviewFrame: PreviewFrameCallback?
         var depthSample: DepthSampleCallback?
         var calibrationAvailable: CalibrationAvailableCallback?
         var counters: (@Sendable (Int) -> Void)?
@@ -112,6 +113,10 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var generation: UInt64 = 0
     private let calibrationRevision = Mutex<UInt32>(0)
     private let previewHandoff = PreviewFrameHandoff(labelSuffix: "multicam", logPrefix: "multicam")
+    private let depthPreviewHandoff = DepthPreviewFrameHandoff(
+        labelSuffix: "multicam",
+        errorHandler: { appLog.error("multicam: \($0)") }
+    )
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -124,6 +129,10 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     var onPreviewFrame: PreviewFrameCallback? {
         get { callbacks.withLock { $0.previewFrame } }
         set { callbacks.withLock { $0.previewFrame = newValue } }
+    }
+    var onDepthPreviewFrame: PreviewFrameCallback? {
+        get { callbacks.withLock { $0.depthPreviewFrame } }
+        set { callbacks.withLock { $0.depthPreviewFrame = newValue } }
     }
     var onDepthSample: DepthSampleCallback? {
         get { callbacks.withLock { $0.depthSample } }
@@ -614,6 +623,13 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         callbacks.withLock { $0.depthSample }?(
             Int64(CMTimeGetSeconds(timestamp) * 1_000_000_000), packed
         )
+        if let preview = callbacks.withLock({ $0.depthPreviewFrame }) {
+            depthPreviewHandoff.submit(
+                depth: packed,
+                presentationTimeStamp: timestamp,
+                target: preview
+            )
+        }
     }
 
     private func encoder(

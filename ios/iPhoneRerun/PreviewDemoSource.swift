@@ -4,8 +4,8 @@ import Foundation
 import StreamCore
 
 /// Simulator-facing UI fixture: `--preview-demo` launches push animated
-/// synthetic frames into the camera PREVIEW LAYER ONLY, so the preview
-/// surface can be validated visually in the simulator without cameras. Nothing
+/// synthetic frames into the camera and depth PREVIEW LAYERS ONLY, so both
+/// surfaces can be validated visually in the simulator without cameras. Nothing
 /// here touches capture, encoding, recording, or streaming — these frames
 /// are never sensor data and never leave the on-screen preview.
 final class PreviewDemoSource: @unchecked Sendable {
@@ -21,10 +21,16 @@ final class PreviewDemoSource: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.emve.iphonererun.preview-demo")
     private var timer: DispatchSourceTimer?
     private var handler: (@Sendable (CMSampleBuffer) -> Void)?
+    private var depthHandler: (@Sendable (CMSampleBuffer) -> Void)?
+    private let depthHandoff = DepthPreviewFrameHandoff(labelSuffix: "demo")
 
-    func start(enqueue: @escaping @Sendable (CMSampleBuffer) -> Void) {
+    func start(
+        enqueue: @escaping @Sendable (CMSampleBuffer) -> Void,
+        depthEnqueue: @escaping @Sendable (CMSampleBuffer) -> Void
+    ) {
         queue.async { [self] in
             handler = enqueue
+            depthHandler = depthEnqueue
             guard timer == nil else { return }
             let factory = self.factory
             var frameIndex = 0
@@ -43,6 +49,16 @@ final class PreviewDemoSource: @unchecked Sendable {
                       )
                 else { return }
                 self.handler?(sample)
+                if let depthHandler = self.depthHandler {
+                    self.depthHandoff.submit(
+                        depth: DepthPreviewDemoGenerator.makeFrame(index: frameIndex),
+                        presentationTimeStamp: CMTime(
+                            value: CMTimeValue(frameIndex),
+                            timescale: 30
+                        ),
+                        target: depthHandler
+                    )
+                }
             }
             timer.resume()
             self.timer = timer
@@ -55,6 +71,7 @@ final class PreviewDemoSource: @unchecked Sendable {
             timer?.cancel()
             timer = nil
             handler = nil
+            depthHandler = nil
         }
     }
 

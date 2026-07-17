@@ -2,30 +2,28 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import StreamCore
-import Synchronization
 
 /// A nonblocking, one-slot latest-frame bridge from capture to preview work.
 /// Replacing an occupied slot unconditionally drops the older preview frame.
-final class PreviewFrameHandoff: @unchecked Sendable {
+final class PreviewFrameHandoff: Sendable {
     typealias Target = @Sendable (CMSampleBuffer) -> Void
 
-    private struct PendingFrame: @unchecked Sendable {
-        let imageBuffer: CVPixelBuffer
-        let presentationTimeStamp: CMTime
-        let target: Target
-    }
-
-    private let queue: DispatchQueue
-    private let pending = Mutex<PendingFrame?>(nil)
-    private let factory = PreviewSampleBufferFactory()
-    private let logPrefix: String
+    private let handoff: LatestFrameHandoff<CVPixelBuffer>
 
     init(labelSuffix: String, logPrefix: String) {
-        queue = DispatchQueue(
+        let factory = PreviewSampleBufferFactory()
+        handoff = LatestFrameHandoff(
             label: "com.emve.iphonererun.preview-handoff.\(labelSuffix)",
-            qos: .userInteractive
+            processor: { imageBuffer, timestamp in
+                try factory.makeSampleBuffer(
+                    imageBuffer: imageBuffer,
+                    presentationTimeStamp: timestamp
+                )
+            },
+            errorHandler: {
+                appLog.error("\(logPrefix): preview sample creation failed: \($0)")
+            }
         )
-        self.logPrefix = logPrefix
     }
 
     func submit(
@@ -33,35 +31,10 @@ final class PreviewFrameHandoff: @unchecked Sendable {
         presentationTimeStamp: CMTime,
         target: @escaping Target
     ) {
-        let frame = PendingFrame(
-            imageBuffer: imageBuffer,
+        handoff.submit(
+            imageBuffer,
             presentationTimeStamp: presentationTimeStamp,
             target: target
         )
-        let shouldSchedule = pending.withLock { slot in
-            let wasEmpty = slot == nil
-            slot = frame
-            return wasEmpty
-        }
-        guard shouldSchedule else { return }
-        queue.async { [self] in drain() }
-    }
-
-    private func drain() {
-        while let frame = pending.withLock({ slot in
-            let frame = slot
-            slot = nil
-            return frame
-        }) {
-            do {
-                let sampleBuffer = try factory.makeSampleBuffer(
-                    imageBuffer: frame.imageBuffer,
-                    presentationTimeStamp: frame.presentationTimeStamp
-                )
-                frame.target(sampleBuffer)
-            } catch {
-                appLog.error("\(logPrefix): preview sample creation failed: \(error)")
-            }
-        }
     }
 }

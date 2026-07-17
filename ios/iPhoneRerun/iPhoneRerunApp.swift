@@ -66,8 +66,8 @@ struct StreamView: View {
 
     private var previewPanel: some View {
         ZStack(alignment: .bottomLeading) {
-            CameraPreviewView(model: model)
-                .aspectRatio(16 / 9, contentMode: .fit)
+            CameraPreviewView(model: model, showsDepth: model.depthPreviewHasFrame)
+                .aspectRatio(model.depthPreviewHasFrame ? 0.75 : 16 / 9, contentMode: .fit)
             if !model.previewHasFrame {
                 Text("preview appears during capture")
                     .font(.caption)

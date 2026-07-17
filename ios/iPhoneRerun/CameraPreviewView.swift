@@ -68,6 +68,54 @@ final class CameraPreviewContainerView: UIView {
     }
 }
 
+final class PreviewPairContainerView: UIView {
+    let cameraPreview = CameraPreviewContainerView()
+    let depthPreview = CameraPreviewContainerView()
+    private var showsDepth = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        cameraPreview.layer.cornerRadius = 12
+        depthPreview.layer.cornerRadius = 12
+        depthPreview.isAccessibilityElement = true
+        depthPreview.accessibilityIdentifier = "depth-preview"
+        addSubview(cameraPreview)
+        addSubview(depthPreview)
+        setDepthVisible(false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if showsDepth {
+            let spacing: CGFloat = 12
+            let availableHeight = max(0, bounds.height - spacing)
+            let cameraHeight = min(bounds.width * 9 / 16, availableHeight)
+            cameraPreview.frame = CGRect(x: 0, y: 0, width: bounds.width, height: cameraHeight)
+            depthPreview.frame = CGRect(
+                x: 0,
+                y: cameraHeight + spacing,
+                width: bounds.width,
+                height: max(0, availableHeight - cameraHeight)
+            )
+        } else {
+            cameraPreview.frame = bounds
+            depthPreview.frame = .zero
+        }
+        cameraPreview.updateDisplayGeometry()
+        depthPreview.updateDisplayGeometry()
+    }
+
+    func setDepthVisible(_ visible: Bool) {
+        showsDepth = visible
+        depthPreview.isHidden = !visible
+        setNeedsLayout()
+    }
+}
+
 /// Serializes every interaction with AVSampleBufferVideoRenderer. The mutex
 /// invalidates stale generations before queued renderer work can run.
 final class PreviewRendererExecutor: @unchecked Sendable {
@@ -81,12 +129,18 @@ final class PreviewRendererExecutor: @unchecked Sendable {
     )
     private let currentGeneration = Mutex<UInt64?>(nil)
     private weak var displayLayer: AVSampleBufferDisplayLayer?
-    private weak var model: StreamModel?
     private var firstFrameGeneration: UInt64?
+    private let didDisplayFirstFrame: @MainActor @Sendable (UInt64) -> Void
+    private let didFlush: @MainActor @Sendable (UInt64) -> Void
 
-    init(displayLayer: AVSampleBufferDisplayLayer, model: StreamModel) {
+    init(
+        displayLayer: AVSampleBufferDisplayLayer,
+        didDisplayFirstFrame: @escaping @MainActor @Sendable (UInt64) -> Void,
+        didFlush: @escaping @MainActor @Sendable (UInt64) -> Void
+    ) {
         self.displayLayer = displayLayer
-        self.model = model
+        self.didDisplayFirstFrame = didDisplayFirstFrame
+        self.didFlush = didFlush
     }
 
     func activate(generation: UInt64) {
@@ -115,7 +169,7 @@ final class PreviewRendererExecutor: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.currentGeneration.withLock({ $0 == generation }) else { return }
-                self.model?.previewDidDisplayFirstFrame(generation: generation)
+                self.didDisplayFirstFrame(generation)
             }
         }
     }
@@ -133,7 +187,7 @@ final class PreviewRendererExecutor: @unchecked Sendable {
             let renderer = displayLayer.sampleBufferRenderer
             renderer.flush(removingDisplayedImage: true) { [weak self] in
                 DispatchQueue.main.async {
-                    self?.model?.previewDidFlush(generation: generation)
+                    self?.didFlush(generation)
                 }
             }
         }
@@ -146,46 +200,76 @@ final class PreviewRendererExecutor: @unchecked Sendable {
 
 struct CameraPreviewView: UIViewRepresentable {
     final class Coordinator {
-        var executor: PreviewRendererExecutor?
+        var cameraExecutor: PreviewRendererExecutor?
+        var depthExecutor: PreviewRendererExecutor?
         var installationToken: UInt64?
         weak var model: StreamModel?
     }
 
     let model: StreamModel
+    let showsDepth: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> CameraPreviewContainerView {
-        let view = CameraPreviewContainerView()
-        let executor = PreviewRendererExecutor(
-            displayLayer: view.displayView.displayLayer,
-            model: model
+    func makeUIView(context: Context) -> PreviewPairContainerView {
+        let view = PreviewPairContainerView()
+        let cameraExecutor = PreviewRendererExecutor(
+            displayLayer: view.cameraPreview.displayView.displayLayer,
+            didDisplayFirstFrame: { [weak previewPane = model.previewPane] generation in
+                previewPane?.didDisplayFirstFrame(generation: generation)
+            },
+            didFlush: { [weak previewPane = model.previewPane] generation in
+                previewPane?.didFlush(generation: generation)
+            }
         )
-        context.coordinator.executor = executor
+        let depthExecutor = PreviewRendererExecutor(
+            displayLayer: view.depthPreview.displayView.displayLayer,
+            didDisplayFirstFrame: { [weak depthPreviewPane = model.depthPreviewPane] generation in
+                depthPreviewPane?.didDisplayFirstFrame(generation: generation)
+            },
+            didFlush: { [weak depthPreviewPane = model.depthPreviewPane] generation in
+                depthPreviewPane?.didFlush(generation: generation)
+            }
+        )
+        context.coordinator.cameraExecutor = cameraExecutor
+        context.coordinator.depthExecutor = depthExecutor
         context.coordinator.model = model
         context.coordinator.installationToken = model.installPreviewTargets(
-            activate: { generation in executor.activate(generation: generation) },
-            enqueue: { sampleBuffer, generation in
-                executor.enqueue(sampleBuffer, generation: generation)
-            },
-            flush: { generation in executor.flush(invalidatedBy: generation) }
+            camera: PreviewRenderTargets(
+                activate: { generation in cameraExecutor.activate(generation: generation) },
+                enqueue: { sampleBuffer, generation in
+                    cameraExecutor.enqueue(sampleBuffer, generation: generation)
+                },
+                flush: { generation in cameraExecutor.flush(invalidatedBy: generation) }
+            ),
+            depth: PreviewRenderTargets(
+                activate: { generation in depthExecutor.activate(generation: generation) },
+                enqueue: { sampleBuffer, generation in
+                    depthExecutor.enqueue(sampleBuffer, generation: generation)
+                },
+                flush: { generation in depthExecutor.flush(invalidatedBy: generation) }
+            )
         )
+        view.setDepthVisible(showsDepth)
         return view
     }
 
-    func updateUIView(_ uiView: CameraPreviewContainerView, context: Context) {
-        uiView.updateDisplayGeometry()
+    func updateUIView(_ uiView: PreviewPairContainerView, context: Context) {
+        uiView.setDepthVisible(showsDepth)
+        uiView.setNeedsLayout()
     }
 
     static func dismantleUIView(
-        _ uiView: CameraPreviewContainerView,
+        _ uiView: PreviewPairContainerView,
         coordinator: Coordinator
     ) {
         guard let token = coordinator.installationToken else { return }
         coordinator.installationToken = nil
         coordinator.model?.uninstallPreviewTargets(token: token)
-        coordinator.executor?.teardown()
-        coordinator.executor = nil
+        coordinator.cameraExecutor?.teardown()
+        coordinator.depthExecutor?.teardown()
+        coordinator.cameraExecutor = nil
+        coordinator.depthExecutor = nil
         coordinator.model = nil
     }
 }

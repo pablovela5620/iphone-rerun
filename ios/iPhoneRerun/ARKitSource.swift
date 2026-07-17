@@ -18,6 +18,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
         var previewFrame: PreviewFrameCallback?
+        var depthPreviewFrame: PreviewFrameCallback?
         var counters: (@Sendable (Int) -> Void)?
         var error: (@Sendable (String) -> Void)?
     }
@@ -32,6 +33,10 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var generation: UInt64 = 0
     private var depthEnabled = false
     private let previewHandoff = PreviewFrameHandoff(labelSuffix: "arkit", logPrefix: "arkit")
+    private let depthPreviewHandoff = DepthPreviewFrameHandoff(
+        labelSuffix: "arkit",
+        errorHandler: { appLog.error("arkit: \($0)") }
+    )
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -44,6 +49,10 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     var onPreviewFrame: PreviewFrameCallback? {
         get { callbacks.withLock { $0.previewFrame } }
         set { callbacks.withLock { $0.previewFrame = newValue } }
+    }
+    var onDepthPreviewFrame: PreviewFrameCallback? {
+        get { callbacks.withLock { $0.depthPreviewFrame } }
+        set { callbacks.withLock { $0.depthPreviewFrame = newValue } }
     }
     var onCounters: (@Sendable (Int) -> Void)? {
         get { callbacks.withLock { $0.counters } }
@@ -222,6 +231,19 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
                 data,
                 metadata
             )
+            if let depth = metadata.depth,
+               let preview = self.callbacks.withLock({ $0.depthPreviewFrame }) {
+                self.depthPreviewHandoff.submit(
+                    depth: PackedDepthBuffer(
+                        width: Int(depth.width),
+                        height: Int(depth.height),
+                        rowStrideBytes: Int(depth.width) * 2,
+                        data: depth.depthMillimetersLE
+                    ),
+                    presentationTimeStamp: presentationTimeStamp,
+                    target: preview
+                )
+            }
         }
         if let preview = callbacks.withLock({ $0.previewFrame }) {
             previewHandoff.submit(

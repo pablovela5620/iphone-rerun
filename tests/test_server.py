@@ -12,8 +12,9 @@ import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
+from iphone_rerun.node_health import StreamHealth
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
-from iphone_rerun.server import AppliedStreamHealth, CoordinatorServer, StreamHealth
+from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.samples import (
     MotionAttitudeEvent,
     CalibrationEvent,
@@ -34,6 +35,7 @@ from iphone_rerun.streams import (
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
+from iphone_rerun.status import AppliedStreamStatus
 from iphone_rerun.v1 import (
     calibration_pb2,
     capability_pb2,
@@ -557,8 +559,8 @@ async def test_calibration_control_message_updates_health_and_sink(
 
     health = coordinator.health
     calibration = health.calibrations[VIDEO_ULTRAWIDE]
-    assert calibration.intrinsics_fx_fy_cx_cy == pytest.approx((494.3, 494.0, 640.0, 360.0))
-    assert calibration.resolution_wh == (1280, 720)
+    assert (calibration.fx, calibration.fy, calibration.cx, calibration.cy) == pytest.approx((494.3, 494.0, 640.0, 360.0))
+    assert (calibration.width, calibration.height) == (1280, 720)
     assert calibration.parent_stream_id == VIDEO_WIDE
     assert calibration.parent_from_camera == pytest.approx(transform)
     assert calibration.calibration_id == 7
@@ -630,7 +632,8 @@ async def test_dual_lidar_calibration_entry_reaches_health_and_sink(
     )))
     await asyncio.sleep(0.01)
 
-    assert coordinator.health.calibrations[DEPTH_LIDAR].resolution_wh == (1600, 1200)
+    calibration = coordinator.health.calibrations[DEPTH_LIDAR]
+    assert (calibration.width, calibration.height) == (1600, 1200)
     assert [event.stream_id for event in events] == [DEPTH_LIDAR]
     await call.done_writing()
 
@@ -735,7 +738,7 @@ async def test_recording_status_transition_persists_unique_observation_sidecars(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-a", active=True),
     ))
-    coordinator._observed_identities_by_recording["recording-a"] = {first_identity}
+    coordinator._admission.replace_observations("recording-a", {first_identity})
 
     coordinator._apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_READY,
@@ -745,7 +748,7 @@ async def test_recording_status_transition_persists_unique_observation_sidecars(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-b", active=True),
     ))
-    coordinator._observed_identities_by_recording["recording-b"] = {second_identity}
+    coordinator._admission.replace_observations("recording-b", {second_identity})
     coordinator._apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-c", active=True),
@@ -1756,7 +1759,7 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
     """A reconnect exposes no applied or reported state from the old node."""
     coordinator: CoordinatorServer = CoordinatorServer(auto_start=False)
     coordinator._health.applied_configuration = {
-        DEPTH_ARKIT: AppliedStreamHealth(
+        DEPTH_ARKIT: AppliedStreamStatus(
             enabled=True,
             supported=True,
             detail="",

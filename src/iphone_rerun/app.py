@@ -29,6 +29,7 @@ from iphone_rerun.logging_queue import (
     LoggingEnvelope,
     RerunLogEvent,
 )
+from iphone_rerun.node_health import NodeHealth
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
     ArkitPoseEvent,
@@ -40,7 +41,7 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
-from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
+from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer
 from iphone_rerun.streams import (
     ARKIT_CAMERA,
     CameraMode,
@@ -52,11 +53,7 @@ from iphone_rerun.streams import (
     POSE_MOTION,
 )
 from iphone_rerun.status import (
-    AppliedStreamStatus,
-    CalibrationStatus,
-    CapabilityStatus,
     CoordinatorStatus,
-    RecordingStatus,
     StreamStatus,
 )
 
@@ -150,52 +147,18 @@ def build_status(
         viewer_recording_id=viewer_recording_id,
         written_at=time.time() if written_at is None else written_at,
         streams=streams,
-        capabilities={
-            stream_id: CapabilityStatus(
-                supported=capability.supported,
-                detail=capability.detail,
-            )
-            for stream_id, capability in health.capabilities.items()
-        },
-        applied_configuration={
-            stream_id: AppliedStreamStatus(
-                enabled=configuration.enabled,
-                supported=configuration.supported,
-                detail=configuration.detail,
-            )
-            for stream_id, configuration in health.applied_configuration.items()
-        },
+        capabilities=dict(health.capabilities),
+        applied_configuration=dict(health.applied_configuration),
         thermal_state=health.thermal_state,
         battery_level=health.battery_level,
-        recording=RecordingStatus(
-            recording_id=health.recording.recording_id,
-            active=health.recording.active,
-            segment_index=health.recording.segment_index,
-            incomplete=health.recording.incomplete,
-            detail=health.recording.detail,
-        ),
+        recording=health.recording,
         association_matches=health.association_matches,
         association_video_orphans=health.association_video_orphans,
         association_pose_orphans=health.association_pose_orphans,
         association_video_evictions=health.association_video_evictions,
         association_pose_evictions=health.association_pose_evictions,
         logging_dropped_events=health.logging_dropped_events,
-        calibrations={
-            stream_id: CalibrationStatus(
-                session_id=calibration.session_id,
-                stream_epoch=calibration.stream_epoch,
-                fx=calibration.intrinsics_fx_fy_cx_cy[0],
-                fy=calibration.intrinsics_fx_fy_cx_cy[1],
-                cx=calibration.intrinsics_fx_fy_cx_cy[2],
-                cy=calibration.intrinsics_fx_fy_cx_cy[3],
-                width=calibration.resolution_wh[0],
-                height=calibration.resolution_wh[1],
-                parent_stream_id=calibration.parent_stream_id,
-                parent_from_camera=calibration.parent_from_camera,
-                calibration_id=calibration.calibration_id,
-            )
-            for stream_id, calibration in health.calibrations.items()
-        },
+        calibrations=dict(health.calibrations),
     )
 
 

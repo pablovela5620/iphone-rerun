@@ -5,15 +5,17 @@ import json
 from serde.json import from_json, to_json
 
 from iphone_rerun.app import STATUS_SCHEMA_VERSION, build_status
-from iphone_rerun.server import (
-    AppliedStreamHealth,
-    CapabilityHealth,
-    CalibrationHealth,
+from iphone_rerun.node_health import (
     NodeHealth,
-    RecordingHealth,
     StreamHealth,
 )
-from iphone_rerun.status import CoordinatorStatus
+from iphone_rerun.status import (
+    AppliedStreamStatus,
+    CalibrationStatus,
+    CapabilityStatus,
+    CoordinatorStatus,
+    RecordingStatus,
+)
 from iphone_rerun.streams import DEPTH_ARKIT, POSE_ARKIT, VIDEO_ULTRAWIDE, VIDEO_WIDE
 
 
@@ -35,27 +37,33 @@ def test_status_schema_seven_contains_viewer_recording_and_multimodal_health() -
         last_error="",
         thermal_state="fair",
         battery_level=0.75,
-        recording=RecordingHealth(
+        recording=RecordingStatus(
             recording_id="recording-1",
             active=True,
             segment_index=4,
+            incomplete=False,
+            detail="",
         ),
         capabilities={
-            DEPTH_ARKIT: CapabilityHealth(supported=False, detail="no LiDAR")
+            DEPTH_ARKIT: CapabilityStatus(supported=False, detail="no LiDAR")
         },
         calibrations={
-                VIDEO_ULTRAWIDE: CalibrationHealth(
-                    session_id="session",
-                    stream_epoch=3,
-                intrinsics_fx_fy_cx_cy=(494.3, 494.0, 640.0, 360.0),
-                resolution_wh=(1280, 720),
+            VIDEO_ULTRAWIDE: CalibrationStatus(
+                session_id="session",
+                stream_epoch=3,
+                fx=494.3,
+                fy=494.0,
+                cx=640.0,
+                cy=360.0,
+                width=1280,
+                height=720,
                 parent_stream_id=VIDEO_WIDE,
                 parent_from_camera=tuple(float(index) for index in range(16)),
                 calibration_id=7,
             )
         },
         applied_configuration={
-            DEPTH_ARKIT: AppliedStreamHealth(
+            DEPTH_ARKIT: AppliedStreamStatus(
                 enabled=False,
                 supported=False,
                 detail="no LiDAR",

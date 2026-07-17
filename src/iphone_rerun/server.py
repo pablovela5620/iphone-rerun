@@ -1,20 +1,37 @@
 """Async gRPC coordinator for the V4 sensor protocol."""
 
 import asyncio
-import math
 import time
 from _thread import LockType
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Any, Final, Literal, TypeAlias
+from typing import Any, Final, Protocol, TypeVar
 from uuid import uuid4
 
 import grpc
 
 from iphone_rerun.association import AssociationStats
+from iphone_rerun.admission import (
+    Admission,
+    AdmissionLedger,
+    ControlFence,
+    Rejection,
+    StreamName,
+    allowed_calibration_streams,
+    camera_mode_from_wire,
+)
+from iphone_rerun.node_health import (
+    CalibrationAdmission,
+    CalibrationLedger,
+    HealthState,
+    NodeHealth,
+    StreamHealth,
+    capabilities_from_proto,
+    recording_from_proto,
+)
 from iphone_rerun.observations import (
     LiveObservationSidecar,
     ObservedIdentity,
@@ -30,18 +47,14 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
     pose_event_from_proto,
 )
-from iphone_rerun.status import ThermalStatus
+from iphone_rerun.sample_validation import (
+    _validate_depth_sample,
+    _validate_image_layout,
+    _validate_pose_sample,
+)
+from iphone_rerun.status import AppliedStreamStatus, CapabilityStatus, RecordingStatus, ThermalStatus
 from iphone_rerun.streams import (
-    ARKIT_CAMERA,
-    CONFIDENCE_ARKIT,
-    DEPTH_ARKIT,
-    DEPTH_LIDAR,
-    DUAL_CAMERA,
-    IMU_MOTION,
-    POSE_ARKIT,
-    POSE_MOTION,
-    VIDEO_ULTRAWIDE,
-    VIDEO_WIDE,
+    CameraMode,
 )
 from iphone_rerun.transfer_server import TransferServicer
 from iphone_rerun.v1 import (
@@ -67,41 +80,16 @@ THERMAL_STATE_NAMES: Final[dict[int, ThermalStatus]] = {
     capability_pb2.THERMAL_STATE_CRITICAL: "critical",
 }
 
-# Exact camera-mode -> stream-id admission contract for camera-specific RPCs.
-_ALLOWED_STREAMS_BY_CAMERA: Final[dict[str, dict[str, frozenset[str]]]] = {
-    "video": {
-        ARKIT_CAMERA: frozenset({VIDEO_WIDE}),
-        DUAL_CAMERA: frozenset({VIDEO_WIDE, VIDEO_ULTRAWIDE}),
-    },
-    "pose": {
-        ARKIT_CAMERA: frozenset({POSE_ARKIT}),
-        DUAL_CAMERA: frozenset({POSE_MOTION}),
-    },
-    "depth": {
-        ARKIT_CAMERA: frozenset({DEPTH_ARKIT}),
-        DUAL_CAMERA: frozenset({DEPTH_LIDAR}),
-    },
-    "confidence": {
-        ARKIT_CAMERA: frozenset({CONFIDENCE_ARKIT}),
-        DUAL_CAMERA: frozenset(),
-    },
-}
+class IdentitySample(Protocol):
+    """Structural boundary shared by all streamed sample protobufs."""
+
+    identity: common_pb2.SampleIdentity
+    """Protocol identity carried by the sample."""
 
 
-@dataclass(frozen=True, slots=True)
-class ControlFence:
-    """Immutable Control ownership captured when a data RPC starts."""
-
-    connection_token: str
-    """Opaque token identifying the owning Control RPC."""
-    generation: int
-    """Monotonic generation of the owning Control RPC."""
-    camera: str
-    """Camera mode advertised by the owning Control hello."""
-
-HealthState: TypeAlias = Literal[
-    "disconnected", "connected", "ready", "streaming", "stalled", "error"
-]
+SampleT = TypeVar("SampleT", bound=IdentitySample)
+EventT = TypeVar("EventT")
+SummaryT = TypeVar("SummaryT")
 
 
 def _rolling_rate(times: deque[float]) -> float:
@@ -114,214 +102,6 @@ def _rolling_rate(times: deque[float]) -> float:
     return (len(times) - 1) / elapsed
 
 
-def _validate_image_layout(
-    width: int,
-    height: int,
-    row_stride: int,
-    bytes_per_pixel: int,
-    data: bytes,
-) -> bool:
-    """Return whether an image payload has valid dimensions, stride, and size."""
-    return (
-        width > 0
-        and height > 0
-        and row_stride >= width * bytes_per_pixel
-        and len(data) == row_stride * height
-    )
-
-
-@dataclass(slots=True)
-class StreamHealth:
-    """Observable sequence and receive health for one logical stream."""
-
-    stream_epoch: int = 0
-    """Most recent accepted stream epoch."""
-    last_sequence: int = 0
-    """Most recent accepted sequence."""
-    sample_count: int = 0
-    """Accepted samples in this coordinator session."""
-    keyframe_count: int = 0
-    """Accepted keyframes; always zero for non-video streams."""
-    observed_drops: int = 0
-    """Sequence gaps, duplicates, and stale-session samples."""
-    last_sample_monotonic: float | None = None
-    """Coordinator receive time of the latest accepted sample."""
-    approx_rate_hz: float = 0.0
-    """Approximate receive rate over the rolling stream window."""
-    local_drops: int = 0
-    """Node-reported bounded-queue drops for this stream."""
-    queue_depth: int = 0
-    """Latest node-reported queue depth."""
-    reported_rate_hz: float = 0.0
-    """Latest node-reported production rate."""
-
-
-@dataclass(frozen=True, slots=True)
-class CapabilityHealth:
-    """One node-advertised stream capability."""
-
-    supported: bool
-    """Whether the stream can be produced on this device."""
-    detail: str
-    """Human-readable capability detail."""
-
-
-@dataclass(frozen=True, slots=True)
-class AppliedStreamHealth:
-    """One node-applied stream configuration."""
-
-    enabled: bool
-    """Whether the stream is currently enabled."""
-    supported: bool
-    """Whether the node supports the stream."""
-    detail: str
-    """Human-readable application detail."""
-
-
-@dataclass(frozen=True, slots=True)
-class RecordingHealth:
-    """Node-owned local recording state surfaced by the coordinator."""
-
-    recording_id: str = ""
-    """Stable node-generated recording identifier."""
-    active: bool = False
-    """Whether device-local recording is active."""
-    segment_index: int = 0
-    """Currently open or most recent segment index."""
-    incomplete: bool = False
-    """Whether the recording has a known authoritative gap or partial."""
-    detail: str = ""
-    """Machine-readable incomplete-state detail."""
-
-
-@dataclass(frozen=True, slots=True)
-class CalibrationHealth:
-    """Latest epoch calibration for one advertised video stream."""
-
-    session_id: str
-    """Coordinator session for which this calibration is valid."""
-    stream_epoch: int
-    """Capture epoch for which this calibration is valid."""
-    intrinsics_fx_fy_cx_cy: tuple[float, float, float, float]
-    """Focal lengths and principal point at streamed resolution."""
-    resolution_wh: tuple[int, int]
-    """Streamed width and height."""
-    parent_stream_id: str
-    """Reference stream id, or empty for the rig root."""
-    parent_from_camera: tuple[float, ...]
-    """Column-major 4x4 camera-to-parent transform, or empty."""
-    calibration_id: int
-    """Node-owned calibration revision."""
-
-
-def _recording_from_proto(recording: control_pb2.RecordingState) -> RecordingHealth:
-    """Map a protobuf recording state into the domain health boundary."""
-    return RecordingHealth(
-        recording_id=recording.recording_id,
-        active=recording.active,
-        segment_index=recording.segment_index,
-        incomplete=recording.incomplete,
-        detail=recording.detail,
-    )
-
-
-def _applied_from_proto(
-    streams: Iterable[capability_pb2.AppliedStreamConfig],
-) -> dict[str, AppliedStreamHealth]:
-    """Map protobuf applied-stream values into the domain health boundary."""
-    return {
-        stream.stream_id: AppliedStreamHealth(
-            enabled=stream.enabled,
-            supported=stream.supported,
-            detail=stream.detail,
-        )
-        for stream in streams
-    }
-
-
-@dataclass(slots=True)
-class NodeHealth:
-    """Observable coordinator snapshot for the current or latest node.
-
-    Flat stream fields describe the video stream; ``streams`` contains
-    per-stream detail. Observed drops remain aggregated across all streams.
-    """
-
-    state: HealthState = "disconnected"
-    """Coordinator-derived lifecycle state."""
-    session_id: str = ""
-    """Coordinator process session identifier."""
-    node_id: str = ""
-    """Stable sensor-node identifier."""
-    model: str = ""
-    """Device model reported during handshake."""
-    camera: str = ""
-    """Capture source reported during handshake."""
-    stream_epoch: int = 0
-    """Most recent stream epoch."""
-    last_sequence: int = 0
-    """Most recent accepted or reported sequence."""
-    sample_count: int = 0
-    """Accepted samples in this coordinator session."""
-    keyframe_count: int = 0
-    """Accepted keyframes in this coordinator session."""
-    last_sample_monotonic: float | None = None
-    """Coordinator receive time of the latest accepted sample."""
-    approx_rate_hz: float = 0.0
-    """Approximate receive rate over the rolling sample window."""
-    local_drops: int = 0
-    """Node-reported bounded-queue drops for the active epoch."""
-    observed_drops: int = 0
-    """Sequence gaps and stale-session samples observed by coordinator."""
-    last_capture_to_send_ns: int = 0
-    """Latest node-reported capture-to-send latency."""
-    last_error: str = ""
-    """Latest node or protocol error."""
-    last_ack_state: int = control_pb2.NODE_STATE_UNSPECIFIED
-    """Node state from the latest matching command acknowledgement."""
-    capture_to_send_ms_mean: float = 0.0
-    """Rolling mean node capture-to-send latency in milliseconds."""
-    capture_to_send_ms_max: float = 0.0
-    """Rolling maximum node capture-to-send latency in milliseconds."""
-    streams: dict[str, StreamHealth] = field(default_factory=dict)
-    """Per-logical-stream receive and sequence health."""
-    capabilities: dict[str, CapabilityHealth] = field(default_factory=dict)
-    """Capabilities advertised by the current node."""
-    calibrations: dict[str, CalibrationHealth] = field(default_factory=dict)
-    """Latest reported calibration keyed by video stream id."""
-    applied_configuration: dict[str, AppliedStreamHealth] = field(default_factory=dict)
-    """Latest full applied stream configuration."""
-    thermal_state: ThermalStatus = "unspecified"
-    """Latest node-reported thermal state mapped at the protobuf boundary."""
-    battery_level: float = -1.0
-    """Battery fraction, or negative one when unavailable."""
-    association_matches: int = 0
-    """Exact ARKit video/pose capture-key matches."""
-    association_video_orphans: int = 0
-    """Currently pending ARKit video samples without pose."""
-    association_pose_orphans: int = 0
-    """Currently pending ARKit pose samples without video."""
-    association_video_evictions: int = 0
-    """Video orphans evicted from bounded verification state."""
-    association_pose_evictions: int = 0
-    """Pose orphans evicted from bounded verification state."""
-    logging_dropped_events: int = 0
-    """Disposable live-logging events dropped by the coordinator worker."""
-    recording: RecordingHealth = field(default_factory=RecordingHealth)
-    """Latest node-owned device-local recording state."""
-
-    def last_frame_age_seconds(self, now: float) -> float | None:
-        """Return elapsed time since the latest accepted sample.
-
-        Args:
-            now: Current coordinator monotonic time.
-
-        Returns:
-            Age in seconds, or None before any sample has arrived.
-        """
-        if self.last_sample_monotonic is None:
-            return None
-        return max(0.0, now - self.last_sample_monotonic)
 
 
 class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
@@ -372,8 +152,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self.auto_start: bool = auto_start
         self.transfer: TransferServicer = TransferServicer(transfer_root)
         self._observation_root: Path = transfer_root / "observations"
-        self._observed_identities_by_recording: dict[str, set[ObservedIdentity]] = {}
         self.session_id: str = uuid4().hex
+        self._admission: AdmissionLedger = AdmissionLedger()
+        self._calibrations: CalibrationLedger = CalibrationLedger(
+            session_id=self.session_id
+        )
         self._server: grpc.aio.Server | None = None
         self._health: NodeHealth = NodeHealth(session_id=self.session_id)
         self._health_lock: LockType = Lock()
@@ -389,10 +172,6 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._capture_to_send_ms_sum: float = 0.0
         self._stale_session_logged: bool = False
         self._streaming_since_monotonic: float | None = None
-        self._highest_epochs: dict[tuple[str, str], int] = {}
-        self._last_sequences: dict[tuple[str, str, int], int] = {}
-        self._last_capture_ids: dict[tuple[str, str, int], int] = {}
-        self._highest_source_timestamps: dict[tuple[str, str, str], int] = {}
 
     @property
     def port(self) -> int:
@@ -429,7 +208,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         return snapshot
 
     @property
-    def camera(self) -> str:
+    def camera(self) -> CameraMode | str:
         """Return the current capture source without building a snapshot."""
         with self._health_lock:
             return self._health.camera
@@ -437,7 +216,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     def supports_stream(self, stream_id: str) -> bool:
         """Return whether the current node truthfully advertises a stream."""
         with self._health_lock:
-            capability: CapabilityHealth | None = self._health.capabilities.get(stream_id)
+            capability: CapabilityStatus | None = self._health.capabilities.get(stream_id)
             return capability is not None and capability.supported
 
     def record_association_stats(self, stats: AssociationStats) -> None:
@@ -563,21 +342,47 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         if pending_commands is None:
             raise RuntimeError("no node is connected")
         if command_type == control_pb2.COMMAND_TYPE_START:
-            camera_mode: str = self.camera
-            prepared: bool = await asyncio.get_running_loop().run_in_executor(
-                None,
-                self._on_capture_start,
-                camera_mode,
+            command_id: str | None = await self._prepare_and_enqueue_start(
+                connection_token,
+                command_queue,
+                pending_commands,
             )
-            if not prepared:
-                raise RuntimeError("capture preparation failed; retry START")
+            if command_id is not None:
+                return command_id
             if (
                 self._connection_token != connection_token
                 or self._command_queue is not command_queue
                 or self._pending_commands.get(connection_token) is not pending_commands
             ):
                 raise RuntimeError("connection changed while preparing START; retry")
+            raise RuntimeError("capture preparation failed; retry START")
         return self._enqueue_command(command_type, command_queue, pending_commands)
+
+    async def _prepare_and_enqueue_start(
+        self,
+        connection_token: str,
+        command_queue: asyncio.Queue[control_pb2.CoordinatorMessage],
+        pending_commands: set[str],
+    ) -> str | None:
+        """Prepare capture and enqueue START if Control ownership is unchanged."""
+        camera_mode: CameraMode | str = self.camera
+        prepared: bool = await asyncio.get_running_loop().run_in_executor(
+            None,
+            self._on_capture_start,
+            camera_mode,
+        )
+        if (
+            not prepared
+            or self._connection_token != connection_token
+            or self._command_queue is not command_queue
+            or self._pending_commands.get(connection_token) is not pending_commands
+        ):
+            return None
+        return self._enqueue_command(
+            control_pb2.COMMAND_TYPE_START,
+            command_queue,
+            pending_commands,
+        )
 
     @staticmethod
     def _enqueue_command(
@@ -627,20 +432,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._command_queue = command_queue
         self._pending_commands[connection_token] = pending_commands
         self._pending_configurations[connection_token] = pending_configurations
-        # Source timestamps are comparable only within one node boot, and a
-        # reboot always produces a new hello (mach_absolute restarts near
-        # zero). Stale-sample regressions this guard exists for cannot cross
-        # a Control connection: their RPCs die with the old peer.
-        self._highest_source_timestamps = {
-            key: timestamp
-            for key, timestamp in self._highest_source_timestamps.items()
-            if key[0] != hello.node_id
-        }
+        self._admission.reset_node_timestamps(hello.node_id)
+        camera: CameraMode | str = camera_mode_from_wire(hello.camera)
         with self._health_lock:
+            self._calibrations.reset(hello.node_id, self.session_id)
             self._health.state = "connected"
             self._health.node_id = hello.node_id
             self._health.model = hello.model
-            self._health.camera = hello.camera
+            self._health.camera = camera
             self._health.stream_epoch = 0
             self._health.last_sequence = 0
             self._health.sample_count = 0
@@ -651,16 +450,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.last_capture_to_send_ns = 0
             self._health.streams = {}
             self._health.applied_configuration = {}
-            self._health.capabilities = {
-                stream.stream_id: CapabilityHealth(
-                    supported=stream.supported,
-                    detail=stream.detail,
-                )
-                for stream in hello.capabilities.streams
-            }
-            self._health.calibrations = {}
+            self._health.capabilities = capabilities_from_proto(
+                hello.capabilities.streams
+            )
+            self._health.calibrations = self._calibrations.calibrations
             self._health.last_error = ""
-            self._health.recording = _recording_from_proto(hello.recording)
+            self._health.recording = recording_from_proto(hello.recording)
 
         consumer_task: asyncio.Task[None] = asyncio.create_task(
             self._consume_control(
@@ -678,25 +473,13 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 )
             )
             if self.auto_start and self._connection_token == connection_token:
-                camera_mode: str = self.camera
-                prepared: bool = await asyncio.get_running_loop().run_in_executor(
-                    None,
-                    self._on_capture_start,
-                    camera_mode,
-                )
-                if not prepared:
-                    return
-                if (
-                    self._connection_token != connection_token
-                    or self._command_queue is not command_queue
-                    or self._pending_commands.get(connection_token) is not pending_commands
-                ):
-                    return
-                self._enqueue_command(
-                    control_pb2.COMMAND_TYPE_START,
+                command_id: str | None = await self._prepare_and_enqueue_start(
+                    connection_token,
                     command_queue,
                     pending_commands,
                 )
+                if command_id is None:
+                    return
             while True:
                 if self._connection_token != connection_token:
                     return
@@ -758,51 +541,21 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     def _apply_calibration(self, report: calibration_pb2.CalibrationReport) -> None:
         """Validate and publish one epoch-scoped camera-rig report."""
         with self._health_lock:
-            # The report rides the ordered control stream right after the
-            # start ack, so it can arrive BEFORE the first status or sample
-            # teaches health the new epoch. Only regressions are stale;
-            # a future epoch is the capture that is about to stream.
-            if (
-                report.node_id != self._health.node_id
-                or report.session_id != self.session_id
-                or report.stream_epoch < self._health.stream_epoch
-            ):
-                self._health.observed_drops += len(report.cameras)
-                return
-            events: list[CalibrationEvent] = []
-            for camera in report.cameras:
-                capability: CapabilityHealth | None = self._health.capabilities.get(camera.stream_id)
-                calibration_stream_matches: bool = (
-                    camera.stream_id.startswith("video/")
-                    or (
-                        camera.stream_id == DEPTH_LIDAR
-                        and self._health.camera == DUAL_CAMERA
-                    )
-                )
-                if (
-                    not calibration_stream_matches
-                    or capability is None
-                    or not capability.supported
-                ):
-                    self._health.observed_drops += 1
-                    continue
-                event: CalibrationEvent = CalibrationEvent.from_camera_proto(
-                    camera,
-                    node_id=report.node_id,
-                    session_id=report.session_id,
-                    stream_epoch=report.stream_epoch,
-                )
-                self._health.calibrations[camera.stream_id] = CalibrationHealth(
-                    session_id=report.session_id,
-                    stream_epoch=report.stream_epoch,
-                    intrinsics_fx_fy_cx_cy=event.intrinsics_fx_fy_cx_cy,
-                    resolution_wh=event.resolution_wh,
-                    parent_stream_id=event.parent_stream_id,
-                    parent_from_camera=event.parent_from_camera,
-                    calibration_id=event.calibration_id,
-                )
-                events.append(event)
-        for event in events:
+            supported_streams: frozenset[str] = frozenset(
+                stream_id
+                for stream_id, capability in self._health.capabilities.items()
+                if capability.supported
+            )
+            allowed_streams: frozenset[str] = allowed_calibration_streams(
+                self._health.camera,
+                supported_streams,
+            )
+            admission: CalibrationAdmission = self._calibrations.accept(
+                report,
+                allowed_streams,
+            )
+            self._health.observed_drops += admission.rejected_count
+        for event in admission.events:
             self._on_calibration(event)
 
     def _apply_configuration(
@@ -818,16 +571,16 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     def _validated_applied_configuration(
         self,
         streams: Iterable[capability_pb2.AppliedStreamConfig],
-    ) -> dict[str, AppliedStreamHealth]:
+    ) -> dict[str, AppliedStreamStatus]:
         """Validate node-reported applied state against advertised capability."""
-        validated: dict[str, AppliedStreamHealth] = {}
+        validated: dict[str, AppliedStreamStatus] = {}
         for stream in streams:
-            capability: CapabilityHealth | None = self._health.capabilities.get(
+            capability: CapabilityStatus | None = self._health.capabilities.get(
                 stream.stream_id
             )
             if capability is None:
                 continue
-            validated[stream.stream_id] = AppliedStreamHealth(
+            validated[stream.stream_id] = AppliedStreamStatus(
                 enabled=stream.enabled and capability.supported,
                 supported=capability.supported,
                 detail=capability.detail or stream.detail,
@@ -847,8 +600,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         recording_to_persist: str = ""
         with self._health_lock:
             previous_state: HealthState = self._health.state
-            previous_recording: RecordingHealth = self._health.recording
-            updated_recording: RecordingHealth = _recording_from_proto(status.recording)
+            previous_recording: RecordingStatus = self._health.recording
+            updated_recording: RecordingStatus = recording_from_proto(status.recording)
             if (
                 previous_recording.active
                 and previous_recording.recording_id
@@ -859,13 +612,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             ):
                 recording_to_persist = previous_recording.recording_id
             self._health.state = state_names.get(status.state, "connected")
-            if status.stream_epoch != self._health.stream_epoch:
-                self._health.calibrations = {
-                    stream_id: calibration
-                    for stream_id, calibration in self._health.calibrations.items()
-                    if calibration.session_id == self.session_id
-                    and calibration.stream_epoch == status.stream_epoch
-                }
+            self._calibrations.observe_epoch(self.session_id, status.stream_epoch)
             self._health.stream_epoch = status.stream_epoch
             self._health.last_sequence = status.last_sequence
             self._health.local_drops = status.local_drops
@@ -886,7 +633,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 stream_health.reported_rate_hz = 0.0
             telemetry: capability_pb2.StreamTelemetry
             for telemetry in status.streams:
-                capability: CapabilityHealth | None = self._health.capabilities.get(
+                capability: CapabilityStatus | None = self._health.capabilities.get(
                     telemetry.stream_id
                 )
                 if capability is None or not capability.supported:
@@ -911,37 +658,18 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> video_pb2.VideoStreamSummary:
         """Accept one ordered client-streaming video RPC."""
-        fence: ControlFence = await self._require_active_peer(context, "video")
-        received_count: int = 0
-        async for sample in request_iterator:
-            identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity,
-                context,
-                "video",
-                fence,
-            )
-            if acceptance is None:
-                continue
-            gap: int = acceptance[0]
-            receive_monotonic: float = acceptance[1]
-            event: VideoSampleEvent = VideoSampleEvent.from_proto(
-                sample,
-                receive_monotonic=receive_monotonic,
-                admission_camera=acceptance[2],
-                control_generation=acceptance[3],
-            )
-            self._on_sample(event)
-            received_count += 1
-            capture_to_send_ns: int = sample.send_timestamp_ns - identity.source_timestamp_ns
-            self._record_accepted_sample(
-                identity=identity,
-                receive_monotonic=receive_monotonic,
-                gap=gap,
-                keyframe=sample.keyframe,
-                capture_to_send_ns=capture_to_send_ns,
-            )
-        return video_pb2.VideoStreamSummary(received_count=received_count)
+        return await self._consume_stream(
+            request_iterator, context, stream_name="video",
+            to_event=lambda sample, admission: VideoSampleEvent.from_proto(
+                sample, receive_monotonic=admission.receive_monotonic,
+                admission_camera=admission.camera,
+                control_generation=admission.control_generation,
+            ),
+            on_event=self._on_sample,
+            summary_factory=lambda count: video_pb2.VideoStreamSummary(received_count=count),
+            keyframe=lambda sample: sample.keyframe,
+            capture_to_send_ns=lambda sample: sample.send_timestamp_ns - sample.identity.source_timestamp_ns,
+        )
 
     async def StreamPoses(
         self,
@@ -949,35 +677,17 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> pose_pb2.PoseStreamSummary:
         """Accept one ordered client-streaming full-pose or attitude RPC."""
-        fence: ControlFence = await self._require_active_peer(context, "pose")
-        received_count: int = 0
-        async for sample in request_iterator:
-            identity: common_pb2.SampleIdentity = sample.identity
-            await self._validate_pose_sample(sample, context)
-            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity,
-                context,
-                "pose",
-                fence,
-            )
-            if acceptance is None:
-                continue
-            gap: int = acceptance[0]
-            receive_monotonic: float = acceptance[1]
-            event: PoseSampleEvent = pose_event_from_proto(
-                sample,
-                receive_monotonic=receive_monotonic,
-                admission_camera=acceptance[2],
-                control_generation=acceptance[3],
-            )
-            self._on_pose(event)
-            received_count += 1
-            self._record_accepted_sample(
-                identity=identity,
-                receive_monotonic=receive_monotonic,
-                gap=gap,
-            )
-        return pose_pb2.PoseStreamSummary(received_count=received_count)
+        return await self._consume_stream(
+            request_iterator, context, stream_name="pose",
+            to_event=lambda sample, admission: pose_event_from_proto(
+                sample, receive_monotonic=admission.receive_monotonic,
+                admission_camera=admission.camera,
+                control_generation=admission.control_generation,
+            ),
+            on_event=self._on_pose,
+            summary_factory=lambda count: pose_pb2.PoseStreamSummary(received_count=count),
+            validate=_validate_pose_sample,
+        )
 
     async def StreamImu(
         self,
@@ -985,25 +695,16 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> imu_pb2.ImuStreamSummary:
         """Accept one ordered client-streaming raw IMU RPC."""
-        fence: ControlFence = await self._require_active_peer(context, "imu")
-        received_count: int = 0
-        async for sample in request_iterator:
-            identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity, context, "imu", fence
-            )
-            if acceptance is None:
-                continue
-            event: ImuSampleEvent = ImuSampleEvent.from_proto(
-                sample,
-                receive_monotonic=acceptance[1],
-                admission_camera=acceptance[2],
-                control_generation=acceptance[3],
-            )
-            self._on_imu(event)
-            received_count += 1
-            self._record_accepted_sample(identity, acceptance[1], acceptance[0])
-        return imu_pb2.ImuStreamSummary(received_count=received_count)
+        return await self._consume_stream(
+            request_iterator, context, stream_name="imu",
+            to_event=lambda sample, admission: ImuSampleEvent.from_proto(
+                sample, receive_monotonic=admission.receive_monotonic,
+                admission_camera=admission.camera,
+                control_generation=admission.control_generation,
+            ),
+            on_event=self._on_imu,
+            summary_factory=lambda count: imu_pb2.ImuStreamSummary(received_count=count),
+        )
 
     async def StreamDepth(
         self,
@@ -1011,27 +712,18 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> depth_pb2.DepthStreamSummary:
         """Accept one ordered client-streaming uint16 millimeter depth RPC."""
-        fence: ControlFence = await self._require_active_peer(context, "depth")
-        received_count: int = 0
-        async for sample in request_iterator:
-            await self._validate_depth_sample(sample, context)
-            identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity, context, "depth", fence
-            )
-            if acceptance is None:
-                continue
-            event: DepthSampleEvent = DepthSampleEvent.from_proto(
-                sample,
-                receive_monotonic=acceptance[1],
-                admission_camera=acceptance[2],
-                control_generation=acceptance[3],
-            )
-            if self.supports_stream(identity.stream_id):
-                self._on_depth(event)
-            received_count += 1
-            self._record_accepted_sample(identity, acceptance[1], acceptance[0])
-        return depth_pb2.DepthStreamSummary(received_count=received_count)
+        return await self._consume_stream(
+            request_iterator, context, stream_name="depth",
+            to_event=lambda sample, admission: DepthSampleEvent.from_proto(
+                sample, receive_monotonic=admission.receive_monotonic,
+                admission_camera=admission.camera,
+                control_generation=admission.control_generation,
+            ),
+            on_event=self._on_depth,
+            summary_factory=lambda count: depth_pb2.DepthStreamSummary(received_count=count),
+            validate=_validate_depth_sample,
+            should_emit=lambda identity: self.supports_stream(identity.stream_id),
+        )
 
     async def StreamConfidence(
         self,
@@ -1039,94 +731,67 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> depth_pb2.ConfidenceStreamSummary:
         """Accept one ordered client-streaming ARKit confidence RPC."""
-        fence: ControlFence = await self._require_active_peer(context, "confidence")
+        return await self._consume_stream(
+            request_iterator, context, stream_name="confidence",
+            to_event=lambda sample, admission: ConfidenceSampleEvent.from_proto(
+                sample, receive_monotonic=admission.receive_monotonic,
+                admission_camera=admission.camera,
+                control_generation=admission.control_generation,
+            ),
+            on_event=self._on_confidence,
+            summary_factory=lambda count: depth_pb2.ConfidenceStreamSummary(received_count=count),
+            validate=lambda sample: (
+                None
+                if _validate_image_layout(
+                    sample.width, sample.height, sample.row_stride_bytes, 1, sample.data
+                )
+                else "invalid confidence image layout"
+            ),
+            should_emit=lambda identity: self.supports_stream(identity.stream_id),
+        )
+
+    async def _consume_stream(
+        self,
+        request_iterator: AsyncIterator[SampleT],
+        context: Any,
+        *,
+        stream_name: StreamName,
+        to_event: Callable[[SampleT, Admission], EventT],
+        on_event: Callable[[EventT], None],
+        summary_factory: Callable[[int], SummaryT],
+        validate: Callable[[SampleT], str | None] | None = None,
+        should_emit: Callable[[common_pb2.SampleIdentity], bool] | None = None,
+        keyframe: Callable[[SampleT], bool] | None = None,
+        capture_to_send_ns: Callable[[SampleT], int] | None = None,
+    ) -> SummaryT:
+        """Consume one fenced, ordered sensor stream through shared admission."""
+        fence: ControlFence = await self._require_active_peer(context, stream_name)
         received_count: int = 0
         async for sample in request_iterator:
-            if not _validate_image_layout(
-                sample.width,
-                sample.height,
-                sample.row_stride_bytes,
-                1,
-                sample.data,
-            ):
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid confidence image layout")
+            if validate is not None:
+                rejection_reason: str | None = validate(sample)
+                if rejection_reason is not None:
+                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, rejection_reason)
             identity: common_pb2.SampleIdentity = sample.identity
-            acceptance: tuple[int, float, str, int] | None = await self._accept_identity(
-                identity, context, "confidence", fence
+            admission: Admission | None = await self._accept_identity(
+                identity, context, stream_name, fence
             )
-            if acceptance is None:
+            if admission is None:
                 continue
-            event: ConfidenceSampleEvent = ConfidenceSampleEvent.from_proto(
-                sample,
-                receive_monotonic=acceptance[1],
-                admission_camera=acceptance[2],
-                control_generation=acceptance[3],
-            )
-            if self.supports_stream(identity.stream_id):
-                self._on_confidence(event)
+            event: EventT = to_event(sample, admission)
+            if should_emit is None or should_emit(identity):
+                on_event(event)
             received_count += 1
-            self._record_accepted_sample(identity, acceptance[1], acceptance[0])
-        return depth_pb2.ConfidenceStreamSummary(received_count=received_count)
-
-    @staticmethod
-    async def _validate_depth_sample(sample: depth_pb2.DepthSample, context: Any) -> None:
-        """Reject depth payloads outside the V3 live-wire contract."""
-        if (
-            sample.encoding != depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE
-            or not _validate_image_layout(
-                sample.width,
-                sample.height,
-                sample.row_stride_bytes,
-                2,
-                sample.data,
+            self._record_accepted_sample(
+                identity=identity,
+                receive_monotonic=admission.receive_monotonic,
+                gap=admission.gap,
+                keyframe=False if keyframe is None else keyframe(sample),
+                capture_to_send_ns=(
+                    None if capture_to_send_ns is None else capture_to_send_ns(sample)
+                ),
             )
-            or abs(sample.unit_scale - 0.001) > 1e-9
-            or sample.invalid_value != 0
-        ):
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid V4 depth image")
-
-    @staticmethod
-    async def _validate_pose_sample(sample: pose_pb2.PoseSample, context: Any) -> None:
-        """Reject poses that violate their stream-specific measurement contract."""
-        identity: common_pb2.SampleIdentity = sample.identity
-        quaternion_xyzw: tuple[float, float, float, float] = (
-            sample.pose.quaternion_x,
-            sample.pose.quaternion_y,
-            sample.pose.quaternion_z,
-            sample.pose.quaternion_w,
-        )
-        if not all(math.isfinite(value) for value in quaternion_xyzw) or sum(
-            value * value for value in quaternion_xyzw
-        ) == 0.0:
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "pose quaternion must be finite and nonzero")
-        if identity.stream_id == POSE_MOTION:
-            translation_xyz: tuple[float, float, float] = (
-                sample.pose.translation_x,
-                sample.pose.translation_y,
-                sample.pose.translation_z,
-            )
-            if any(value != 0.0 for value in translation_xyz):
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "motion pose translation must be zero")
-            if sample.HasField("intrinsics"):
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "motion pose must not include intrinsics")
-        elif identity.stream_id == POSE_ARKIT:
-            if not sample.HasField("intrinsics"):
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "ARKit pose requires intrinsics")
-            intrinsics: pose_pb2.CameraIntrinsics = sample.intrinsics
-            values: tuple[float, float, float, float] = (
-                intrinsics.fx,
-                intrinsics.fy,
-                intrinsics.cx,
-                intrinsics.cy,
-            )
-            if (
-                not all(math.isfinite(value) for value in values)
-                or intrinsics.fx <= 0.0
-                or intrinsics.fy <= 0.0
-                or intrinsics.width == 0
-                or intrinsics.height == 0
-            ):
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "ARKit pose intrinsics and resolution must be valid")
+        return summary_factory(received_count)
 
     async def _require_active_peer(self, context: Any, stream_name: str) -> ControlFence:
         """Capture the Control owner of a data RPC sharing its transport peer."""
@@ -1147,125 +812,58 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self,
         identity: common_pb2.SampleIdentity,
         context: Any,
-        stream_name: str,
+        stream_name: StreamName,
         fence: ControlFence,
-    ) -> tuple[int, float, str, int] | None:
+    ) -> Admission | None:
         """Apply generation, mode, capability, identity, and ordering rules."""
-        if (
-            context.peer() != self._control_peer
-            or self._connection_token != fence.connection_token
-            or self._control_generation != fence.generation
-        ):
-            await context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f"{stream_name} RPC belongs to a superseded Control generation",
-            )
         with self._health_lock:
             active_node_id: str = self._health.node_id
-            admission_camera: str = fence.camera
             recording_id: str = self._health.recording.recording_id
-            control_generation: int = fence.generation
-            admitted_stream_id: str = identity.stream_id
-            known_camera: bool = admission_camera in (ARKIT_CAMERA, DUAL_CAMERA)
-            allowed_for_known_camera: frozenset[str] = (
-                frozenset({IMU_MOTION})
-                if stream_name == "imu"
-                else _ALLOWED_STREAMS_BY_CAMERA[stream_name].get(admission_camera, frozenset())
+            capability: CapabilityStatus | None = self._health.capabilities.get(
+                identity.stream_id
             )
-            # Legacy/pre-V4.5 unknown camera strings retain advertised video/*
-            # and imu/motion only. Camera-specific depth and pose stay fenced.
-            stream_matches: bool = (
-                identity.stream_id in allowed_for_known_camera
-                if known_camera
-                else (
-                    (stream_name == "video" and identity.stream_id.startswith("video/"))
-                    or (stream_name == "imu" and identity.stream_id == IMU_MOTION)
-                )
+            capability_supported: bool = (
+                capability is not None and capability.supported
             )
-            capability: CapabilityHealth | None = self._health.capabilities.get(
-                admitted_stream_id
+        result: Admission | Rejection = self._admission.admit(
+            identity,
+            fence,
+            stream_name=stream_name,
+            peer=context.peer(),
+            active_peer=self._control_peer,
+            connection_token=self._connection_token,
+            control_generation=self._control_generation,
+            active_node_id=active_node_id,
+            session_id=self.session_id,
+            recording_id=recording_id,
+            capability_supported=capability_supported,
+        )
+        if isinstance(result, Admission):
+            return result
+        if result.fatal:
+            status_code: grpc.StatusCode = (
+                grpc.StatusCode.FAILED_PRECONDITION
+                if result.kind == "superseded"
+                else grpc.StatusCode.INVALID_ARGUMENT
             )
-            if (
-                identity.node_id != active_node_id
-                or not stream_matches
-                or capability is None
-                or not capability.supported
-            ):
-                self._health.observed_drops += 1
+            await context.abort(status_code, result.reason)
+        with self._health_lock:
+            self._health.observed_drops += 1
+            if result.kind == "unsupported":
                 expected_health: StreamHealth | None = self._health.streams.get(
-                    admitted_stream_id
+                    identity.stream_id
                 )
                 if expected_health is not None:
                     expected_health.observed_drops += 1
-                return None
-        if identity.session_id != self.session_id:
-            with self._health_lock:
-                self._health.observed_drops += 1
+            else:
                 self._stream_health(identity).observed_drops += 1
-            if not self._stale_session_logged:
-                self._stale_session_logged = True
-                print(
-                    f"warning: dropping stale-session samples ({identity.session_id!r}; current {self.session_id!r})",
-                    flush=True,
-                )
-            return None
-        stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
-        timestamp_key: tuple[str, str, str] = (*stream_key, identity.clock_domain_id)
-        previous_epoch: int | None = self._highest_epochs.get(stream_key)
-        if previous_epoch is not None and identity.stream_epoch < previous_epoch:
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream epoch regressed")
-        previous_source_timestamp: int | None = self._highest_source_timestamps.get(
-            timestamp_key
-        )
-        if (
-            previous_source_timestamp is not None
-            and identity.source_timestamp_ns < previous_source_timestamp
-        ):
-            with self._health_lock:
-                self._health.observed_drops += 1
-                self._stream_health(identity).observed_drops += 1
-            return None
-        if previous_epoch is None or identity.stream_epoch > previous_epoch:
-            self._highest_epochs[stream_key] = identity.stream_epoch
-            self._last_sequences = {
-                key: sequence
-                for key, sequence in self._last_sequences.items()
-                if key[:2] != stream_key
-            }
-            self._last_capture_ids = {
-                key: capture_id
-                for key, capture_id in self._last_capture_ids.items()
-                if key[:2] != stream_key
-            }
-        sequence_key: tuple[str, str, int] = (*stream_key, identity.stream_epoch)
-        previous_sequence: int = self._last_sequences.get(sequence_key, 0)
-        if identity.sequence <= previous_sequence:
-            with self._health_lock:
-                self._health.observed_drops += 1
-                self._stream_health(identity).observed_drops += 1
-            return None
-        gap: int = max(0, identity.sequence - previous_sequence - 1)
-        self._last_sequences[sequence_key] = identity.sequence
-        previous_capture_id: int = self._last_capture_ids.get(sequence_key, 0)
-        if identity.capture_id == 0 or identity.capture_id <= previous_capture_id:
-            with self._health_lock:
-                self._health.observed_drops += 1
-                self._stream_health(identity).observed_drops += 1
-            return None
-        self._last_capture_ids[sequence_key] = identity.capture_id
-        self._highest_source_timestamps[timestamp_key] = identity.source_timestamp_ns
-        if recording_id:
-            self._observed_identities_by_recording.setdefault(recording_id, set()).add(
-                ObservedIdentity(
-                    node_id=identity.node_id,
-                    stream_id=identity.stream_id,
-                    epoch=identity.stream_epoch,
-                    sequence=identity.sequence,
-                    capture_id=identity.capture_id,
-                    source_timestamp_ns=identity.source_timestamp_ns,
-                )
+        if result.kind == "stale_session" and not self._stale_session_logged:
+            self._stale_session_logged = True
+            print(
+                f"warning: dropping stale-session samples ({identity.session_id!r}; current {self.session_id!r})",
+                flush=True,
             )
-        return gap, time.monotonic(), admission_camera, control_generation
+        return None
 
     def _persist_live_observations(self, recording_id: str = "") -> None:
         """Persist this coordinator session's accepted live identities."""
@@ -1275,9 +873,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         if not recording_id:
             return
         sidecar_path: Path = self._observation_root / f"{self.session_id}-{recording_id}.json"
-        identities: set[ObservedIdentity] = set(
-            self._observed_identities_by_recording.get(recording_id, set())
-        )
+        identities: set[ObservedIdentity] = self._admission.observations(recording_id)
         existing: LiveObservationSidecar | None = read_live_observations(sidecar_path)
         if existing is not None and existing.recording_id == recording_id:
             identities.update(existing.identities)
@@ -1289,7 +885,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         write_live_observations(sidecar_path, sidecar)
         # Persisted identities are never re-read in this process; dropping
         # them bounds memory across long-lived multi-recording coordinators.
-        self._observed_identities_by_recording.pop(recording_id, None)
+        self._admission.discard_observations(recording_id)
 
     def _record_accepted_sample(
         self,
@@ -1328,13 +924,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             stream_health.approx_rate_hz = stream_rate_hz
             self._health.observed_drops += gap
             if is_video:
-                if identity.stream_epoch != self._health.stream_epoch:
-                    self._health.calibrations = {
-                        stream_id: calibration
-                        for stream_id, calibration in self._health.calibrations.items()
-                        if calibration.session_id == self.session_id
-                        and calibration.stream_epoch == identity.stream_epoch
-                    }
+                self._calibrations.observe_epoch(
+                    self.session_id,
+                    identity.stream_epoch,
+                )
                 self._health.stream_epoch = identity.stream_epoch
                 self._health.last_sequence = identity.sequence
                 self._health.sample_count += 1

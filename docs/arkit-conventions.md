@@ -81,7 +81,23 @@ bounded queues, so dropping one can never mis-attach the other.
 - `{node_id}/world/trajectory` — accumulated camera translations (bounded history)
   so the path is visible alongside the live frustum.
 
-Ultra-wide video remains at `video/{node_id}`. Late-join replay is complete
-and node-scoped: coordinates, latest transform, pinhole, and current trajectory
-are re-logged at that node's latest time. Switching away from ARKit clears the
-node's replay snapshot so stale calibration cannot leak into ultra-wide mode.
+Dual-camera video remains under `video/{node_id}/wide` and
+`video/{node_id}/ultrawide`. Late-join replay is complete and node-scoped:
+coordinates, latest transform, pinhole, and current trajectory are re-logged
+at that node's latest time. Switching away from ARKit clears the node's replay
+snapshot so stale calibration cannot leak into dual-camera mode.
+
+## CoreMotion orientation-only dual rig
+
+Dual mode logs `pose/motion` attitude on `video/{node_id}` without a
+translation component or trajectory. CoreMotion supplies
+`reference_from_device` in `.xArbitraryZVertical` coordinates (+Z opposite
+gravity, arbitrary/drifting yaw). The coordinator composes
+`B_yup_from_zup * reference_from_device * C_device_from_rig`.
+
+`B_yup_from_zup` maps `(x, y, z)` to `(x, z, -y)`. The named
+`C_DEVICE_FROM_RIG_XYZW` constant accounts for the AVFoundation rear sensor's
+native landscape-right 1280x720 buffer retained by `MultiCamSource`: rig +X
+(image right) maps to device +Y, rig +Y (image up) maps to device -X, and the
+RUB rig +Z maps to device +Z. This isolated constant is the one place to apply
+an empirical sign correction after physical verification.

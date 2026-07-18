@@ -38,7 +38,7 @@ private func canonicalVideoSample() -> IphoneRerun_V1_VideoSample {
 
 private func canonicalNodeHello() -> IphoneRerun_V1_NodeMessage {
     var hello = IphoneRerun_V1_NodeHello()
-    hello.protocolVersion = .protocolVersion4
+    hello.protocolVersion = .protocolVersion5
     hello.nodeID = "node-α"
     hello.model = "iPhone13,1"
     hello.camera = "rear-ultra-wide"
@@ -67,14 +67,14 @@ private func canonicalPoseSample() -> IphoneRerun_V1_PoseSample {
     identity.sourceTimestampNs = -123_456_789
     identity.clockDomainID = "mach_absolute"
 
-    var pose = IphoneRerun_V1_CameraPose()
-    pose.translationX = 1.0
-    pose.translationY = 2.0
-    pose.translationZ = 3.0
-    pose.quaternionX = 0
-    pose.quaternionY = 0.707_106_781_186_547_6
-    pose.quaternionZ = 0
-    pose.quaternionW = 0.707_106_781_186_547_6
+    var world = IphoneRerun_V1_WorldPose()
+    world.translationX = 1.0
+    world.translationY = 2.0
+    world.translationZ = 3.0
+    world.quaternionX = 0
+    world.quaternionY = 0.707_106_781_186_547_6
+    world.quaternionZ = 0
+    world.quaternionW = 0.707_106_781_186_547_6
 
     var intrinsics = IphoneRerun_V1_CameraIntrinsics()
     intrinsics.fx = 1_500.0
@@ -83,11 +83,11 @@ private func canonicalPoseSample() -> IphoneRerun_V1_PoseSample {
     intrinsics.cy = 540.0
     intrinsics.width = 1_920
     intrinsics.height = 1_080
+    world.intrinsics = intrinsics
 
     var sample = IphoneRerun_V1_PoseSample()
     sample.identity = identity
-    sample.pose = pose
-    sample.intrinsics = intrinsics
+    sample.world = world
     return sample
 }
 
@@ -110,6 +110,56 @@ private func canonicalImuSample() -> IphoneRerun_V1_ImuSample {
     sample.gyroY = -0.25
     sample.gyroZ = 0.5
     return sample
+}
+
+private func canonicalAttitudeSample() -> IphoneRerun_V1_PoseSample {
+    var identity = IphoneRerun_V1_SampleIdentity()
+    identity.nodeID = "node-α"
+    identity.streamID = "pose/motion"
+    identity.sessionID = "sess-0123456789abcdef"
+    identity.streamEpoch = 3
+    identity.sequence = UInt64.max - 1
+    identity.captureID = 43
+    identity.sourceTimestampNs = -123_456_788
+    identity.clockDomainID = "mach_absolute"
+    var attitude = IphoneRerun_V1_DeviceAttitude()
+    attitude.quaternionX = 0.125
+    attitude.quaternionY = -0.25
+    attitude.quaternionZ = 0.5
+    attitude.quaternionW = 0.75
+    var sample = IphoneRerun_V1_PoseSample()
+    sample.identity = identity
+    sample.attitude = attitude
+    return sample
+}
+
+private func canonicalCalibrationReport() -> IphoneRerun_V1_CalibrationReport {
+    var intrinsics = IphoneRerun_V1_CameraIntrinsics()
+    intrinsics.fx = 494.3
+    intrinsics.fy = 494.0
+    intrinsics.cx = 640.0
+    intrinsics.cy = 360.0
+    intrinsics.width = 1_280
+    intrinsics.height = 720
+    var matrix = IphoneRerun_V1_Mat4()
+    matrix.values = [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        -0.014, 0, 0, 1,
+    ]
+    var camera = IphoneRerun_V1_CameraCalibration()
+    camera.streamID = "video/ultrawide"
+    camera.intrinsics = intrinsics
+    camera.parentStreamID = "video/wide"
+    camera.parentFromCamera = matrix
+    camera.calibrationID = 7
+    var report = IphoneRerun_V1_CalibrationReport()
+    report.nodeID = "node-α"
+    report.sessionID = "sess-0123456789abcdef"
+    report.streamEpoch = 3
+    report.cameras = [camera]
+    return report
 }
 
 private func canonicalDepthSample() -> IphoneRerun_V1_DepthSample {
@@ -160,8 +210,8 @@ private func fixtureData(_ name: String) throws -> Data {
     }
     // Older checkouts may still carry the V2 Python fixture. The canonical
     // writer below is V4; validate it once the matching Python fixture exists.
-    guard hello.protocolVersion == .protocolVersion4 else { return }
-    #expect(hello.protocolVersion == .protocolVersion4)
+    guard hello.protocolVersion == .protocolVersion5 else { return }
+    #expect(hello.protocolVersion == .protocolVersion5)
     #expect(hello.nodeID == "node-α")
     #expect(hello.model == "iPhone13,1")
     #expect(hello.camera == "rear-ultra-wide")
@@ -173,6 +223,19 @@ private func fixtureData(_ name: String) throws -> Data {
     guard FileManager.default.fileExists(atPath: url.path) else { return }
     let decoded = try IphoneRerun_V1_PoseSample(serializedBytes: Data(contentsOf: url))
     #expect(decoded == canonicalPoseSample())
+}
+
+@Test func pythonEncodedAttitudeAndCalibrationDecodeToCanonicalValues() throws {
+    let attitude = try IphoneRerun_V1_PoseSample(
+        serializedBytes: try fixtureData("attitude_sample.python.binpb")
+    )
+    let calibration = try IphoneRerun_V1_CalibrationReport(
+        serializedBytes: try fixtureData("calibration_report.python.binpb")
+    )
+    #expect(attitude == canonicalAttitudeSample())
+    #expect(calibration == canonicalCalibrationReport())
+    #expect(calibration.cameras.first?.hasParentFromCamera == true)
+    #expect(calibration.cameras.first?.parentFromCamera.values.count == 16)
 }
 
 @Test func pythonEncodedImuSampleDecodesToCanonicalValuesWhenPresent() throws {
@@ -199,6 +262,10 @@ private func fixtureData(_ name: String) throws -> Data {
         .write(to: fixtureDirectory.appendingPathComponent("node_hello.swift.binpb"))
     try canonicalPoseSample().serializedData()
         .write(to: fixtureDirectory.appendingPathComponent("pose_sample.swift.binpb"))
+    try canonicalAttitudeSample().serializedData()
+        .write(to: fixtureDirectory.appendingPathComponent("attitude_sample.swift.binpb"))
+    try canonicalCalibrationReport().serializedData()
+        .write(to: fixtureDirectory.appendingPathComponent("calibration_report.swift.binpb"))
     try canonicalImuSample().serializedData()
         .write(to: fixtureDirectory.appendingPathComponent("imu_sample.swift.binpb"))
     try canonicalDepthSample().serializedData()

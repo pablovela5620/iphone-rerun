@@ -1,5 +1,6 @@
 import ARKit
 import Foundation
+import SensorProto
 import StreamCore
 import Synchronization
 
@@ -7,15 +8,75 @@ enum ARKitSourceError: Error {
     case unsupported
 }
 
+extension ARKitSource: CaptureSource {
+    var cameraName: String { "arkit-rgb" }
+    var videoStreamIDs: [String] { [Self.videoStreamID] }
+    var depthStreamID: String { NodeRuntimeStream.depth }
+    var includeAttitude: Bool { false }
+
+    func capabilities(imu: ImuCapabilities) -> NodeCapabilities {
+        NodeCapabilities.captureMode(
+            camera: cameraName,
+            videoStreamIDs: videoStreamIDs,
+            supportsImu: imu.available,
+            supportsMotionAttitude: imu.available && imu.attitudeAvailable,
+            supportsArkitDepth: ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth),
+            supportsLidarDepth: false
+        )
+    }
+
+    func calibrations() async -> [IphoneRerun_V1_CameraCalibration] { [] }
+
+    func configureRuntimeCallbacks(
+        submissions: CaptureRuntimeSubmissions,
+        onEncoded: @escaping @Sendable () -> Void,
+        onCounters: @escaping @Sendable (Int) -> Void,
+        onError: @escaping @Sendable (String) -> Void
+    ) {
+        onEncodedSample = { ptsNs, keyframe, config, data, metadata in
+            submissions.arkitFrame(ptsNs, keyframe, config, data, metadata)
+            onEncoded()
+        }
+        self.onCounters = onCounters
+        self.onError = onError
+    }
+
+    func clearRuntimeCallbacks() {
+        onEncodedSample = nil
+        onCounters = nil
+        onError = nil
+    }
+
+    func setPreviewTargets(
+        camera: @escaping @Sendable (CMSampleBuffer) -> Void,
+        depth: @escaping @Sendable (CMSampleBuffer) -> Void
+    ) {
+        onPreviewFrame = camera
+        onDepthPreviewFrame = depth
+    }
+
+    func clearPreviewTargets() {
+        onPreviewFrame = nil
+        onDepthPreviewFrame = nil
+    }
+
+    func samplesEncoded(from snapshot: NodeRuntimeSnapshot, currentValue: Int) -> Int {
+        currentValue
+    }
+}
+
 /// Gravity-aligned world tracking whose encoded access units retain metadata
 /// from the exact ARFrame through the VideoToolbox completion callback.
 final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
+    typealias PreviewFrameCallback = @Sendable (CMSampleBuffer) -> Void
     typealias EncodedSampleCallback = @Sendable (
         _ ptsNs: Int64, _ keyframe: Bool, _ codecConfigID: UInt32,
         _ data: Data, _ metadata: ARKitFrameMetadata
     ) -> Void
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
+        var previewFrame: PreviewFrameCallback?
+        var depthPreviewFrame: PreviewFrameCallback?
         var counters: (@Sendable (Int) -> Void)?
         var error: (@Sendable (String) -> Void)?
     }
@@ -29,6 +90,14 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var encodedCount = 0
     private var generation: UInt64 = 0
     private var depthEnabled = false
+    private let previewHandoff = LatestFrameHandoff<CVPixelBuffer>.cameraPreview(
+        labelSuffix: "arkit",
+        onError: { appLog.error("arkit: preview sample creation failed: \($0)") }
+    )
+    private let depthPreviewHandoff = LatestFrameHandoff<PackedDepthBuffer>.depthPreview(
+        labelSuffix: "arkit",
+        onError: { appLog.error("arkit: depth preview sample creation failed: \($0)") }
+    )
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -37,6 +106,14 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
         set { callbacks.withLock { $0.encodedSample = newValue } }
+    }
+    var onPreviewFrame: PreviewFrameCallback? {
+        get { callbacks.withLock { $0.previewFrame } }
+        set { callbacks.withLock { $0.previewFrame = newValue } }
+    }
+    var onDepthPreviewFrame: PreviewFrameCallback? {
+        get { callbacks.withLock { $0.depthPreviewFrame } }
+        set { callbacks.withLock { $0.depthPreviewFrame = newValue } }
     }
     var onCounters: (@Sendable (Int) -> Void)? {
         get { callbacks.withLock { $0.counters } }
@@ -172,15 +249,15 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard session === self.session else { return }
         let pixelBuffer = frame.capturedImage
+        let presentationTimeStamp = CMTime(
+            seconds: frame.timestamp,
+            preferredTimescale: 1_000_000_000
+        )
         if encoder == nil {
             do {
                 let codecConfigID = codecConfigIDs.allocate()
-                let width = CVPixelBufferGetWidth(pixelBuffer)
-                let height = CVPixelBufferGetHeight(pixelBuffer)
-                encoder = try H264Encoder(
-                    width: Int32(width),
-                    height: Int32(height),
-                    averageBitRate: Int(Double(width * height) * 30 * 0.15),
+                encoder = try H264Encoder.forImageBuffer(
+                    pixelBuffer,
                     generation: generation,
                     codecConfigID: codecConfigID,
                     callbackQueue: queue
@@ -204,10 +281,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         )
         encoder.encode(
             imageBuffer: pixelBuffer,
-            presentationTimeStamp: CMTime(
-                seconds: frame.timestamp,
-                preferredTimescale: 1_000_000_000
-            )
+            presentationTimeStamp: presentationTimeStamp
         ) { [weak self] generation, ptsNs, keyframe, codecConfigID, data in
             guard let self, generation == self.generation else { return }
             self.encodedCount += 1
@@ -217,6 +291,26 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
                 codecConfigID,
                 data,
                 metadata
+            )
+            if let depth = metadata.depth,
+               let preview = self.callbacks.withLock({ $0.depthPreviewFrame }) {
+                self.depthPreviewHandoff.submit(
+                    PackedDepthBuffer(
+                        width: Int(depth.width),
+                        height: Int(depth.height),
+                        rowStrideBytes: Int(depth.width) * 2,
+                        data: depth.depthMillimetersLE
+                    ),
+                    presentationTimeStamp: presentationTimeStamp,
+                    target: preview
+                )
+            }
+        }
+        if let preview = callbacks.withLock({ $0.previewFrame }) {
+            previewHandoff.submit(
+                pixelBuffer,
+                presentationTimeStamp: presentationTimeStamp,
+                target: preview
             )
         }
         if capturedCount % 150 == 0 {

@@ -1,9 +1,3 @@
-// ARKit camera pose and intrinsics stream (V2). Pose samples are their own
-// logical stream on the node's single channel; association with video is
-// exclusively by (node_id, stream_epoch, capture_id) — the exact same
-// ARFrame stamps one capture id onto both its VideoSample and PoseSample.
-// Never associate by arrival order or nearest wall time.
-
 // DO NOT EDIT.
 // swift-format-ignore-file
 // swiftlint:disable all

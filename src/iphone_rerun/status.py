@@ -1,6 +1,6 @@
 """Typed coordinator automation status schema."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 import serde
@@ -76,8 +76,37 @@ class RecordingStatus:
 
 @serde.serde
 @dataclass(frozen=True, slots=True)
+class CalibrationStatus:
+    """Status-file form of one stream's latest camera calibration."""
+
+    session_id: str
+    """Coordinator session for which this calibration is valid."""
+    stream_epoch: int
+    """Capture epoch for which this calibration is valid."""
+    fx: float
+    """Horizontal focal length in pixels."""
+    fy: float
+    """Vertical focal length in pixels."""
+    cx: float
+    """Horizontal principal point in pixels."""
+    cy: float
+    """Vertical principal point in pixels."""
+    width: int
+    """Streamed image width."""
+    height: int
+    """Streamed image height."""
+    parent_stream_id: str
+    """Reference video stream, or empty for the rig root."""
+    parent_from_camera: tuple[float, ...]
+    """Column-major camera-to-parent transform, or empty."""
+    calibration_id: int
+    """Node-owned calibration revision."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
 class CoordinatorStatus:
-    """Complete schema-version-four coordinator status-file document."""
+    """Complete schema-version-seven coordinator status-file document."""
 
     schema_version: int
     """Version of the status-file schema."""
@@ -115,6 +144,8 @@ class CoordinatorStatus:
     """Latest node or protocol error."""
     auto_start: bool
     """Whether handshake-triggered capture is enabled."""
+    viewer_recording_id: str
+    """Rerun recording identifier receiving the current capture."""
     written_at: float
     """Unix time at which the status snapshot was written."""
     streams: dict[str, StreamStatus]
@@ -141,3 +172,5 @@ class CoordinatorStatus:
     """Pose orphans evicted from bounded verification state."""
     logging_dropped_events: int = 0
     """Disposable live-logging events dropped by the bounded worker queue."""
+    calibrations: dict[str, CalibrationStatus] = field(default_factory=dict)
+    """Latest camera calibrations keyed by video stream id."""

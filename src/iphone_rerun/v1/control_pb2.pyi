@@ -1,3 +1,4 @@
+from iphone_rerun.v1 import calibration_pb2 as _calibration_pb2
 from iphone_rerun.v1 import capability_pb2 as _capability_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -15,6 +16,7 @@ class ProtocolVersion(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PROTOCOL_VERSION_2: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_3: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_4: _ClassVar[ProtocolVersion]
+    PROTOCOL_VERSION_5: _ClassVar[ProtocolVersion]
 
 class NodeState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -33,6 +35,7 @@ PROTOCOL_VERSION_1: ProtocolVersion
 PROTOCOL_VERSION_2: ProtocolVersion
 PROTOCOL_VERSION_3: ProtocolVersion
 PROTOCOL_VERSION_4: ProtocolVersion
+PROTOCOL_VERSION_5: ProtocolVersion
 NODE_STATE_UNSPECIFIED: NodeState
 NODE_STATE_READY: NodeState
 NODE_STATE_STREAMING: NodeState
@@ -140,16 +143,18 @@ class ConfigureAck(_message.Message):
     def __init__(self, command_id: _Optional[str] = ..., applied: _Optional[_Union[_capability_pb2.AppliedConfiguration, _Mapping]] = ...) -> None: ...
 
 class NodeMessage(_message.Message):
-    __slots__ = ("hello", "ack", "status", "configure_ack")
+    __slots__ = ("hello", "ack", "status", "configure_ack", "calibration")
     HELLO_FIELD_NUMBER: _ClassVar[int]
     ACK_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
     CONFIGURE_ACK_FIELD_NUMBER: _ClassVar[int]
+    CALIBRATION_FIELD_NUMBER: _ClassVar[int]
     hello: NodeHello
     ack: CommandAck
     status: NodeStatus
     configure_ack: ConfigureAck
-    def __init__(self, hello: _Optional[_Union[NodeHello, _Mapping]] = ..., ack: _Optional[_Union[CommandAck, _Mapping]] = ..., status: _Optional[_Union[NodeStatus, _Mapping]] = ..., configure_ack: _Optional[_Union[ConfigureAck, _Mapping]] = ...) -> None: ...
+    calibration: _calibration_pb2.CalibrationReport
+    def __init__(self, hello: _Optional[_Union[NodeHello, _Mapping]] = ..., ack: _Optional[_Union[CommandAck, _Mapping]] = ..., status: _Optional[_Union[NodeStatus, _Mapping]] = ..., configure_ack: _Optional[_Union[ConfigureAck, _Mapping]] = ..., calibration: _Optional[_Union[_calibration_pb2.CalibrationReport, _Mapping]] = ...) -> None: ...
 
 class CoordinatorMessage(_message.Message):
     __slots__ = ("welcome", "command", "configure")

@@ -41,6 +41,7 @@ def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
         receive_to_viewer_ms_max=2.0,
         last_error="",
         auto_start=True,
+        viewer_recording_id="viewer-recording-1",
         written_at=1.0,
         streams={},
         capabilities={},

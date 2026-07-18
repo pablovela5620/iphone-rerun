@@ -6,8 +6,8 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
-class CameraPose(_message.Message):
-    __slots__ = ("translation_x", "translation_y", "translation_z", "quaternion_x", "quaternion_y", "quaternion_z", "quaternion_w")
+class WorldPose(_message.Message):
+    __slots__ = ("translation_x", "translation_y", "translation_z", "quaternion_x", "quaternion_y", "quaternion_z", "quaternion_w", "intrinsics")
     TRANSLATION_X_FIELD_NUMBER: _ClassVar[int]
     TRANSLATION_Y_FIELD_NUMBER: _ClassVar[int]
     TRANSLATION_Z_FIELD_NUMBER: _ClassVar[int]
@@ -15,6 +15,7 @@ class CameraPose(_message.Message):
     QUATERNION_Y_FIELD_NUMBER: _ClassVar[int]
     QUATERNION_Z_FIELD_NUMBER: _ClassVar[int]
     QUATERNION_W_FIELD_NUMBER: _ClassVar[int]
+    INTRINSICS_FIELD_NUMBER: _ClassVar[int]
     translation_x: float
     translation_y: float
     translation_z: float
@@ -22,7 +23,8 @@ class CameraPose(_message.Message):
     quaternion_y: float
     quaternion_z: float
     quaternion_w: float
-    def __init__(self, translation_x: _Optional[float] = ..., translation_y: _Optional[float] = ..., translation_z: _Optional[float] = ..., quaternion_x: _Optional[float] = ..., quaternion_y: _Optional[float] = ..., quaternion_z: _Optional[float] = ..., quaternion_w: _Optional[float] = ...) -> None: ...
+    intrinsics: CameraIntrinsics
+    def __init__(self, translation_x: _Optional[float] = ..., translation_y: _Optional[float] = ..., translation_z: _Optional[float] = ..., quaternion_x: _Optional[float] = ..., quaternion_y: _Optional[float] = ..., quaternion_z: _Optional[float] = ..., quaternion_w: _Optional[float] = ..., intrinsics: _Optional[_Union[CameraIntrinsics, _Mapping]] = ...) -> None: ...
 
 class CameraIntrinsics(_message.Message):
     __slots__ = ("fx", "fy", "cx", "cy", "width", "height")
@@ -40,15 +42,27 @@ class CameraIntrinsics(_message.Message):
     height: int
     def __init__(self, fx: _Optional[float] = ..., fy: _Optional[float] = ..., cx: _Optional[float] = ..., cy: _Optional[float] = ..., width: _Optional[int] = ..., height: _Optional[int] = ...) -> None: ...
 
+class DeviceAttitude(_message.Message):
+    __slots__ = ("quaternion_x", "quaternion_y", "quaternion_z", "quaternion_w")
+    QUATERNION_X_FIELD_NUMBER: _ClassVar[int]
+    QUATERNION_Y_FIELD_NUMBER: _ClassVar[int]
+    QUATERNION_Z_FIELD_NUMBER: _ClassVar[int]
+    QUATERNION_W_FIELD_NUMBER: _ClassVar[int]
+    quaternion_x: float
+    quaternion_y: float
+    quaternion_z: float
+    quaternion_w: float
+    def __init__(self, quaternion_x: _Optional[float] = ..., quaternion_y: _Optional[float] = ..., quaternion_z: _Optional[float] = ..., quaternion_w: _Optional[float] = ...) -> None: ...
+
 class PoseSample(_message.Message):
-    __slots__ = ("identity", "pose", "intrinsics")
+    __slots__ = ("identity", "world", "attitude")
     IDENTITY_FIELD_NUMBER: _ClassVar[int]
-    POSE_FIELD_NUMBER: _ClassVar[int]
-    INTRINSICS_FIELD_NUMBER: _ClassVar[int]
+    WORLD_FIELD_NUMBER: _ClassVar[int]
+    ATTITUDE_FIELD_NUMBER: _ClassVar[int]
     identity: _common_pb2.SampleIdentity
-    pose: CameraPose
-    intrinsics: CameraIntrinsics
-    def __init__(self, identity: _Optional[_Union[_common_pb2.SampleIdentity, _Mapping]] = ..., pose: _Optional[_Union[CameraPose, _Mapping]] = ..., intrinsics: _Optional[_Union[CameraIntrinsics, _Mapping]] = ...) -> None: ...
+    world: WorldPose
+    attitude: DeviceAttitude
+    def __init__(self, identity: _Optional[_Union[_common_pb2.SampleIdentity, _Mapping]] = ..., world: _Optional[_Union[WorldPose, _Mapping]] = ..., attitude: _Optional[_Union[DeviceAttitude, _Mapping]] = ...) -> None: ...
 
 class PoseStreamSummary(_message.Message):
     __slots__ = ("received_count",)

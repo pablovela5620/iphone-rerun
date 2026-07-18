@@ -9,6 +9,7 @@ syntax = "proto3";
 
 package iphone_rerun.v1;
 
+import "iphone_rerun/v1/calibration.proto";
 import "iphone_rerun/v1/capability.proto";
 
 // The single supported protocol version, carried in NodeHello and Welcome.
@@ -19,12 +20,15 @@ import "iphone_rerun/v1/capability.proto";
 // optional depth/confidence streams.
 // Version 4 added device-local MCAP recording state and resumable segment
 // transfer.
+// Version 5 added per-camera calibration reporting and simultaneous
+// dual-camera (wide + ultra-wide) video streams.
 enum ProtocolVersion {
   PROTOCOL_VERSION_UNSPECIFIED = 0;
   PROTOCOL_VERSION_1 = 1;
   PROTOCOL_VERSION_2 = 2;
   PROTOCOL_VERSION_3 = 3;
   PROTOCOL_VERSION_4 = 4;
+  PROTOCOL_VERSION_5 = 5;
 }
 
 // Node lifecycle states as reported by the node itself. The coordinator
@@ -157,6 +161,7 @@ message NodeMessage {
     CommandAck ack = 2;
     NodeStatus status = 3;
     ConfigureAck configure_ack = 4;
+    CalibrationReport calibration = 5;
   }
 }
 

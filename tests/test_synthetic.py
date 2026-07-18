@@ -17,6 +17,7 @@ from iphone_rerun.synthetic_client import SyntheticNode
 from iphone_rerun.streams import (
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
+    DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
     VIDEO_WIDE,
@@ -73,7 +74,8 @@ def test_coordinator_configuration_ids_are_advertised_by_synthetic_node() -> Non
         for stream in ("video", "pose", "imu", "depth", "confidence")
     }
 
-    assert configured_ids <= advertised_ids
+    assert configured_ids - {DEPTH_LIDAR} <= advertised_ids
+    assert DEPTH_LIDAR in configured_ids
     assert VIDEO_WIDE in advertised_ids
     assert VIDEO_WIDE not in configured_ids
 
@@ -84,7 +86,9 @@ async def test_synthetic_node_stop_restart_and_idempotent_start() -> None:
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=1.0
     )
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, auto_start=True
+    )
     await server.start()
     node: SyntheticNode = SyntheticNode(
         port=server.port, fps=20, loop_count=20, samples=samples
@@ -125,7 +129,9 @@ async def test_synthetic_node_reconnect_keeps_session_and_uses_new_epoch() -> No
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.1
     )
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, auto_start=True
+    )
     await server.start()
     session_id: str = server.session_id
     node: SyntheticNode = SyntheticNode(
@@ -146,7 +152,9 @@ async def test_streaming_node_without_advancing_samples_becomes_stalled() -> Non
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.05
     )
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, auto_start=True
+    )
     await server.start()
     node: SyntheticNode = SyntheticNode(port=server.port, fps=100, samples=samples)
     await node.start()
@@ -163,7 +171,9 @@ async def test_synthetic_full_multimodal_lifecycle_over_loopback() -> None:
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.2
     )
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, auto_start=True
+    )
     await server.start()
     node: SyntheticNode = SyntheticNode(
         port=server.port,
@@ -194,7 +204,9 @@ async def test_synthetic_capability_subset_never_emits_unadvertised_depth() -> N
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.1
     )
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, auto_start=True
+    )
     await server.start()
     node: SyntheticNode = SyntheticNode(
         port=server.port,
@@ -226,7 +238,7 @@ async def test_synthetic_imu_advances_while_video_rpc_is_backpressured() -> None
         """Coordinator that deliberately withholds the video stream response."""
 
         def __init__(self) -> None:
-            super().__init__(host="127.0.0.1", port=0)
+            super().__init__(host="127.0.0.1", port=0, auto_start=True)
             self.video_started: asyncio.Event = asyncio.Event()
             self.release_video: asyncio.Event = asyncio.Event()
 

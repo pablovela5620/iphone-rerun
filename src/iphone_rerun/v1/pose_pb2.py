@@ -25,19 +25,21 @@ _sym_db = _symbol_database.Default()
 from iphone_rerun.v1 import common_pb2 as iphone__rerun_dot_v1_dot_common__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1aiphone_rerun/v1/pose.proto\x12\x0fiphone_rerun.v1\x1a\x1ciphone_rerun/v1/common.proto\"\xa9\x01\n\nCameraPose\x12\x15\n\rtranslation_x\x18\x01 \x01(\x01\x12\x15\n\rtranslation_y\x18\x02 \x01(\x01\x12\x15\n\rtranslation_z\x18\x03 \x01(\x01\x12\x14\n\x0cquaternion_x\x18\x04 \x01(\x01\x12\x14\n\x0cquaternion_y\x18\x05 \x01(\x01\x12\x14\n\x0cquaternion_z\x18\x06 \x01(\x01\x12\x14\n\x0cquaternion_w\x18\x07 \x01(\x01\"a\n\x10\x43\x61meraIntrinsics\x12\n\n\x02\x66x\x18\x01 \x01(\x01\x12\n\n\x02\x66y\x18\x02 \x01(\x01\x12\n\n\x02\x63x\x18\x03 \x01(\x01\x12\n\n\x02\x63y\x18\x04 \x01(\x01\x12\r\n\x05width\x18\x05 \x01(\r\x12\x0e\n\x06height\x18\x06 \x01(\r\"\xa1\x01\n\nPoseSample\x12\x31\n\x08identity\x18\x01 \x01(\x0b\x32\x1f.iphone_rerun.v1.SampleIdentity\x12)\n\x04pose\x18\x02 \x01(\x0b\x32\x1b.iphone_rerun.v1.CameraPose\x12\x35\n\nintrinsics\x18\x03 \x01(\x0b\x32!.iphone_rerun.v1.CameraIntrinsics\"+\n\x11PoseStreamSummary\x12\x16\n\x0ereceived_count\x18\x01 \x01(\x04\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1aiphone_rerun/v1/pose.proto\x12\x0fiphone_rerun.v1\x1a\x1ciphone_rerun/v1/common.proto\"\xdf\x01\n\tWorldPose\x12\x15\n\rtranslation_x\x18\x01 \x01(\x01\x12\x15\n\rtranslation_y\x18\x02 \x01(\x01\x12\x15\n\rtranslation_z\x18\x03 \x01(\x01\x12\x14\n\x0cquaternion_x\x18\x04 \x01(\x01\x12\x14\n\x0cquaternion_y\x18\x05 \x01(\x01\x12\x14\n\x0cquaternion_z\x18\x06 \x01(\x01\x12\x14\n\x0cquaternion_w\x18\x07 \x01(\x01\x12\x35\n\nintrinsics\x18\x08 \x01(\x0b\x32!.iphone_rerun.v1.CameraIntrinsics\"a\n\x10\x43\x61meraIntrinsics\x12\n\n\x02\x66x\x18\x01 \x01(\x01\x12\n\n\x02\x66y\x18\x02 \x01(\x01\x12\n\n\x02\x63x\x18\x03 \x01(\x01\x12\n\n\x02\x63y\x18\x04 \x01(\x01\x12\r\n\x05width\x18\x05 \x01(\r\x12\x0e\n\x06height\x18\x06 \x01(\r\"h\n\x0e\x44\x65viceAttitude\x12\x14\n\x0cquaternion_x\x18\x01 \x01(\x01\x12\x14\n\x0cquaternion_y\x18\x02 \x01(\x01\x12\x14\n\x0cquaternion_z\x18\x03 \x01(\x01\x12\x14\n\x0cquaternion_w\x18\x04 \x01(\x01\"\xc7\x01\n\nPoseSample\x12\x31\n\x08identity\x18\x01 \x01(\x0b\x32\x1f.iphone_rerun.v1.SampleIdentity\x12+\n\x05world\x18\x04 \x01(\x0b\x32\x1a.iphone_rerun.v1.WorldPoseH\x00\x12\x33\n\x08\x61ttitude\x18\x05 \x01(\x0b\x32\x1f.iphone_rerun.v1.DeviceAttitudeH\x00\x42\x06\n\x04poseJ\x04\x08\x02\x10\x03J\x04\x08\x03\x10\x04R\x04poseR\nintrinsics\"+\n\x11PoseStreamSummary\x12\x16\n\x0ereceived_count\x18\x01 \x01(\x04\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'iphone_rerun.v1.pose_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_CAMERAPOSE']._serialized_start=78
-  _globals['_CAMERAPOSE']._serialized_end=247
-  _globals['_CAMERAINTRINSICS']._serialized_start=249
-  _globals['_CAMERAINTRINSICS']._serialized_end=346
-  _globals['_POSESAMPLE']._serialized_start=349
-  _globals['_POSESAMPLE']._serialized_end=510
-  _globals['_POSESTREAMSUMMARY']._serialized_start=512
-  _globals['_POSESTREAMSUMMARY']._serialized_end=555
+  _globals['_WORLDPOSE']._serialized_start=78
+  _globals['_WORLDPOSE']._serialized_end=301
+  _globals['_CAMERAINTRINSICS']._serialized_start=303
+  _globals['_CAMERAINTRINSICS']._serialized_end=400
+  _globals['_DEVICEATTITUDE']._serialized_start=402
+  _globals['_DEVICEATTITUDE']._serialized_end=506
+  _globals['_POSESAMPLE']._serialized_start=509
+  _globals['_POSESAMPLE']._serialized_end=708
+  _globals['_POSESTREAMSUMMARY']._serialized_start=710
+  _globals['_POSESTREAMSUMMARY']._serialized_end=753
 # @@protoc_insertion_point(module_scope)

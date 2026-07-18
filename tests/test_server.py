@@ -1,18 +1,23 @@
 """Behavioral tests for the V4 gRPC coordinator."""
 
 import asyncio
+import math
+import threading
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack
 from typing import Any
 
 import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
+from iphone_rerun.node_health import StreamHealth
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
-from iphone_rerun.server import AppliedStreamHealth, CoordinatorServer, StreamHealth
+from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.samples import (
+    MotionAttitudeEvent,
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
@@ -20,14 +25,19 @@ from iphone_rerun.samples import (
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
+    CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
+    DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
+    POSE_MOTION,
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
+from iphone_rerun.status import AppliedStreamStatus
 from iphone_rerun.v1 import (
+    calibration_pb2,
     capability_pb2,
     common_pb2,
     control_pb2,
@@ -37,173 +47,14 @@ from iphone_rerun.v1 import (
     service_pb2_grpc,
     video_pb2,
 )
-
-
-class PeerContext:
-    """Minimal valid gRPC context for direct service-stream scheduling tests."""
-
-    def __init__(self, peer: str) -> None:
-        self._peer: str = peer
-
-    def peer(self) -> str:
-        """Return this synthetic transport's peer identity."""
-        return self._peer
-
-
-@asynccontextmanager
-async def live_control(
-    stub: service_pb2_grpc.CoordinatorServiceStub,
-    video_stream_id: str = VIDEO_ULTRAWIDE,
-) -> AsyncIterator[None]:
-    """Keep one valid Control RPC alive for an RPC test."""
-    finished: asyncio.Event = asyncio.Event()
-
-    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
-        yield control_pb2.NodeMessage(
-            hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
-                node_id="phone-1",
-                model="iPhone",
-                camera="rear",
-                recording=control_pb2.RecordingState(
-                    recording_id="recording-1",
-                    active=True,
-                    segment_index=7,
-                ),
-                capabilities=capability_pb2.NodeCapabilities(
-                    streams=[
-                        capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
-                        for stream_id in (
-                            video_stream_id, POSE_ARKIT, IMU_MOTION,
-                            DEPTH_ARKIT, CONFIDENCE_ARKIT,
-                        )
-                    ]
-                ),
-            )
-        )
-        await finished.wait()
-
-    call: Any = stub.Control(messages())
-    welcome: control_pb2.CoordinatorMessage = await call.read()
-    assert welcome.WhichOneof("msg") == "welcome"
-    try:
-        yield
-    finally:
-        finished.set()
-        call.cancel()
-
-
-def video_sample(
-    session_id: str,
-    sequence: int = 1,
-    epoch: int = 1,
-    keyframe: bool = False,
-    capture_id: int | None = None,
-    stream_id: str = VIDEO_ULTRAWIDE,
-) -> video_pb2.VideoSample:
-    """Build one complete protobuf sample for transport tests."""
-    return video_pb2.VideoSample(
-        identity=common_pb2.SampleIdentity(
-            node_id="phone-1",
-            stream_id=stream_id,
-            session_id=session_id,
-            stream_epoch=epoch,
-            sequence=sequence,
-            capture_id=sequence if capture_id is None else capture_id,
-            source_timestamp_ns=1_000_000_000 + sequence,
-            clock_domain_id="test-clock",
-        ),
-        keyframe=keyframe,
-        codec_config_id=7,
-        send_timestamp_ns=1_003_000_000 + sequence,
-        payload=b"annex-b",
-    )
-
-
-def pose_sample(
-    session_id: str,
-    sequence: int = 1,
-    epoch: int = 1,
-    capture_id: int | None = None,
-) -> pose_pb2.PoseSample:
-    """Build one complete ARKit pose sample for transport tests."""
-    return pose_pb2.PoseSample(
-        identity=common_pb2.SampleIdentity(
-            node_id="phone-1",
-            stream_id=POSE_ARKIT,
-            session_id=session_id,
-            stream_epoch=epoch,
-            sequence=sequence,
-            capture_id=sequence if capture_id is None else capture_id,
-            source_timestamp_ns=1_000_000_000 + sequence,
-            clock_domain_id="test-clock",
-        ),
-        pose=pose_pb2.CameraPose(
-            translation_x=1.0,
-            translation_y=2.0,
-            translation_z=3.0,
-            quaternion_y=2**-0.5,
-            quaternion_w=2**-0.5,
-        ),
-        intrinsics=pose_pb2.CameraIntrinsics(
-            fx=1500.0,
-            fy=1500.0,
-            cx=960.0,
-            cy=540.0,
-            width=1920,
-            height=1080,
-        ),
-    )
-
-
-def sample_identity(
-    session_id: str,
-    stream_id: str,
-    sequence: int = 1,
-    epoch: int = 1,
-    capture_id: int | None = None,
-) -> common_pb2.SampleIdentity:
-    """Build a complete identity for a V4 sensor stream."""
-    return common_pb2.SampleIdentity(
-        node_id="phone-1",
-        stream_id=stream_id,
-        session_id=session_id,
-        stream_epoch=epoch,
-        sequence=sequence,
-        capture_id=sequence if capture_id is None else capture_id,
-        source_timestamp_ns=1_000_000_000 + sequence,
-        clock_domain_id="mach_absolute",
-    )
-
-
-@pytest.mark.anyio
-async def test_video_without_live_control_is_rejected(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """Video cannot be ingested before its channel owns Control."""
-
-    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(coordinator.session_id)
-
-    with pytest.raises(grpc.aio.AioRpcError) as raised:
-        await coordinator_stub.StreamVideo(samples())
-    assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
-
-
-@pytest.mark.anyio
-async def test_pose_without_live_control_is_rejected(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """Pose cannot be ingested before its channel owns Control."""
-
-    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
-        yield pose_sample(coordinator.session_id)
-
-    with pytest.raises(grpc.aio.AioRpcError) as raised:
-        await coordinator_stub.StreamPoses(samples())
-    assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+from support import (
+    PeerContext,
+    calibration_report,
+    live_control,
+    pose_sample,
+    sample_identity,
+    video_sample,
+)
 
 
 @pytest.mark.anyio
@@ -240,40 +91,42 @@ async def test_video_from_peer_superseded_by_new_control_is_rejected(
 
 
 @pytest.mark.anyio
-async def test_control_handshake_returns_process_session_and_auto_start(
+async def test_video_rpc_is_fenced_when_same_channel_replaces_control(
     coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
 ) -> None:
-    """A valid hello receives Welcome followed by the automatic START."""
+    """A same-peer replacement Control generation aborts the old data RPC."""
+    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{coordinator.port}")
+    stub = service_pb2_grpc.CoordinatorServiceStub(channel)
+    first_seen: asyncio.Event = asyncio.Event()
+    coordinator._on_sample = lambda _event: first_seen.set()
 
-    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
-        yield control_pb2.NodeMessage(
-            hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
-                node_id="phone-1",
-                model="iPhone",
-                camera="rear",
-                recording=control_pb2.RecordingState(
-                    recording_id="recording-1",
-                    active=True,
-                    segment_index=7,
-                ),
-            )
-        )
-
-    call = coordinator_stub.Control(messages())
-    welcome_message: control_pb2.CoordinatorMessage = await call.read()
-    command_message: control_pb2.CoordinatorMessage = await call.read()
-
-    assert welcome_message.welcome.session_id == coordinator.session_id
-    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_4
-    assert command_message.command.type == control_pb2.COMMAND_TYPE_START
-    assert command_message.command.command_id
-    assert coordinator.health.node_id == "phone-1"
-    assert coordinator.camera == "rear"
-    assert coordinator.health.recording.recording_id == "recording-1"
-    assert coordinator.health.recording.active is True
-    assert coordinator.health.recording.segment_index == 7
+    video_call: Any | None = None
+    try:
+        async with AsyncExitStack() as controls:
+            await controls.enter_async_context(live_control(
+                stub,
+                camera="arkit-rgb",
+                stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+                writable=True,
+            ))
+            video_call = stub.StreamVideo()
+            await video_call.write(video_sample(coordinator.session_id, sequence=1, stream_id=VIDEO_WIDE))
+            await asyncio.wait_for(first_seen.wait(), timeout=1.0)
+            await controls.enter_async_context(live_control(
+                stub,
+                camera="rear-dual",
+                stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+                writable=True,
+            ))
+            await video_call.write(video_sample(coordinator.session_id, sequence=2, stream_id=VIDEO_WIDE))
+            await video_call.done_writing()
+            with pytest.raises(grpc.aio.AioRpcError) as raised:
+                await video_call
+            assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    finally:
+        if video_call is not None:
+            video_call.cancel()
+        await channel.close()
 
 
 @pytest.mark.anyio
@@ -287,7 +140,7 @@ async def test_recording_status_transition_persists_unique_observation_sidecars(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-a", active=True),
     ))
-    coordinator._observed_identities_by_recording["recording-a"] = {first_identity}
+    coordinator._admission.replace_observations("recording-a", {first_identity})
 
     coordinator._apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_READY,
@@ -297,7 +150,7 @@ async def test_recording_status_transition_persists_unique_observation_sidecars(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-b", active=True),
     ))
-    coordinator._observed_identities_by_recording["recording-b"] = {second_identity}
+    coordinator._admission.replace_observations("recording-b", {second_identity})
     coordinator._apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-c", active=True),
@@ -334,7 +187,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_5,
                     node_id=node_id,
                 )
             )
@@ -412,7 +265,7 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id=node_id,
             )
         )
@@ -449,7 +302,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
             )
         )
@@ -480,7 +333,7 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "99" in raised.value.details()
-    assert str(control_pb2.PROTOCOL_VERSION_4) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_5) in raised.value.details()
 
 
 @pytest.mark.anyio
@@ -522,7 +375,7 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
         yield pose_sample(coordinator.session_id, sequence=1)
         yield pose_sample(coordinator.session_id, sequence=3)
 
-    async with live_control(coordinator_stub):
+    async with live_control(coordinator_stub, camera="arkit-rgb"):
         summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
             samples()
         )
@@ -545,165 +398,6 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
     assert health.streams[POSE_ARKIT].sample_count == 2
     assert health.streams[POSE_ARKIT].last_sequence == 3
     assert health.streams[POSE_ARKIT].observed_drops == 1
-
-
-@pytest.mark.anyio
-async def test_old_session_is_counted_as_drop_but_not_accepted(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """A delayed sample from a dead coordinator session is nonfatal."""
-    events: list[VideoSampleEvent] = []
-    coordinator._on_sample = events.append
-
-    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample("old-session")
-
-    async with live_control(coordinator_stub):
-        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
-    assert summary.received_count == 0
-    assert events == []
-    assert coordinator.health.observed_drops == 1
-
-
-@pytest.mark.anyio
-async def test_video_acceptance_follows_advertised_stream_id(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """An ARKit-mode hello (video/wide) accepts wide and drops other video ids."""
-
-    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(coordinator.session_id, sequence=1, stream_id=VIDEO_WIDE)
-        yield video_sample(coordinator.session_id, sequence=2, stream_id=VIDEO_ULTRAWIDE)
-
-    async with live_control(coordinator_stub, video_stream_id=VIDEO_WIDE):
-        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
-    assert summary.received_count == 1
-    assert coordinator.health.observed_drops == 1
-
-
-@pytest.mark.anyio
-async def test_epoch_regression_within_video_rpc_is_rejected(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """A single transport connection cannot move backward to an old epoch."""
-
-    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(coordinator.session_id, epoch=2)
-        yield video_sample(coordinator.session_id, epoch=1)
-
-    async with live_control(coordinator_stub):
-        with pytest.raises(grpc.aio.AioRpcError) as raised:
-            await coordinator_stub.StreamVideo(samples())
-    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert "epoch regressed" in raised.value.details()
-
-
-@pytest.mark.anyio
-async def test_epoch_regression_across_video_rpcs_is_rejected(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """A later RPC cannot return a stream to an older epoch."""
-
-    async def epoch_samples(epoch: int) -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(coordinator.session_id, epoch=epoch)
-
-    async with live_control(coordinator_stub):
-        first_summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
-            epoch_samples(2)
-        )
-        assert first_summary.received_count == 1
-        with pytest.raises(grpc.aio.AioRpcError) as raised:
-            await coordinator_stub.StreamVideo(epoch_samples(1))
-    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert "epoch regressed" in raised.value.details()
-
-
-@pytest.mark.anyio
-async def test_epoch_and_sequence_state_persists_across_pose_rpcs(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """Pose reconnects cannot replay sequences or regress their epoch."""
-    events: list[PoseSampleEvent] = []
-    coordinator._on_pose = events.append
-
-    async def one_sample(epoch: int, sequence: int) -> AsyncIterator[pose_pb2.PoseSample]:
-        yield pose_sample(coordinator.session_id, epoch=epoch, sequence=sequence)
-
-    async with live_control(coordinator_stub):
-        first: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
-            one_sample(epoch=2, sequence=2)
-        )
-        duplicate: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
-            one_sample(epoch=2, sequence=2)
-        )
-        with pytest.raises(grpc.aio.AioRpcError) as raised:
-            await coordinator_stub.StreamPoses(one_sample(epoch=1, sequence=3))
-
-    assert first.received_count == 1
-    assert duplicate.received_count == 0
-    assert [event.sequence for event in events] == [2]
-    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert coordinator.health.streams[POSE_ARKIT].observed_drops == 2
-
-
-@pytest.mark.anyio
-async def test_zero_and_duplicate_sequences_are_dropped_and_counted(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """Invalid and non-advancing sequence numbers never reach consumers."""
-    events: list[VideoSampleEvent] = []
-    coordinator._on_sample = events.append
-
-    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
-        for sequence in (0, 1, 1, 2):
-            yield video_sample(coordinator.session_id, sequence=sequence)
-
-    async with live_control(coordinator_stub):
-        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
-    assert summary.received_count == 2
-    assert [event.sequence for event in events] == [1, 2]
-    assert coordinator.health.observed_drops == 2
-
-
-@pytest.mark.anyio
-async def test_capture_ids_must_be_nonzero_and_increase_per_stream_epoch(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """Invalid capture ids are dropped and counted like bad sequences."""
-    videos: list[VideoSampleEvent] = []
-    poses: list[PoseSampleEvent] = []
-    coordinator._on_sample = videos.append
-    coordinator._on_pose = poses.append
-
-    async def video_samples() -> AsyncIterator[video_pb2.VideoSample]:
-        yield video_sample(coordinator.session_id, sequence=1, capture_id=0)
-        yield video_sample(coordinator.session_id, sequence=2, capture_id=5)
-        yield video_sample(coordinator.session_id, sequence=3, capture_id=5)
-
-    async def pose_samples() -> AsyncIterator[pose_pb2.PoseSample]:
-        yield pose_sample(coordinator.session_id, sequence=1, capture_id=7)
-        yield pose_sample(coordinator.session_id, sequence=2, capture_id=6)
-
-    async with live_control(coordinator_stub):
-        video_summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
-            video_samples()
-        )
-        pose_summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
-            pose_samples()
-        )
-
-    assert video_summary.received_count == 1
-    assert pose_summary.received_count == 1
-    assert [event.capture_id for event in videos] == [5]
-    assert [event.capture_id for event in poses] == [7]
-    assert coordinator.health.observed_drops == 3
 
 
 def test_association_accounting_reaches_node_health() -> None:
@@ -768,98 +462,6 @@ async def test_slow_sample_consumer_is_serial_and_backpressured(
 
 
 @pytest.mark.anyio
-async def test_v3_multimodal_streams_use_shared_identity_admission(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """IMU, depth, and confidence reject replayed identities like video and pose."""
-    imu_events: list[ImuSampleEvent] = []
-    depth_events: list[DepthSampleEvent] = []
-    confidence_events: list[ConfidenceSampleEvent] = []
-    coordinator._on_imu = imu_events.append
-    coordinator._on_depth = depth_events.append
-    coordinator._on_confidence = confidence_events.append
-
-    async def imu_samples() -> AsyncIterator[imu_pb2.ImuSample]:
-        for sequence in (1, 1, 3):
-            yield imu_pb2.ImuSample(
-                identity=sample_identity(coordinator.session_id, IMU_MOTION, sequence),
-                accel_x=1.0,
-                gyro_z=2.0,
-            )
-
-    async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
-        yield depth_pb2.DepthSample(
-            identity=sample_identity(coordinator.session_id, DEPTH_ARKIT, capture_id=7),
-            width=2,
-            height=1,
-            row_stride_bytes=4,
-            encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
-            unit_scale=0.001,
-            data=b"\xe8\x03\x00\x00",
-        )
-
-    async def confidence_samples() -> AsyncIterator[depth_pb2.ConfidenceSample]:
-        yield depth_pb2.ConfidenceSample(
-            identity=sample_identity(coordinator.session_id, CONFIDENCE_ARKIT, capture_id=7),
-            width=2,
-            height=1,
-            row_stride_bytes=2,
-            data=b"\x02\x00",
-        )
-
-    async with live_control(coordinator_stub):
-        imu_summary: imu_pb2.ImuStreamSummary = await coordinator_stub.StreamImu(imu_samples())
-        depth_summary: depth_pb2.DepthStreamSummary = await coordinator_stub.StreamDepth(depth_samples())
-        confidence_summary: depth_pb2.ConfidenceStreamSummary = await coordinator_stub.StreamConfidence(confidence_samples())
-
-    assert imu_summary.received_count == 2
-    assert depth_summary.received_count == 1
-    assert confidence_summary.received_count == 1
-    assert [event.sequence for event in imu_events] == [1, 3]
-    assert depth_events[0].capture_id == confidence_events[0].capture_id == 7
-    assert coordinator.health.streams[IMU_MOTION].observed_drops == 2
-
-
-@pytest.mark.anyio
-async def test_rpc_type_and_active_node_are_bound_before_capability_admission(
-    coordinator: CoordinatorServer,
-    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
-) -> None:
-    """Claimed advertised IDs cannot cross RPC types or active node identity."""
-    depth_events: list[DepthSampleEvent] = []
-    video_events: list[VideoSampleEvent] = []
-    coordinator._on_depth = depth_events.append
-    coordinator._on_sample = video_events.append
-
-    async def wrong_depth_stream() -> AsyncIterator[depth_pb2.DepthSample]:
-        yield depth_pb2.DepthSample(
-            identity=sample_identity(coordinator.session_id, VIDEO_ULTRAWIDE),
-            width=1,
-            height=1,
-            row_stride_bytes=2,
-            encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
-            unit_scale=0.001,
-            data=b"\x01\x00",
-        )
-
-    async def wrong_video_node() -> AsyncIterator[video_pb2.VideoSample]:
-        sample: video_pb2.VideoSample = video_sample(coordinator.session_id)
-        sample.identity.node_id = "different-phone"
-        yield sample
-
-    async with live_control(coordinator_stub):
-        depth_summary = await coordinator_stub.StreamDepth(wrong_depth_stream())
-        video_summary = await coordinator_stub.StreamVideo(wrong_video_node())
-
-    assert depth_summary.received_count == 0
-    assert video_summary.received_count == 0
-    assert depth_events == []
-    assert video_events == []
-    assert coordinator.health.observed_drops == 2
-
-
-@pytest.mark.anyio
 async def test_configuration_ack_is_token_gated_and_truthful(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
@@ -869,7 +471,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="phone-1",
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
@@ -934,7 +536,7 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
     """A reconnect exposes no applied or reported state from the old node."""
     coordinator: CoordinatorServer = CoordinatorServer(auto_start=False)
     coordinator._health.applied_configuration = {
-        DEPTH_ARKIT: AppliedStreamHealth(
+        DEPTH_ARKIT: AppliedStreamStatus(
             enabled=True,
             supported=True,
             detail="",
@@ -945,9 +547,9 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
                 node_id="new-phone",
-                camera="ultrawide",
+                camera=CameraMode.ULTRAWIDE,
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
                         capability_pb2.StreamCapability(

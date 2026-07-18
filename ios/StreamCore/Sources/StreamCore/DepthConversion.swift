@@ -5,6 +5,16 @@ public struct PackedDepthBuffer: Sendable, Equatable {
     public let height: Int
     public let rowStrideBytes: Int
     public let data: Data
+
+    public init(width: Int, height: Int, rowStrideBytes: Int, data: Data) {
+        precondition(width >= 0 && height >= 0)
+        precondition(rowStrideBytes >= width * MemoryLayout<UInt16>.size)
+        precondition(data.count >= rowStrideBytes * height)
+        self.width = width
+        self.height = height
+        self.rowStrideBytes = rowStrideBytes
+        self.data = data
+    }
 }
 
 /// Framework-neutral depth extracted from one ARFrame. Tests can fabricate
@@ -31,6 +41,26 @@ public struct ArkitDepthFrame: Sendable, Equatable {
 }
 
 public enum DepthConversion {
+    /// Expands strided Float16 meters into row-major Float32 values.
+    public static func float32Meters(
+        values: UnsafeBufferPointer<Float16>,
+        width: Int,
+        height: Int,
+        sourceRowStride: Int
+    ) -> [Float] {
+        precondition(width >= 0 && height >= 0)
+        precondition(sourceRowStride >= width)
+        precondition(values.count >= sourceRowStride * height)
+        var result = [Float]()
+        result.reserveCapacity(width * height)
+        for row in 0..<height {
+            for column in 0..<width {
+                result.append(Float(values[row * sourceRowStride + column]))
+            }
+        }
+        return result
+    }
+
     /// Converts Float32 meters into tightly packed little-endian UInt16 millimeters.
     /// Float32 arithmetic and IEEE nearest-even rounding are the cross-language
     /// rule. Nonpositive and
@@ -40,6 +70,40 @@ public enum DepthConversion {
         width: Int,
         height: Int,
         sourceRowStride: Int
+    ) -> PackedDepthBuffer {
+        uint16MillimetersLE(
+            values: values,
+            width: width,
+            height: height,
+            sourceRowStride: sourceRowStride,
+            asFloat: { $0 }
+        )
+    }
+
+    /// Converts strided Float16 meters directly to packed UInt16 millimeters.
+    /// Each value is promoted to Float before conversion to preserve the
+    /// Float32 arithmetic and rounding semantics of the Float overload.
+    public static func uint16MillimetersLE(
+        values: UnsafeBufferPointer<Float16>,
+        width: Int,
+        height: Int,
+        sourceRowStride: Int
+    ) -> PackedDepthBuffer {
+        uint16MillimetersLE(
+            values: values,
+            width: width,
+            height: height,
+            sourceRowStride: sourceRowStride,
+            asFloat: Float.init
+        )
+    }
+
+    private static func uint16MillimetersLE<Value>(
+        values: UnsafeBufferPointer<Value>,
+        width: Int,
+        height: Int,
+        sourceRowStride: Int,
+        asFloat: (Value) -> Float
     ) -> PackedDepthBuffer {
         precondition(width >= 0 && height >= 0)
         precondition(sourceRowStride >= width)
@@ -52,7 +116,7 @@ public enum DepthConversion {
             for row in 0..<height {
                 let rowOffset = row * sourceRowStride
                 for column in 0..<width {
-                    let meters = values[rowOffset + column]
+                    let meters = asFloat(values[rowOffset + column])
                     let millimeters = meters * 1_000
                     let encoded: UInt16
                     if meters.isFinite, meters > 0 {

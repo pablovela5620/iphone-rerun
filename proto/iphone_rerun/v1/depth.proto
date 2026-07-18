@@ -24,8 +24,9 @@ enum DepthEncoding {
 }
 
 message DepthSample {
-  // identity.stream_id is "depth/arkit"; capture_id matches the RGB/pose
-  // capture from the same ARFrame.
+  // depth/arkit capture_id matches the RGB/pose capture from the same ARFrame.
+  // depth/lidar is independently delivered and its capture_id identifies that
+  // LiDAR capture within the epoch; it does not claim RGB-frame association.
   SampleIdentity identity = 1;
   uint32 width = 2;
   uint32 height = 3;

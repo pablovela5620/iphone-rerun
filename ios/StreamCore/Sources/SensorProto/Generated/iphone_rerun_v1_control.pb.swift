@@ -35,6 +35,8 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
 /// optional depth/confidence streams.
 /// Version 4 added device-local MCAP recording state and resumable segment
 /// transfer.
+/// Version 5 added per-camera calibration reporting and simultaneous
+/// dual-camera (wide + ultra-wide) video streams.
 public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
@@ -42,6 +44,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
   case protocolVersion2 // = 2
   case protocolVersion3 // = 3
   case protocolVersion4 // = 4
+  case protocolVersion5 // = 5
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -55,6 +58,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case 2: self = .protocolVersion2
     case 3: self = .protocolVersion3
     case 4: self = .protocolVersion4
+    case 5: self = .protocolVersion5
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -66,6 +70,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case .protocolVersion2: return 2
     case .protocolVersion3: return 3
     case .protocolVersion4: return 4
+    case .protocolVersion5: return 5
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -77,6 +82,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     .protocolVersion2,
     .protocolVersion3,
     .protocolVersion4,
+    .protocolVersion5,
   ]
 
 }
@@ -455,6 +461,14 @@ public nonisolated struct IphoneRerun_V1_NodeMessage: Sendable {
     set {msg = .configureAck(newValue)}
   }
 
+  public var calibration: IphoneRerun_V1_CalibrationReport {
+    get {
+      if case .calibration(let v)? = msg {return v}
+      return IphoneRerun_V1_CalibrationReport()
+    }
+    set {msg = .calibration(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Msg: Equatable, Sendable {
@@ -462,6 +476,7 @@ public nonisolated struct IphoneRerun_V1_NodeMessage: Sendable {
     case ack(IphoneRerun_V1_CommandAck)
     case status(IphoneRerun_V1_NodeStatus)
     case configureAck(IphoneRerun_V1_ConfigureAck)
+    case calibration(IphoneRerun_V1_CalibrationReport)
 
   }
 
@@ -516,7 +531,7 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
 nonisolated extension IphoneRerun_V1_ProtocolVersion: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0\u{1}PROTOCOL_VERSION_4\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0\u{1}PROTOCOL_VERSION_4\0\u{1}PROTOCOL_VERSION_5\0")
 }
 
 nonisolated extension IphoneRerun_V1_NodeState: SwiftProtobuf._ProtoNameProviding {
@@ -910,7 +925,7 @@ nonisolated extension IphoneRerun_V1_ConfigureAck: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NodeMessage"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}hello\0\u{1}ack\0\u{1}status\0\u{3}configure_ack\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}hello\0\u{1}ack\0\u{1}status\0\u{3}configure_ack\0\u{1}calibration\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -970,6 +985,19 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
           self.msg = .configureAck(v)
         }
       }()
+      case 5: try {
+        var v: IphoneRerun_V1_CalibrationReport?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .calibration(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .calibration(v)
+        }
+      }()
       default: break
       }
     }
@@ -996,6 +1024,10 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
     case .configureAck?: try {
       guard case .configureAck(let v)? = self.msg else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    }()
+    case .calibration?: try {
+      guard case .calibration(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
     }()
     case nil: break
     }

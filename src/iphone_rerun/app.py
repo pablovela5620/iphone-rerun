@@ -2,53 +2,178 @@
 
 import asyncio
 import os
+import signal
 import threading
 import time
 from _thread import LockType
 from collections import OrderedDict, deque
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from types import FrameType, MappingProxyType
+from typing import Final, Protocol, runtime_checkable
 
 import gradio as gr
 import gradio_rerun
 from serde.json import to_json
 
-from iphone_rerun.association import FrameAssociator
-from iphone_rerun.discovery import SERVICE_TYPE, ServiceAdvertiser
+from iphone_rerun.association import DepthBackfill, FrameAssociator
+from iphone_rerun.discovery import (
+    SERVICE_TYPE,
+    CoordinatorAlreadyAdvertisingError,
+    ServiceAdvertiser,
+)
 from iphone_rerun.fanout import ChunkFanout, stream_from
-from iphone_rerun.rerun_stream import (
+from iphone_rerun.logging_queue import (
     DisposableEventQueue,
     LoggingEnvelope,
     RerunLogEvent,
-    VideoLogger,
+    SampleLogEvent,
 )
+from iphone_rerun.node_health import NodeHealth
+from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     AssociatedFrame,
+    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
     PoseSampleEvent,
     VideoSampleEvent,
 )
-from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer, NodeHealth
-from iphone_rerun.streams import CONFIDENCE_ARKIT, DEPTH_ARKIT, IMU_MOTION, POSE_ARKIT
+from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer
+from iphone_rerun.streams import (
+    CameraMode,
+    CONFIDENCE_ARKIT,
+    DEPTH_ARKIT,
+    DEPTH_LIDAR,
+    IMU_MOTION,
+    POSE_ARKIT,
+    POSE_MOTION,
+)
 from iphone_rerun.status import (
-    AppliedStreamStatus,
-    CapabilityStatus,
     CoordinatorStatus,
-    RecordingStatus,
     StreamStatus,
 )
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 4
+STATUS_SCHEMA_VERSION: Final[int] = 7
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
-# Cross-language capture-mode contract with Swift CaptureMode.cameraName.
-ARKIT_CAMERA: Final[str] = "arkit-rgb"
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class ModePolicy:
+    """Association and depth logging choices for one camera mode."""
+
+    wants_video_association: bool
+    """Whether video participates in exact-capture frame association."""
+    expects_pose: bool
+    """Whether depth and confidence wait for an exact ARKit pose."""
+    uses_lidar_depth: bool
+    """Whether depth is logged through the calibrated dual-camera LiDAR path."""
+
+
+MODE_POLICIES: Final[Mapping[CameraMode, ModePolicy]] = MappingProxyType({
+    CameraMode.ARKIT: ModePolicy(
+        wants_video_association=True,
+        expects_pose=True,
+        uses_lidar_depth=False,
+    ),
+    CameraMode.DUAL: ModePolicy(
+        wants_video_association=False,
+        expects_pose=False,
+        uses_lidar_depth=True,
+    ),
+    CameraMode.ULTRAWIDE: ModePolicy(
+        wants_video_association=False,
+        expects_pose=False,
+        uses_lidar_depth=False,
+    ),
+})
+LEGACY_MODE_POLICY: Final[ModePolicy] = ModePolicy(
+    wants_video_association=False,
+    expects_pose=False,
+    uses_lidar_depth=False,
+)
+"""Pre-enum behavior for an admitted legacy camera string."""
+if set(MODE_POLICIES) != set(CameraMode):
+    raise RuntimeError("MODE_POLICIES must define every CameraMode")
+
+
+@runtime_checkable
+class LoggingSink(Protocol):
+    """Logger calls available to one event dispatch."""
+
+    def on_calibration(self, event: CalibrationEvent) -> None: ...
+    def log_video(self, event: VideoSampleEvent, *, camera: CameraMode | str) -> None: ...
+    def log_pose(self, event: PoseSampleEvent) -> None: ...
+    def log_depth_pinhole(
+        self,
+        event: DepthSampleEvent,
+        pose: ArkitPoseEvent,
+    ) -> None: ...
+    def log_imu(self, event: ImuSampleEvent) -> None: ...
+    def log_lidar_depth(self, event: DepthSampleEvent) -> None: ...
+    def log_arkit_depth(
+        self,
+        event: DepthSampleEvent,
+        pose: ArkitPoseEvent | None,
+    ) -> None: ...
+    def log_confidence(
+        self,
+        event: ConfidenceSampleEvent,
+        *,
+        associated_with_depth: bool,
+    ) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _NullLogger:
+    """Discard logger calls while dispatch still advances association state."""
+
+    def on_calibration(self, _event: CalibrationEvent) -> None:
+        """Discard one calibration."""
+
+    def log_video(self, _event: VideoSampleEvent, *, camera: CameraMode) -> None:
+        """Discard one video sample."""
+
+    def log_pose(self, _event: PoseSampleEvent) -> None:
+        """Discard one pose sample."""
+
+    def log_depth_pinhole(
+        self,
+        _event: DepthSampleEvent,
+        _pose: ArkitPoseEvent,
+    ) -> None:
+        """Discard one depth-pinhole backfill."""
+
+    def log_imu(self, _event: ImuSampleEvent) -> None:
+        """Discard one IMU sample."""
+
+    def log_lidar_depth(self, _event: DepthSampleEvent) -> None:
+        """Discard one LiDAR depth sample."""
+
+    def log_arkit_depth(
+        self,
+        _event: DepthSampleEvent,
+        _pose: ArkitPoseEvent | None,
+    ) -> None:
+        """Discard one ARKit depth sample."""
+
+    def log_confidence(
+        self,
+        _event: ConfidenceSampleEvent,
+        *,
+        associated_with_depth: bool,
+    ) -> None:
+        """Discard one confidence sample."""
+
+
+_NULL_LOGGER: Final[LoggingSink] = _NullLogger()
 
 
 def build_configuration_request(
@@ -61,6 +186,7 @@ def build_configuration_request(
         POSE_ARKIT: True,
         IMU_MOTION: imu_enabled,
         DEPTH_ARKIT: depth_enabled,
+        DEPTH_LIDAR: depth_enabled,
         CONFIDENCE_ARKIT: confidence_enabled,
     }
 
@@ -68,6 +194,7 @@ def build_configuration_request(
 def build_status(
     health: NodeHealth,
     auto_start: bool,
+    viewer_recording_id: str,
     receive_to_viewer_ms: list[float],
     now_monotonic: float | None = None,
     written_at: float | None = None,
@@ -77,12 +204,13 @@ def build_status(
     Args:
         health: Latest derived node health snapshot.
         auto_start: Whether handshake-triggered capture is enabled.
+        viewer_recording_id: Rerun recording receiving the current capture.
         receive_to_viewer_ms: Recent handoff latency approximations.
         now_monotonic: Override coordinator monotonic time for tests.
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-four status snapshot.
+        Typed schema-version-seven status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -128,38 +256,21 @@ def build_status(
         receive_to_viewer_ms_max=receive_max,
         last_error=health.last_error,
         auto_start=auto_start,
+        viewer_recording_id=viewer_recording_id,
         written_at=time.time() if written_at is None else written_at,
         streams=streams,
-        capabilities={
-            stream_id: CapabilityStatus(
-                supported=capability.supported,
-                detail=capability.detail,
-            )
-            for stream_id, capability in health.capabilities.items()
-        },
-        applied_configuration={
-            stream_id: AppliedStreamStatus(
-                enabled=configuration.enabled,
-                supported=configuration.supported,
-                detail=configuration.detail,
-            )
-            for stream_id, configuration in health.applied_configuration.items()
-        },
+        capabilities=dict(health.capabilities),
+        applied_configuration=dict(health.applied_configuration),
         thermal_state=health.thermal_state,
         battery_level=health.battery_level,
-        recording=RecordingStatus(
-            recording_id=health.recording.recording_id,
-            active=health.recording.active,
-            segment_index=health.recording.segment_index,
-            incomplete=health.recording.incomplete,
-            detail=health.recording.detail,
-        ),
+        recording=health.recording,
         association_matches=health.association_matches,
         association_video_orphans=health.association_video_orphans,
         association_pose_orphans=health.association_pose_orphans,
         association_video_evictions=health.association_video_evictions,
         association_pose_evictions=health.association_pose_evictions,
         logging_dropped_events=health.logging_dropped_events,
+        calibrations=dict(health.calibrations),
     )
 
 
@@ -170,11 +281,14 @@ class CoordinatorRuntime:
         self,
         host: str = "0.0.0.0",
         port: int = DEFAULT_COORDINATOR_PORT,
-        auto_start: bool = True,
+        auto_start: bool = False,
     ) -> None:
         """Start the coordinator services and background workers."""
         self.logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun")
         self._stop_event: threading.Event = threading.Event()
+        self._close_condition: threading.Condition = threading.Condition()
+        self._closing: bool = False
+        self._closed: bool = False
         self._worker_threads: list[threading.Thread] = []
         self._latency_lock: LockType = threading.Lock()
         self._oldest_pending_receive_monotonic: float | None = None
@@ -182,6 +296,10 @@ class CoordinatorRuntime:
         self._logging_queue: DisposableEventQueue = DisposableEventQueue(
             capacity=LOGGING_QUEUE_CAPACITY
         )
+        self._logging_boundary: threading.Condition = threading.Condition()
+        self._logging_generation: int = 0
+        self._logging_in_flight: int = 0
+        self._logging_rotating: bool = False
         self._logging_failed_events: int = 0
         self.associator: FrameAssociator = FrameAssociator()
         self._associated_depth_logged: OrderedDict[tuple[str, int, int], None] = OrderedDict()
@@ -195,6 +313,8 @@ class CoordinatorRuntime:
             on_imu=self._on_imu,
             on_depth=self._on_depth,
             on_confidence=self._on_confidence,
+            on_calibration=self._on_calibration,
+            on_capture_start=self._rotate_recording,
             auto_start=auto_start,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -241,6 +361,37 @@ class CoordinatorRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
+    def _rotate_recording(self, camera_mode: CameraMode | str) -> bool:
+        """Open a fresh viewer recording for the next capture."""
+        with self._logging_boundary:
+            stuck_generation: int = self._logging_generation
+            self._logging_rotating = True
+            drained: bool = self._logging_boundary.wait_for(
+                lambda: self._logging_in_flight == 0,
+                timeout=2.0,
+            )
+            if not drained:
+                print(
+                    f"warning: skipping viewer rotation because generation {stuck_generation} is stuck",
+                    flush=True,
+                )
+                self._logging_rotating = False
+                self._logging_boundary.notify_all()
+                return False
+            try:
+                try:
+                    recording_id: str = self.logger.rotate_recording(camera_mode)
+                except Exception as error:
+                    print(f"warning: viewer rotation failed: {error}", flush=True)
+                    return False
+                self._logging_generation += 1
+                self._logging_queue.discard_all()
+            finally:
+                self._logging_rotating = False
+                self._logging_boundary.notify_all()
+        print(f"viewer recording: {recording_id}", flush=True)
+        return True
+
     def _on_video(self, event: VideoSampleEvent) -> None:
         """Admit accepted video to the disposable live-logging queue."""
         self._admit_logging(event)
@@ -261,15 +412,25 @@ class CoordinatorRuntime:
         """Admit accepted confidence to the disposable live-logging queue."""
         self._admit_logging(event)
 
-    def _admit_logging(self, event: RerunLogEvent) -> None:
-        """Queue one event with its immutable server-captured admission context."""
-        self._logging_queue.put(
-            LoggingEnvelope(
-                event=event,
-                camera=event.admission_camera,
-                control_generation=event.control_generation,
+    def _on_calibration(self, event: CalibrationEvent) -> None:
+        """Admit calibration to the generation-stamped logging queue."""
+        with self._logging_boundary:
+            self._logging_queue.put(
+                LoggingEnvelope.for_calibration(
+                    event,
+                    self._logging_generation,
+                )
             )
-        )
+
+    def _admit_logging(self, event: SampleLogEvent) -> None:
+        """Queue one event with its immutable server-captured admission context."""
+        with self._logging_boundary:
+            self._logging_queue.put(
+                LoggingEnvelope.for_sample(
+                    event,
+                    self._logging_generation,
+                )
+            )
 
     def _logging_forever(self) -> None:
         """Drain typed events and perform every sample-driven Rerun log off-loop."""
@@ -287,31 +448,71 @@ class CoordinatorRuntime:
 
     def _log_event(self, envelope: LoggingEnvelope) -> None:
         """Map one admitted domain event into Rerun and association state."""
+        with self._logging_boundary:
+            self._logging_boundary.wait_for(lambda: not self._logging_rotating)
+            if envelope.recording_generation != self._logging_generation:
+                return
+            self._logging_in_flight += 1
+        try:
+            self._log_current_event(envelope)
+        finally:
+            with self._logging_boundary:
+                self._logging_in_flight -= 1
+                if self._logging_in_flight == 0:
+                    self._logging_boundary.notify_all()
+
+    def _log_current_event(self, envelope: LoggingEnvelope) -> None:
+        """Map one event known to belong to the active viewer recording."""
+        current: bool = self._is_current_logging_generation(envelope)
+        sink: LoggingSink = self.logger if current else _NULL_LOGGER
         event: RerunLogEvent = envelope.event
-        camera: str = envelope.camera
+        if isinstance(event, CalibrationEvent):
+            sink.on_calibration(event)
+            return
+        camera: CameraMode | str | None = envelope.camera
+        if camera is None:
+            raise ValueError("sample logging envelope is missing its camera mode")
+        policy: ModePolicy = (
+            MODE_POLICIES[camera]
+            if isinstance(camera, CameraMode)
+            else LEGACY_MODE_POLICY
+        )
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
-            self.logger.log_video(event, camera=camera)
-            if camera == ARKIT_CAMERA:
+            sink.log_video(event, camera=camera)
+            if policy.wants_video_association:
                 self.associator.add_video(event)
         elif isinstance(event, PoseSampleEvent):
-            self.logger.log_pose(event)
-            self.associator.add_pose(event)
+            sink.log_pose(event)
+            backfill: DepthBackfill | None = (
+                self.associator.add_pose(event)
+                if isinstance(event, ArkitPoseEvent)
+                else None
+            )
+            if backfill is not None:
+                sink.log_depth_pinhole(backfill.depth, backfill.pose)
         elif isinstance(event, ImuSampleEvent):
-            self.logger.log_imu(event)
+            sink.log_imu(event)
         elif isinstance(event, DepthSampleEvent):
             associated: AssociatedFrame | None = self.associator.add_depth(event)
-            expects_pose: bool = camera == ARKIT_CAMERA
             depth_key: tuple[str, int, int] = (
                 event.node_id,
                 event.stream_epoch,
                 event.capture_id,
             )
-            if not expects_pose or self._remember_associated_log(
+            if not policy.expects_pose or self._remember_associated_log(
                 self._associated_depth_logged,
                 depth_key,
             ):
-                self.logger.log_depth(event, associated_with_pose=expects_pose)
+                if policy.uses_lidar_depth:
+                    sink.log_lidar_depth(event)
+                else:
+                    sink.log_arkit_depth(
+                        event,
+                        associated.pose
+                        if policy.expects_pose and associated is not None
+                        else None,
+                    )
             if associated is not None and associated.confidence is not None:
                 confidence_key: tuple[str, int, int] = (
                     event.node_id,
@@ -322,13 +523,12 @@ class CoordinatorRuntime:
                     self._associated_confidence_logged,
                     confidence_key,
                 ):
-                    self.logger.log_confidence(
+                    sink.log_confidence(
                         associated.confidence,
-                        associated_with_depth=expects_pose,
+                        associated_with_depth=policy.expects_pose,
                     )
         else:
             associated: AssociatedFrame | None = self.associator.add_confidence(event)
-            expects_pose = camera == ARKIT_CAMERA
             confidence_key: tuple[str, int, int] = (
                 event.node_id,
                 event.stream_epoch,
@@ -337,8 +537,16 @@ class CoordinatorRuntime:
             if associated is not None and self._remember_associated_log(
                 self._associated_confidence_logged, confidence_key
             ):
-                self.logger.log_confidence(event, associated_with_depth=expects_pose)
+                sink.log_confidence(
+                    event,
+                    associated_with_depth=policy.expects_pose,
+                )
         self._track_receive(event.receive_monotonic)
+
+    def _is_current_logging_generation(self, envelope: LoggingEnvelope) -> bool:
+        """Return whether another capture boundary has not superseded an envelope."""
+        with self._logging_boundary:
+            return envelope.recording_generation == self._logging_generation
 
     def _observe_association_epoch(self, node_id: str, stream_epoch: int) -> None:
         """Clear per-capture logging tombstones when a node changes epoch."""
@@ -415,14 +623,13 @@ class CoordinatorRuntime:
         confidence_enabled: bool,
     ) -> str:
         """Thread-safely request the fixed V3 stream configuration."""
+        streams: dict[str, bool] = build_configuration_request(
+            imu_enabled,
+            depth_enabled,
+            confidence_enabled,
+        )
         future: Future[str] = asyncio.run_coroutine_threadsafe(
-            self.server.request_configuration(
-                build_configuration_request(
-                    imu_enabled,
-                    depth_enabled,
-                    confidence_enabled,
-                )
-            ),
+            self.server.request_configuration(streams),
             self.loop,
         )
         return future.result(timeout=10.0)
@@ -452,12 +659,13 @@ class CoordinatorRuntime:
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-four status snapshot."""
+        """Return the latest schema-version-seven status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(
             health=self.server.health,
             auto_start=self.server.auto_start,
+            viewer_recording_id=self.logger.recording_id,
             receive_to_viewer_ms=receive_latencies,
         )
 
@@ -473,23 +681,35 @@ class CoordinatorRuntime:
 
     def close(self) -> None:
         """Release discovery, gRPC, event-loop, and worker resources."""
-        if self._stop_event.is_set():
-            return
+        condition: threading.Condition = self._close_condition
+        with condition:
+            if self._closed:
+                return
+            if self._closing:
+                condition.wait_for(lambda: self._closed)
+                return
+            self._closing = True
         self._stop_event.set()
         try:
-            self.advertiser.unregister()
-        finally:
             try:
-                stop_future: Future[None] = asyncio.run_coroutine_threadsafe(
-                    self.server.stop(),
-                    self.loop,
-                )
-                stop_future.result(timeout=10.0)
+                self.advertiser.unregister()
             finally:
-                self.loop.call_soon_threadsafe(self.loop.stop)
-                self.thread.join(timeout=10.0)
-                for worker_thread in self._worker_threads:
-                    worker_thread.join(timeout=2.0)
+                try:
+                    stop_future: Future[None] = asyncio.run_coroutine_threadsafe(
+                        self.server.stop(),
+                        self.loop,
+                    )
+                    stop_future.result(timeout=10.0)
+                finally:
+                    self.loop.call_soon_threadsafe(self.loop.stop)
+                    self.thread.join(timeout=10.0)
+                    for worker_thread in self._worker_threads:
+                        worker_thread.join(timeout=2.0)
+        finally:
+            with condition:
+                self._closed = True
+                self._closing = False
+                condition.notify_all()
 
 
 def _set_capturing(active: bool) -> "tuple[gr.Button, gr.Button]":
@@ -563,11 +783,48 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     return blocks
 
 
+class _ShutdownSignalState:
+    """SIGTERM state shared between startup and the installed handler."""
+
+    def __init__(self) -> None:
+        self.requested: bool = False
+        self.runtime_ready: bool = False
+
+
+def _install_sigterm_handler() -> _ShutdownSignalState:
+    """Request shutdown without running cleanup inside the signal callback."""
+    state = _ShutdownSignalState()
+
+    def handle_sigterm(_signum: int, _frame: FrameType | None) -> None:
+        state.requested = True
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if state.runtime_ready:
+            raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    return state
+
+
 def main() -> None:
-    """Start the process runtime and launch the web UI."""
+    """Start the web UI, optionally auto-starting via IPHONE_RERUN_AUTO_START.
+
+    ``IPHONE_RERUN_AUTO_START`` enables handshake-triggered capture only for
+    the case-insensitive truthy values ``1`` and ``true``; it defaults off.
+    """
     runtime: CoordinatorRuntime | None = None
+    shutdown: _ShutdownSignalState = _install_sigterm_handler()
     try:
-        runtime = CoordinatorRuntime()
+        try:
+            auto_start: bool = os.environ.get(
+                "IPHONE_RERUN_AUTO_START", ""
+            ).lower() in {"1", "true"}
+            runtime = CoordinatorRuntime(auto_start=auto_start)
+        except RuntimeError as error:
+            print(str(error), flush=True)
+            raise SystemExit(1) from None
+        shutdown.runtime_ready = True
+        if shutdown.requested:
+            raise SystemExit(0)
         app: gr.Blocks = build_app(runtime)
         server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
         app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)

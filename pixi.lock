@@ -29,6 +29,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/alsa-lib-1.2.16.1-hb03c661_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/aom-3.14.1-pl5321h039972f_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/av-18.0.0-py312h46547aa_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/avahi-0.8-hd68ab92_9.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/aws-c-auth-0.10.3-hdc83ae9_4.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/aws-c-cal-0.9.14-h6e18c7b_3.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/aws-c-common-0.14.1-hb03c661_0.conda
@@ -91,6 +92,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libcblas-3.11.0-8_h0358290_openblas.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libcrc32c-1.1.2-h9c3ff4c_0.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libcurl-8.21.0-hae6b9f4_2.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/libdaemon-0.14-h0b41bf4_2.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libdeflate-1.25-h17f619e_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libdovi-3.3.2-ha23c83e_4.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libdrm-2.4.127-hb03c661_0.conda
@@ -380,6 +382,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/alsa-lib-1.2.16.1-he30d5cf_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/aom-3.14.1-pl5321h8fffa31_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/av-18.0.0-py312h43fc59f_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/avahi-0.8-hdee126b_9.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/aws-c-auth-0.10.3-habcbeec_4.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/aws-c-cal-0.9.14-hecabd3e_3.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/aws-c-common-0.14.1-he30d5cf_0.conda
@@ -439,6 +442,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libcblas-3.11.0-8_hd72aa62_openblas.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libcrc32c-1.1.2-h01db608_0.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libcurl-8.21.0-h7c59cd8_2.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libdaemon-0.14-h44b03cc_2.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libdeflate-1.25-h1af38f5_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libdovi-3.3.2-hf71c8f5_4.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libdrm-2.4.127-he30d5cf_0.conda
@@ -1084,6 +1088,23 @@ packages:
     - av >=18.0.0,<19.0a0
   size: 1327951
   timestamp: 1782992786273
+- conda: https://conda.anaconda.org/conda-forge/linux-64/avahi-0.8-hd68ab92_9.conda
+  sha256: eaf6a6fea73a97d154be5dc0680acf29bef17a12bb3e722f1d26ee34ff44ed0a
+  md5: 059d98de987aa0c53ff5bd59e8ff6b11
+  depends:
+  - __glibc >=2.17,<3.0.a0
+  - dbus >=0.34
+  - dbus >=1.16.2,<2.0a0
+  - libdaemon >=0.14,<0.15.0a0
+  - libevent >=2.1.12,<2.1.13.0a0
+  - libexpat >=2.7.1,<3.0a0
+  - libgcc >=14
+  - libglib >=2.86.0,<3.0a0
+  license: LGPL-2.1-or-later
+  purls: []
+  run_exports: {}
+  size: 434520
+  timestamp: 1759749516285
 - conda: https://conda.anaconda.org/conda-forge/linux-64/aws-c-auth-0.10.3-hdc83ae9_4.conda
   sha256: d7746767f17d3bf12cef8e69b7d6fa1ba975a25d4a1c3250bc7031020f0eb94d
   md5: 00840a04f8ec0033ed380f150fcd1c93
@@ -2212,6 +2233,19 @@ packages:
     - libcurl >=8.21.0,<9.0a0
   size: 480327
   timestamp: 1782911787190
+- conda: https://conda.anaconda.org/conda-forge/linux-64/libdaemon-0.14-h0b41bf4_2.conda
+  sha256: fa86bc09e9c340f5cc99d64277c14fa48fc113809923931f983f1dfb2079b961
+  md5: d0304c0a139df4f37c0f0eaed393d702
+  depends:
+  - libgcc-ng >=12
+  license: LGPL-2.1-or-later
+  license_family: LGPL
+  purls: []
+  run_exports:
+    weak:
+    - libdaemon >=0.14,<0.15.0a0
+  size: 40536
+  timestamp: 1672765851765
 - conda: https://conda.anaconda.org/conda-forge/linux-64/libdeflate-1.25-h17f619e_0.conda
   sha256: aa8e8c4be9a2e81610ddf574e05b64ee131fab5e0e3693210c9d6d2fba32c680
   md5: 6c77a605a7a689d17d4819c0f8ac9a00
@@ -4765,6 +4799,22 @@ packages:
     - av >=18.0.0,<19.0a0
   size: 1320593
   timestamp: 1782992852386
+- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/avahi-0.8-hdee126b_9.conda
+  sha256: 6baa39f3b3a726275847ef8055df5453679064b65ad56cbdf504a989f58132c6
+  md5: 136b000dfead22d7ac8dd6ecca542965
+  depends:
+  - dbus >=0.34
+  - dbus >=1.16.2,<2.0a0
+  - libdaemon >=0.14,<0.15.0a0
+  - libevent >=2.1.12,<2.1.13.0a0
+  - libexpat >=2.7.1,<3.0a0
+  - libgcc >=14
+  - libglib >=2.86.0,<3.0a0
+  license: LGPL-2.1-or-later
+  purls: []
+  run_exports: {}
+  size: 447978
+  timestamp: 1759749757474
 - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/aws-c-auth-0.10.3-habcbeec_4.conda
   sha256: 38c8349df4d03ef82bf95624843a857a81fe7a411b3e097bbfecda34b849787c
   md5: dec48be8f0b0e87555a384f42773b59a
@@ -5795,6 +5845,19 @@ packages:
     - libcurl >=8.21.0,<9.0a0
   size: 505957
   timestamp: 1782911738398
+- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libdaemon-0.14-h44b03cc_2.conda
+  sha256: e17fafd61f64f99e02e9707b214e0387ad76f29379efe69c3900c9af12aa712c
+  md5: c07b8a1625aa2735fc69c4de1ef4f098
+  depends:
+  - libgcc-ng >=12
+  license: LGPL-2.1-or-later
+  license_family: LGPL
+  purls: []
+  run_exports:
+    weak:
+    - libdaemon >=0.14,<0.15.0a0
+  size: 43069
+  timestamp: 1672765971976
 - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libdeflate-1.25-h1af38f5_0.conda
   sha256: 48814b73bd462da6eed2e697e30c060ae16af21e9fbed30d64feaf0aad9da392
   md5: a9138815598fe6b91a1d6782ca657b0c

@@ -26,13 +26,20 @@
 	<string>Streams the rear ultra-wide camera to the Rerun coordinator on your Mac.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Finds and connects to the Rerun coordinator on your local network.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Motion data orients the camera rig in the live 3D view.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
 	<key>UIRequiresFullScreen</key>
 	<true/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 	</array>
 </dict>
 </plist>

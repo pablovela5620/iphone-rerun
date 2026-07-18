@@ -83,8 +83,9 @@ public nonisolated struct IphoneRerun_V1_DepthSample: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// identity.stream_id is "depth/arkit"; capture_id matches the RGB/pose
-  /// capture from the same ARFrame.
+  /// depth/arkit capture_id matches the RGB/pose capture from the same ARFrame.
+  /// depth/lidar is independently delivered and its capture_id identifies that
+  /// LiDAR capture within the epoch; it does not claim RGB-frame association.
   public var identity: IphoneRerun_V1_SampleIdentity {
     get {_identity ?? IphoneRerun_V1_SampleIdentity()}
     set {_identity = newValue}

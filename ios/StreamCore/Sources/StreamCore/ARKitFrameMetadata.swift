@@ -4,8 +4,7 @@ import simd
 /// Wire-ready pose and intrinsics extracted from one ARKit camera frame.
 /// Matrix interpretation is pinned by docs/arkit-conventions.md.
 public struct ARKitFrameMetadata: Sendable, Equatable {
-    public let pose: IphoneRerun_V1_CameraPose
-    public let intrinsics: IphoneRerun_V1_CameraIntrinsics
+    public let world: IphoneRerun_V1_WorldPose
     public let depth: ArkitDepthFrame?
 
     public init(
@@ -17,15 +16,14 @@ public struct ARKitFrameMetadata: Sendable, Equatable {
     ) {
         let rotation = simd_quatf(transform).vector
 
-        var pose = IphoneRerun_V1_CameraPose()
-        pose.translationX = Double(transform.columns.3.x)
-        pose.translationY = Double(transform.columns.3.y)
-        pose.translationZ = Double(transform.columns.3.z)
-        pose.quaternionX = Double(rotation.x)
-        pose.quaternionY = Double(rotation.y)
-        pose.quaternionZ = Double(rotation.z)
-        pose.quaternionW = Double(rotation.w)
-        self.pose = pose
+        var world = IphoneRerun_V1_WorldPose()
+        world.translationX = Double(transform.columns.3.x)
+        world.translationY = Double(transform.columns.3.y)
+        world.translationZ = Double(transform.columns.3.z)
+        world.quaternionX = Double(rotation.x)
+        world.quaternionY = Double(rotation.y)
+        world.quaternionZ = Double(rotation.z)
+        world.quaternionW = Double(rotation.w)
 
         var cameraIntrinsics = IphoneRerun_V1_CameraIntrinsics()
         cameraIntrinsics.fx = Double(intrinsics.columns.0.x)
@@ -34,7 +32,8 @@ public struct ARKitFrameMetadata: Sendable, Equatable {
         cameraIntrinsics.cy = Double(intrinsics.columns.2.y)
         cameraIntrinsics.width = width
         cameraIntrinsics.height = height
-        self.intrinsics = cameraIntrinsics
+        world.intrinsics = cameraIntrinsics
+        self.world = world
         self.depth = depth
     }
 }

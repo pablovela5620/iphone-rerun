@@ -1,7 +1,7 @@
 import AVFoundation
-import ARKit
 import Foundation
 import Observation
+import SensorProto
 import StreamCore
 import UIKit
 
@@ -24,15 +24,58 @@ enum ClientState: Equatable {
 }
 
 enum CaptureMode: String, CaseIterable, Identifiable {
-    case ultraWide = "Ultra-wide"
     case arkit = "ARKit"
+    case dual = "Dual camera"
 
     var id: String { rawValue }
-    var cameraName: String { self == .ultraWide ? "rear-ultra-wide" : "arkit-rgb" }
-    /// ARKit picks its own camera (wide on every current iPhone), so the
-    /// advertised video stream must be named for what actually captures.
-    var videoStreamID: String {
-        self == .ultraWide ? NodeRuntimeStream.videoUltraWide : ARKitSource.videoStreamID
+}
+
+protocol PreviewRenderTarget: Sendable {
+    func activate(generation: UInt64)
+    func enqueue(_ sampleBuffer: CMSampleBuffer, generation: UInt64)
+    func flush(invalidatedBy generation: UInt64)
+}
+
+@Observable
+@MainActor
+final class PreviewChannel {
+    private(set) var hasFrame = false
+
+    @ObservationIgnored private var target: (any PreviewRenderTarget)?
+    @ObservationIgnored private var activeGeneration: UInt64?
+
+    func install(_ target: any PreviewRenderTarget) {
+        self.target = target
+    }
+
+    func uninstall() {
+        target = nil
+        activeGeneration = nil
+        hasFrame = false
+    }
+
+    func activate(generation: UInt64) -> (@Sendable (CMSampleBuffer) -> Void)? {
+        guard let target else { return nil }
+        activeGeneration = generation
+        hasFrame = false
+        target.activate(generation: generation)
+        return { sampleBuffer in target.enqueue(sampleBuffer, generation: generation) }
+    }
+
+    func flush(invalidatedBy generation: UInt64) {
+        activeGeneration = generation
+        target?.flush(invalidatedBy: generation)
+        hasFrame = false
+    }
+
+    func didDisplayFirstFrame(generation: UInt64) {
+        guard generation == activeGeneration, target != nil else { return }
+        hasFrame = true
+    }
+
+    func didFlush(generation: UInt64) {
+        guard generation == activeGeneration else { return }
+        hasFrame = false
     }
 }
 
@@ -52,32 +95,50 @@ final class StreamModel {
     private(set) var drops: UInt64 = 0
     private(set) var sequence: UInt64 = 0
     private(set) var lastError: String?
+    var previewHasFrame: Bool { cameraPreviewChannel.hasFrame }
+    var depthPreviewHasFrame: Bool { depthPreviewChannel.hasFrame }
 
-    var mode: CaptureMode = .ultraWide {
+    var mode: CaptureMode = .dual {
         didSet {
             guard mode != oldValue else { return }
             appLog.info("model: mode -> \(mode.rawValue)")
+            clearPreviewCallbacksAndFlush()
             Task { await restartForModeChange() }
         }
     }
 
     private var discovery: DiscoveryClient?
     private var runtime: NetworkNodeRuntime?
+    private var sessionSource: (any CaptureSource)?
     private var currentTarget: NodeTarget?
     private let codecConfigIDs: CodecConfigIDAllocator
-    private let ultraWideSource: CaptureEncoder
     private let arkitSource: ARKitSource
+    private let multiCamSource: MultiCamSource
     private let imuSource: ImuSource
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
     private var sourceRetryPending = false
+    private var captureActive = false
+    private var depthPreviewEnabled = false
+    @ObservationIgnored let cameraPreviewChannel = PreviewChannel()
+    @ObservationIgnored let depthPreviewChannel = PreviewChannel()
+    @ObservationIgnored private let previewDemo = PreviewDemoSource()
+    // Installation tokens reject stale SwiftUI dismantles; preview generations
+    // reject already-loaded capture closures and queued renderer work.
+    @ObservationIgnored private var previewGeneration: UInt64 = 0
+    @ObservationIgnored private var previewInstallationToken: UInt64 = 0
+    @ObservationIgnored private var activePreviewInstallationToken: UInt64?
 
     init() {
         let codecConfigIDs = CodecConfigIDAllocator()
         self.codecConfigIDs = codecConfigIDs
-        ultraWideSource = CaptureEncoder(codecConfigIDs: codecConfigIDs)
         arkitSource = ARKitSource(codecConfigIDs: codecConfigIDs)
+        multiCamSource = MultiCamSource(codecConfigIDs: codecConfigIDs)
         imuSource = ImuSource()
+    }
+
+    private var previewChannels: [PreviewChannel] {
+        [cameraPreviewChannel, depthPreviewChannel]
     }
 
     func start() async {
@@ -93,12 +154,6 @@ final class StreamModel {
             return
         }
 
-        let onCounters: @Sendable (Int) -> Void = { [weak self] captured in
-            Task { @MainActor in self?.framesCaptured = captured }
-        }
-        ultraWideSource.onCounters = onCounters
-        arkitSource.onCounters = onCounters
-
         let discovery = DiscoveryClient()
         self.discovery = discovery
         discovery.onResolved = { [weak self] host, port in
@@ -111,7 +166,10 @@ final class StreamModel {
     }
 
     private func activeSource() -> any CaptureSource {
-        mode == .ultraWide ? ultraWideSource : arkitSource
+        switch mode {
+        case .arkit: arkitSource
+        case .dual: multiCamSource
+        }
     }
 
     private func connect(host: String, port: Int) async {
@@ -121,58 +179,41 @@ final class StreamModel {
         let generation = transitionGeneration
         let previousRuntime = runtime
         currentTarget = nil
+        clearPreviewCallbacksAndFlush()
         if let previousRuntime {
             await previousRuntime.stop()
             guard generation == transitionGeneration else { return }
             if runtime === previousRuntime { runtime = nil }
         }
 
-        let source = activeSource()
         let selectedMode = mode
-        let supportsDepth = selectedMode == .arkit
-            && ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
-        let supportsImu = imuSource.isAvailable
-        let unavailableDepth = "no LiDAR/sceneDepth on this device"
-        let capabilities = NodeCapabilities(streams: [
-            NodeStreamCapability(streamID: selectedMode.videoStreamID, supported: true),
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.pose,
-                supported: selectedMode == .arkit,
-                detail: selectedMode == .arkit ? "" : "requires ARKit capture mode"
-            ),
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.imu,
-                supported: supportsImu,
-                detail: supportsImu ? "" : "accelerometer or gyroscope unavailable"
-            ),
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.depth,
-                supported: supportsDepth,
-                detail: supportsDepth ? "" : unavailableDepth
-            ),
-            NodeStreamCapability(
-                streamID: NodeRuntimeStream.confidence,
-                supported: supportsDepth,
-                detail: supportsDepth ? "" : unavailableDepth
-            ),
-        ])
+        let source = activeSource()
+        let imuCapabilities = ImuCapabilities(
+            available: imuSource.isAvailable,
+            attitudeAvailable: imuSource.isAttitudeAvailable
+        )
+        let capabilities = source.capabilities(imu: imuCapabilities)
         let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
         let runtime = NetworkNodeRuntime(
             target: target,
             identity: NodeIdentity(
                 nodeID: deviceID,
                 model: UIDevice.current.model,
-                camera: selectedMode.cameraName
+                camera: source.cameraName
             ),
             capabilities: capabilities,
             callbacks: NodeRuntimeCallbacks(
-                onStartCapture: { [imuSource] in
+                onStartCapture: { [weak self, imuSource] in
+                    await self?.activatePreviewCallbacks(for: source)
                     try await source.start()
-                    imuSource.start()
+                    await self?.setCaptureActive(true)
+                    imuSource.start(includeAttitude: source.includeAttitude)
                 },
-                onStopCapture: { [imuSource] in
+                onStopCapture: { [weak self, imuSource] in
                     imuSource.stop()
+                    await self?.setCaptureActive(false)
                     await source.stop()
+                    await self?.clearPreviewCallbacksAndFlush()
                 },
                 onStateChange: { [weak self] snapshot in
                     Task { @MainActor in
@@ -181,29 +222,28 @@ final class StreamModel {
                     }
                 },
                 onConfigurationChange: { [weak self] applied in
-                    guard selectedMode == .arkit else { return }
-                    let enabled = applied.streams.first {
-                        $0.streamID == NodeRuntimeStream.depth
-                    }?.enabled == true
-                    await self?.arkitSource.setDepthEnabled(enabled)
+                    await self?.applyDepthConfiguration(applied, to: source)
                 },
-                onRequestKeyframe: { [weak self] in
-                    guard let self else { return }
-                    if selectedMode == .arkit { self.arkitSource.requestKeyframe() }
-                    else { self.ultraWideSource.requestKeyframe() }
-                }
+                onRequestKeyframe: {
+                    source.requestKeyframe()
+                },
+                onProvideCalibration: { await source.calibrations() }
             )
         )
         guard generation == transitionGeneration else { return }
         self.runtime = runtime
+        sessionSource?.clearRuntimeCallbacks()
+        sessionSource = source
         currentTarget = target
-        configureCaptureCallbacks(runtime: runtime, mode: selectedMode, generation: generation)
+        configureCaptureCallbacks(source: source, runtime: runtime, generation: generation)
+        let initialApplied = await runtime.appliedConfigurationSnapshot()
+        await applyDepthConfiguration(initialApplied, to: source)
         runtime.updateHealth(
             thermalState: Self.currentThermalState(),
             batteryLevel: UIDevice.current.batteryLevel
         )
         appLog.info(
-            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(selectedMode.videoStreamID)"
+            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(source.videoStreamIDs.joined(separator: ","))"
         )
         await runtime.start()
         guard generation == transitionGeneration else {
@@ -213,37 +253,20 @@ final class StreamModel {
     }
 
     private func configureCaptureCallbacks(
+        source: any CaptureSource,
         runtime: NetworkNodeRuntime,
-        mode: CaptureMode,
         generation: Int
     ) {
-        ultraWideSource.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, config, data in
-            guard mode == .ultraWide else { return }
-            runtime?.submitVideoSample(
-                sourceTimestampNs: ptsNs,
-                keyframe: keyframe,
-                codecConfigId: config,
-                payload: data
-            )
+        let onEncoded: @Sendable () -> Void = { [weak self] in
             Task { @MainActor in
                 guard self?.transitionGeneration == generation else { return }
                 self?.samplesEncoded += 1
             }
         }
-        arkitSource.onEncodedSample = { [weak runtime, weak self] ptsNs, keyframe, config, data, metadata in
-            guard mode == .arkit else { return }
-            runtime?.submitArkitFrame(
-                sourceTimestampNs: ptsNs,
-                keyframe: keyframe,
-                codecConfigId: config,
-                payload: data,
-                pose: metadata.pose,
-                intrinsics: metadata.intrinsics,
-                depth: metadata.depth
-            )
+        let onCounters: @Sendable (Int) -> Void = { [weak self] captured in
             Task { @MainActor in
                 guard self?.transitionGeneration == generation else { return }
-                self?.samplesEncoded += 1
+                self?.framesCaptured = captured
             }
         }
         let onError: @Sendable (String) -> Void = { [weak self] message in
@@ -253,14 +276,114 @@ final class StreamModel {
                 self?.scheduleSourceRetry(generation: generation)
             }
         }
-        ultraWideSource.onError = onError
-        arkitSource.onError = onError
+        source.configureRuntimeCallbacks(
+            submissions: CaptureRuntimeSubmissions(runtime: runtime),
+            onEncoded: onEncoded,
+            onCounters: onCounters,
+            onError: onError
+        )
         imuSource.onSample = { [weak runtime] timestampNs, accel, gyro in
             runtime?.submitImuSample(
                 sourceTimestampNs: timestampNs,
                 accel: accel,
                 gyro: gyro
             )
+        }
+        imuSource.onAttitude = { [weak runtime] timestampNs, quaternion in
+            var attitude = IphoneRerun_V1_DeviceAttitude()
+            attitude.quaternionX = quaternion.x
+            attitude.quaternionY = quaternion.y
+            attitude.quaternionZ = quaternion.z
+            attitude.quaternionW = quaternion.w
+            runtime?.submitMotionPose(
+                sourceTimestampNs: timestampNs,
+                attitude: attitude
+            )
+        }
+    }
+
+    func installPreviewTargets(
+        camera: any PreviewRenderTarget,
+        depth: any PreviewRenderTarget
+    ) -> UInt64 {
+        if activePreviewInstallationToken != nil {
+            clearPreviewCallbacksAndFlush()
+        }
+        previewInstallationToken &+= 1
+        let installationToken = previewInstallationToken
+        activePreviewInstallationToken = installationToken
+        for (channel, target) in zip(previewChannels, [camera, depth]) {
+            channel.install(target)
+        }
+        if runtime != nil || PreviewDemoSource.isRequested {
+            activatePreviewCallbacks(for: sessionSource)
+        }
+        return installationToken
+    }
+
+    func uninstallPreviewTargets(token: UInt64) {
+        guard activePreviewInstallationToken == token else { return }
+        // Drop the token before clearing so the demo fixture's
+        // keep-alive in clearPreviewCallbacksAndFlush cannot restart.
+        activePreviewInstallationToken = nil
+        clearPreviewCallbacksAndFlush()
+        for channel in previewChannels { channel.uninstall() }
+    }
+
+    private func activatePreviewCallbacks(for source: (any CaptureSource)?) {
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        let targets = previewChannels.compactMap { $0.activate(generation: generation) }
+        guard targets.count == previewChannels.count else { return }
+        if PreviewDemoSource.isRequested {
+            source?.clearPreviewTargets()
+            previewDemo.start(enqueue: targets[0], depthEnqueue: targets[1])
+        } else {
+            source?.setPreviewTargets(camera: targets[0], depth: targets[1])
+        }
+    }
+
+    private func setCaptureActive(_ active: Bool) {
+        captureActive = active
+    }
+
+    private func applyDepthEnabledState(_ enabled: Bool) {
+        guard depthPreviewEnabled != enabled else { return }
+        depthPreviewEnabled = enabled
+        guard captureActive else { return }
+        restartPreviewCallbacksForDepthChange()
+    }
+
+    private func applyDepthConfiguration(
+        _ applied: IphoneRerun_V1_AppliedConfiguration,
+        to source: any CaptureSource
+    ) async {
+        let enabled = applied.streamEnabled(source.depthStreamID)
+        applyDepthEnabledState(enabled)
+        await source.setDepthEnabled(enabled)
+    }
+
+    private func restartPreviewCallbacksForDepthChange() {
+        clearPreviewCallbacksAndFlush(reactivateDemo: false)
+        activatePreviewCallbacks(for: sessionSource)
+    }
+
+    private func clearPreviewCallbacksAndFlush(reactivateDemo: Bool = true) {
+        previewGeneration &+= 1
+        let invalidatedGeneration = previewGeneration
+        // The renderer token is invalidated synchronously before callback
+        // removal, so a capture callback that already loaded its closure can
+        // only queue work that the renderer executor will reject.
+        for channel in previewChannels {
+            channel.flush(invalidatedBy: invalidatedGeneration)
+        }
+        sessionSource?.clearPreviewTargets()
+        previewDemo.stop()
+        // The simulator demo fixture survives connect/mode churn for as long
+        // as a preview installation is live; device builds compile this out.
+        if reactivateDemo, PreviewDemoSource.isRequested,
+           activePreviewInstallationToken != nil {
+            activatePreviewCallbacks(for: sessionSource)
         }
     }
 
@@ -304,6 +427,12 @@ final class StreamModel {
         previousState = snapshot.state
         clientState = .runtime(snapshot.state)
         samplesSent = snapshot.samplesSent
+        if let source = sessionSource {
+            samplesEncoded = source.samplesEncoded(
+                from: snapshot,
+                currentValue: samplesEncoded
+            )
+        }
         epoch = snapshot.epoch
         drops = snapshot.drops
         sequence = snapshot.lastSequence
@@ -327,7 +456,7 @@ final class StreamModel {
     private static func parseMode(_ value: String) -> CaptureMode? {
         switch value.lowercased() {
         case "arkit": .arkit
-        case "ultrawide", "ultra-wide": .ultraWide
+        case "dual": .dual
         default: nil
         }
     }
@@ -342,11 +471,3 @@ final class StreamModel {
         }
     }
 }
-
-protocol CaptureSource: AnyObject, Sendable {
-    func start() async throws
-    func stop() async
-}
-
-extension CaptureEncoder: CaptureSource {}
-extension ARKitSource: CaptureSource {}

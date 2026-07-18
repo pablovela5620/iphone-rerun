@@ -2,11 +2,11 @@
 
 from dataclasses import replace
 
-from iphone_rerun.association import FrameAssociator
+from iphone_rerun.association import DepthBackfill, FrameAssociator
 from iphone_rerun.samples import (
+    ArkitPoseEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
-    PoseSampleEvent,
     VideoSampleEvent,
 )
 from iphone_rerun.streams import CONFIDENCE_ARKIT, DEPTH_ARKIT, POSE_ARKIT, VIDEO_ULTRAWIDE
@@ -41,9 +41,9 @@ def pose_event(
     node_id: str = "phone-1",
     epoch: int = 1,
     capture_id: int = 1,
-) -> PoseSampleEvent:
+) -> ArkitPoseEvent:
     """Build one domain pose event for association tests."""
-    return PoseSampleEvent(
+    return ArkitPoseEvent(
         node_id=node_id,
         stream_id=POSE_ARKIT,
         session_id="session",
@@ -148,8 +148,11 @@ def test_depth_and_confidence_join_pose_only_by_exact_capture_key() -> None:
     associator.add_depth(depth_event(capture_id=5))
     associator.add_confidence(confidence_event(capture_id=6))
     associator.add_confidence(confidence_event(epoch=2, capture_id=5))
-    associator.add_pose(pose_event(capture_id=5))
+    backfill: DepthBackfill | None = associator.add_pose(pose_event(capture_id=5))
 
+    assert backfill is not None
+    assert backfill.depth.capture_id == 5
+    assert backfill.pose.capture_id == 5
     assert associator.last_match is not None
     assert associator.last_match.depth is not None
     assert associator.last_match.depth.capture_id == 5

@@ -11,6 +11,7 @@ import tyro
 
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT
 from iphone_rerun.streams import (
+    CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
     IMU_MOTION,
@@ -143,10 +144,10 @@ class SyntheticNode:
         await request_queue.put(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_4,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_5,
                     node_id=NODE_ID,
                     model="synthetic",
-                    camera="pattern",
+                    camera=CameraMode.ARKIT,
                     capabilities=capability_pb2.NodeCapabilities(
                         streams=[
                             capability_pb2.StreamCapability(
@@ -416,13 +417,13 @@ class SyntheticNode:
                     await self._pace(started_at, sequence, self.fps)
                     yield pose_pb2.PoseSample(
                         identity=self._identity(POSE_ARKIT, epoch, sequence),
-                        pose=pose_pb2.CameraPose(
+                        world=pose_pb2.WorldPose(
                             translation_x=sequence * 0.01,
                             quaternion_w=1.0,
-                        ),
-                        intrinsics=pose_pb2.CameraIntrinsics(
-                            fx=150.0, fy=150.0, cx=80.0, cy=48.0,
-                            width=160, height=96,
+                            intrinsics=pose_pb2.CameraIntrinsics(
+                                fx=150.0, fy=150.0, cx=80.0, cy=48.0,
+                                width=160, height=96,
+                            ),
                         ),
                     )
 

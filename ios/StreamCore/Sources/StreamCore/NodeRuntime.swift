@@ -38,7 +38,7 @@ public enum NodeRuntimeState: Sendable, Equatable {
 public enum NodeThermalState: Sendable, Equatable {
     case nominal, fair, serious, critical
 
-    fileprivate var protobuf: IphoneRerun_V1_ThermalState {
+    var protobuf: IphoneRerun_V1_ThermalState {
         switch self {
         case .nominal: .nominal
         case .fair: .fair
@@ -82,6 +82,7 @@ public struct NodeRuntimeCallbacks: Sendable {
     public var onStateChange: @Sendable (NodeRuntimeSnapshot) -> Void
     public var onConfigurationChange: @Sendable (IphoneRerun_V1_AppliedConfiguration) async -> Void
     public var onRequestKeyframe: @Sendable () -> Void
+    public var onProvideCalibration: @Sendable () async -> [IphoneRerun_V1_CameraCalibration]
 
     public init(
         onStartCapture: @escaping @Sendable () async throws -> Void = {},
@@ -90,99 +91,35 @@ public struct NodeRuntimeCallbacks: Sendable {
         onConfigurationChange: @escaping @Sendable (
             IphoneRerun_V1_AppliedConfiguration
         ) async -> Void = { _ in },
-        onRequestKeyframe: @escaping @Sendable () -> Void = {}
+        onRequestKeyframe: @escaping @Sendable () -> Void = {},
+        onProvideCalibration: @escaping @Sendable () async -> [IphoneRerun_V1_CameraCalibration] = { [] }
     ) {
         self.onStartCapture = onStartCapture
         self.onStopCapture = onStopCapture
         self.onStateChange = onStateChange
         self.onConfigurationChange = onConfigurationChange
         self.onRequestKeyframe = onRequestKeyframe
+        self.onProvideCalibration = onProvideCalibration
     }
 }
 
-private struct CaptureState: ~Copyable {
-    var active = false
-    var imuEnabled = false
-    var depthEnabled = false
-    var confidenceEnabled = false
-    var nodeID = ""
-    var sessionID = ""
-    var epoch: UInt64 = 0
-    var nextVideoSequence: UInt64 = 1
-    var nextPoseSequence: UInt64 = 1
-    var nextImuSequence: UInt64 = 1
-    var nextImuCaptureID: UInt64 = 1
-    var nextDepthSequence: UInt64 = 1
-    var nextConfidenceSequence: UInt64 = 1
-    var nextCaptureID: UInt64 = 1
-    var videoQueue: BoundedSampleQueue<IphoneRerun_V1_VideoSample>?
-    var poseQueue: BoundedSampleQueue<IphoneRerun_V1_PoseSample>?
-    var imuQueue: BoundedSampleQueue<IphoneRerun_V1_ImuSample>?
-    var depthQueue: BoundedSampleQueue<IphoneRerun_V1_DepthSample>?
-    var confidenceQueue: BoundedSampleQueue<IphoneRerun_V1_ConfidenceSample>?
-}
-
-private struct RuntimeMetrics: ~Copyable {
+struct RuntimeMetrics: ~Copyable {
     var samplesSent: UInt64 = 0
-    var discardedDrops: UInt64 = 0
-    var poseDiscardedDrops: UInt64 = 0
-    var lastSequence: UInt64 = 0
-    var poseLastSequence: UInt64 = 0
-    var imuDiscardedDrops: UInt64 = 0
-    var imuLastSequence: UInt64 = 0
-    var depthDiscardedDrops: UInt64 = 0
-    var depthLastSequence: UInt64 = 0
-    var confidenceDiscardedDrops: UInt64 = 0
-    var confidenceLastSequence: UInt64 = 0
     var lastCaptureToSendNs: Int64 = 0
     var lastError = ""
     var epochStartedNs: Int64 = 0
     var lastLiveSubmitNs: Int64 = 0
 }
 
-private struct RuntimeHealth: ~Copyable {
+struct RuntimeHealth: ~Copyable {
     var thermalState: NodeThermalState = .nominal
     var batteryLevel: Float = -1
 }
 
-private struct SenderTeardown {
-    let finish: () -> Void
-    let cancel: () -> Void
-    let waitForResult: () async -> Void
-}
-
-private final class SenderTeardownWaiter: Sendable {
-    private let continuation: Mutex<CheckedContinuation<Void, Never>?>
-
-    init(_ continuation: CheckedContinuation<Void, Never>) {
-        self.continuation = Mutex(continuation)
-    }
-
-    func resume() {
-        let pending = continuation.withLock { continuation in
-            defer { continuation = nil }
-            return continuation
-        }
-        pending?.resume()
-    }
-}
-
-private func waitForSenderResult(
-    _ task: Task<Void, Never>?,
-    timeout: Duration = .seconds(2)
-) async {
-    guard let task else { return }
-    await withCheckedContinuation { continuation in
-        let waiter = SenderTeardownWaiter(continuation)
-        Task {
-            _ = await task.result
-            waiter.resume()
-        }
-        Task {
-            try? await Task.sleep(for: timeout)
-            waiter.resume()
-        }
-    }
+struct SenderTeardownResult {
+    let streamID: String
+    let discardedDrops: UInt64
+    let sender: SenderTeardown
 }
 
 private enum NodeRuntimeError: Error, CustomStringConvertible {
@@ -209,13 +146,18 @@ public actor NodeRuntime<Transport: ClientTransport> {
     public static var depthStreamID: String { NodeRuntimeStream.depth }
     public static var confidenceStreamID: String { NodeRuntimeStream.confidence }
 
-    /// Logical identity of this node's video stream, named for the camera
-    /// that actually captures it (e.g. "video/ultrawide", "video/wide").
-    public let videoStreamID: String
+    /// Logical identities of all advertised video streams, in capability order.
+    public nonisolated let videoStreamIDs: [String]
+    /// The first advertised video stream, used by ARKit capture submission.
+    public nonisolated let primaryVideoStreamID: String
+    /// Advertised depth stream for this capture mode.
+    public nonisolated let activeDepthStreamID: String
+    /// Advertised pose stream for this capture mode.
+    public nonisolated let activePoseStreamID: String
 
-    private let identity: NodeIdentity
+    let identity: NodeIdentity
     private let capabilities: NodeCapabilities
-    private let callbacks: NodeRuntimeCallbacks
+    let callbacks: NodeRuntimeCallbacks
     private let epochStore: any EpochStore
     private let transportFactory: @Sendable () async throws -> Transport
     private let videoCapacity: Int
@@ -223,32 +165,31 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private let imuCapacity: Int
     private let statusInterval: Duration
     private let slowRetryDelay: Double
-    private let captureState: Mutex<CaptureState>
-    private let metrics = Mutex(RuntimeMetrics())
-    private let health = Mutex(RuntimeHealth())
-    private let recordingStorageRoot: URL?
+    let captureState: Mutex<CaptureState<Transport>>
+    let captureSubmissionBarrier = CaptureSubmissionBarrier()
+    let metrics = Mutex(RuntimeMetrics())
+    let health = Mutex(RuntimeHealth())
+    let recordingStorageRoot: URL?
     private let recordingDefaults: UserDefaults?
 
-    private var state: NodeRuntimeState = .connecting
-    private var sessionID = ""
-    private var epoch: UInt64 = 0
-    private var streaming = false
+    var state: NodeRuntimeState = .connecting
+    var sessionID = ""
+    var epoch: UInt64 = 0
+    var streaming = false
     private var stopping = false
-    private var welcomed = false
-    private var appliedConfiguration: IphoneRerun_V1_AppliedConfiguration
+    private var captureGeneration: UInt64 = 0
+    private var captureStartTask: Task<Void, Error>?
+    var calibrationTask: Task<Void, Never>?
+    var welcomed = false
+    var appliedConfiguration: IphoneRerun_V1_AppliedConfiguration
     private var backoff: BackoffSchedule
     private var client: GRPCClient<Transport>?
     private var lifecycleTask: Task<Void, Never>?
     private var connectionRunner: Task<Void, Error>?
-    private var videoTask: Task<Void, Never>?
-    private var poseTask: Task<Void, Never>?
-    private var imuTask: Task<Void, Never>?
-    private var depthTask: Task<Void, Never>?
-    private var confidenceTask: Task<Void, Never>?
-    private var controlContinuation: AsyncStream<IphoneRerun_V1_NodeMessage>.Continuation?
-    private var transferTask: Task<Void, Never>?
-    private var recorder: RecorderActor?
-    nonisolated(unsafe) private var recorderIngress: RecorderIngress?
+    var controlContinuation: AsyncStream<IphoneRerun_V1_NodeMessage>.Continuation?
+    var transferTask: Task<Void, Never>?
+    var recorder: RecorderActor?
+    nonisolated(unsafe) var recorderIngress: RecorderIngress?
 
     public init(
         identity: NodeIdentity,
@@ -275,10 +216,32 @@ public actor NodeRuntime<Transport: ClientTransport> {
             ),
         ])
         let resolvedCapabilities = capabilities ?? defaultCapabilities
-        let videoStreamID = resolvedCapabilities.videoStreamID
+        let videoStreamIDs = resolvedCapabilities.videoStreamIDs
+        let primaryVideoStreamID = videoStreamIDs.first ?? NodeRuntimeStream.videoUltraWide
+        let supportedPoseStreams = resolvedCapabilities.streams.filter {
+            $0.supported && $0.streamID.hasPrefix(NodeRuntimeStream.posePrefix)
+        }
+        precondition(
+            supportedPoseStreams.count <= 1,
+            "capture mode advertised multiple supported pose streams"
+        )
+        let activePoseStreamID = supportedPoseStreams.first?.streamID
+            ?? (identity.camera == "rear-dual" ? NodeRuntimeStream.poseMotion : NodeRuntimeStream.pose)
+        let supportedDepthStreams = resolvedCapabilities.streams.filter {
+            $0.supported && $0.streamID.hasPrefix(NodeRuntimeStream.depthPrefix)
+        }
+        precondition(
+            supportedDepthStreams.count <= 1,
+            "capture mode advertised multiple supported depth streams"
+        )
+        let activeDepthStreamID = supportedDepthStreams.first?.streamID
+            ?? NodeRuntimeStream.depth
         self.capabilities = resolvedCapabilities
         self.appliedConfiguration = resolvedCapabilities.initialAppliedConfiguration()
-        self.videoStreamID = videoStreamID
+        self.videoStreamIDs = videoStreamIDs
+        self.primaryVideoStreamID = primaryVideoStreamID
+        self.activeDepthStreamID = activeDepthStreamID
+        self.activePoseStreamID = activePoseStreamID
         self.videoCapacity = videoCapacity
         self.poseCapacity = poseCapacity
         self.imuCapacity = imuCapacity
@@ -286,13 +249,63 @@ public actor NodeRuntime<Transport: ClientTransport> {
         self.slowRetryDelay = slowRetryDelay
         self.backoff = backoff
         self.epochStore = epochStore ?? UserDefaultsEpochStore(
-            key: "StreamCore.lastUsedEpoch.\(identity.nodeID).\(videoStreamID)"
+            key: "StreamCore.lastUsedEpoch.\(identity.nodeID)",
+            migratingLegacyKeys: [
+                NodeRuntimeStream.videoWide,
+                NodeRuntimeStream.videoUltraWide,
+            ].map {
+                "StreamCore.lastUsedEpoch.\(identity.nodeID).\($0)"
+            }
         )
         self.callbacks = callbacks
         self.recordingStorageRoot = recordingStorageRoot
         self.recordingDefaults = recordingDefaults
         self.transportFactory = transportFactory
-        self.captureState = Mutex(CaptureState(nodeID: identity.nodeID))
+        let videoChannels = Dictionary(uniqueKeysWithValues: videoStreamIDs.map { streamID in
+            (streamID, StreamChannel<IphoneRerun_V1_VideoSample, Transport>(
+                streamID: streamID,
+                capacity: videoCapacity,
+                rpc: { coordinator, producer in
+                    _ = try await coordinator.streamVideo(requestProducer: producer)
+                }
+            ))
+        })
+        let poseChannel = StreamChannel<IphoneRerun_V1_PoseSample, Transport>(
+            streamID: activePoseStreamID,
+            capacity: poseCapacity,
+            rpc: { coordinator, producer in
+                _ = try await coordinator.streamPoses(requestProducer: producer)
+            }
+        )
+        let imuChannel = StreamChannel<IphoneRerun_V1_ImuSample, Transport>(
+            streamID: Self.imuStreamID,
+            capacity: imuCapacity,
+            rpc: { coordinator, producer in
+                _ = try await coordinator.streamImu(requestProducer: producer)
+            }
+        )
+        let depthChannel = StreamChannel<IphoneRerun_V1_DepthSample, Transport>(
+            streamID: activeDepthStreamID,
+            capacity: poseCapacity,
+            rpc: { coordinator, producer in
+                _ = try await coordinator.streamDepth(requestProducer: producer)
+            }
+        )
+        let confidenceChannel = StreamChannel<IphoneRerun_V1_ConfidenceSample, Transport>(
+            streamID: Self.confidenceStreamID,
+            capacity: poseCapacity,
+            rpc: { coordinator, producer in
+                _ = try await coordinator.streamConfidence(requestProducer: producer)
+            }
+        )
+        self.captureState = Mutex(CaptureState(
+            nodeID: identity.nodeID,
+            videoChannels: videoChannels,
+            poseChannel: poseChannel,
+            imuChannel: imuChannel,
+            depthChannel: depthChannel,
+            confidenceChannel: confidenceChannel
+        ))
     }
 
     public func start() {
@@ -300,6 +313,10 @@ public actor NodeRuntime<Transport: ClientTransport> {
         stopping = false
         transition(to: .connecting)
         lifecycleTask = Task { await self.connectionLoop() }
+    }
+
+    public func appliedConfigurationSnapshot() -> IphoneRerun_V1_AppliedConfiguration {
+        appliedConfiguration
     }
 
     public func stop() async {
@@ -317,11 +334,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
         _ = await lifecycleTask?.result
         self.lifecycleTask = nil
         connectionRunner = nil
-        videoTask = nil
-        poseTask = nil
-        imuTask = nil
-        depthTask = nil
-        confidenceTask = nil
         client = nil
     }
 
@@ -337,218 +349,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
             $0.thermalState = thermalState
             $0.batteryLevel = (0...1).contains(batteryLevel) ? batteryLevel : -1
         }
-    }
-
-    /// Accepts a captured access unit synchronously; capture never waits on I/O.
-    public nonisolated func submitVideoSample(
-        sourceTimestampNs: Int64,
-        keyframe: Bool,
-        codecConfigId: UInt32,
-        payload: Data
-    ) {
-        captureState.withLock { state in
-            guard state.active else { return }
-            let sequence = state.nextVideoSequence
-            let captureID = state.nextCaptureID
-            state.nextVideoSequence += 1
-            state.nextCaptureID += 1
-
-            var identity = IphoneRerun_V1_SampleIdentity()
-            identity.nodeID = state.nodeID
-            identity.streamID = videoStreamID
-            identity.sessionID = state.sessionID
-            identity.streamEpoch = state.epoch
-            identity.sequence = sequence
-            identity.captureID = captureID
-            identity.sourceTimestampNs = sourceTimestampNs
-            identity.clockDomainID = NodeClock.clockDomainID
-
-            var sample = IphoneRerun_V1_VideoSample()
-            sample.identity = identity
-            sample.keyframe = keyframe
-            sample.codecConfigID = codecConfigId
-            sample.payload = payload
-            if let data = try? sample.serializedData() {
-                self.recorderIngress?.submit(RecordedSample(
-                    streamID: videoStreamID, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
-                    sessionID: state.sessionID, epoch: state.epoch, sequence: sequence,
-                    isVideo: true, keyframe: keyframe, data: data,
-                    ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
-                ))
-            }
-            state.videoQueue?.enqueue(sample)
-        }
-        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
-    }
-
-    /// Accepts one CoreMotion accelerometer/gyroscope reading without awaiting I/O.
-    public nonisolated func submitImuSample(
-        sourceTimestampNs: Int64,
-        accel: (x: Double, y: Double, z: Double),
-        gyro: (x: Double, y: Double, z: Double)
-    ) {
-        captureState.withLock { state in
-            guard state.active, state.imuEnabled else { return }
-            let sequence = state.nextImuSequence
-            let captureID = state.nextImuCaptureID
-            state.nextImuSequence += 1
-            state.nextImuCaptureID += 1
-            var sample = IphoneRerun_V1_ImuSample()
-            sample.identity = Self.sampleIdentity(
-                state: state,
-                streamID: Self.imuStreamID,
-                sequence: sequence,
-                captureID: captureID,
-                sourceTimestampNs: sourceTimestampNs
-            )
-            sample.accelX = accel.x
-            sample.accelY = accel.y
-            sample.accelZ = accel.z
-            sample.gyroX = gyro.x
-            sample.gyroY = gyro.y
-            sample.gyroZ = gyro.z
-            if let data = try? sample.serializedData() {
-                self.recorderIngress?.submit(RecordedSample(
-                    streamID: Self.imuStreamID, protoName: IphoneRerun_V1_ImuSample.protoMessageName,
-                    sessionID: state.sessionID, epoch: state.epoch, sequence: sequence,
-                    data: data, ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
-                ))
-            }
-            state.imuQueue?.enqueue(sample)
-        }
-        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
-    }
-
-    /// Enqueues video and pose from one ARFrame with one shared capture id.
-    /// Each logical stream advances and drops independently.
-    public nonisolated func submitArkitFrame(
-        sourceTimestampNs: Int64,
-        keyframe: Bool,
-        codecConfigId: UInt32,
-        payload: Data,
-        pose: IphoneRerun_V1_CameraPose,
-        intrinsics: IphoneRerun_V1_CameraIntrinsics,
-        depth: ArkitDepthFrame? = nil
-    ) {
-        captureState.withLock { state in
-            guard state.active else { return }
-            let captureID = state.nextCaptureID
-            let videoSequence = state.nextVideoSequence
-            let poseSequence = state.nextPoseSequence
-            state.nextCaptureID += 1
-            state.nextVideoSequence += 1
-            state.nextPoseSequence += 1
-
-            let videoIdentity = Self.sampleIdentity(
-                state: state,
-                streamID: videoStreamID,
-                sequence: videoSequence,
-                captureID: captureID,
-                sourceTimestampNs: sourceTimestampNs
-            )
-            var video = IphoneRerun_V1_VideoSample()
-            video.identity = videoIdentity
-            video.keyframe = keyframe
-            video.codecConfigID = codecConfigId
-            video.payload = payload
-
-            var poseIdentity = videoIdentity
-            poseIdentity.streamID = Self.poseStreamID
-            poseIdentity.sequence = poseSequence
-            var poseSample = IphoneRerun_V1_PoseSample()
-            poseSample.identity = poseIdentity
-            poseSample.pose = pose
-            poseSample.intrinsics = intrinsics
-
-            if state.depthEnabled, let depth, let depthQueue = state.depthQueue {
-                var depthSample = IphoneRerun_V1_DepthSample()
-                depthSample.identity = Self.sampleIdentity(
-                    state: state,
-                    streamID: Self.depthStreamID,
-                    sequence: state.nextDepthSequence,
-                    captureID: captureID,
-                    sourceTimestampNs: sourceTimestampNs
-                )
-                state.nextDepthSequence += 1
-                depthSample.width = depth.width
-                depthSample.height = depth.height
-                depthSample.rowStrideBytes = depth.width * 2
-                depthSample.encoding = .uint16MillimetersLe
-                depthSample.unitScale = 0.001
-                depthSample.invalidValue = 0
-                depthSample.data = depth.depthMillimetersLE
-                if let data = try? depthSample.serializedData() {
-                    self.submitRecorded(depthSample.identity, protoName: IphoneRerun_V1_DepthSample.protoMessageName,
-                                        data: data)
-                }
-                depthQueue.enqueue(depthSample)
-
-                if state.confidenceEnabled, let confidence = depth.confidence,
-                   let confidenceQueue = state.confidenceQueue {
-                    var confidenceSample = IphoneRerun_V1_ConfidenceSample()
-                    confidenceSample.identity = Self.sampleIdentity(
-                        state: state,
-                        streamID: Self.confidenceStreamID,
-                        sequence: state.nextConfidenceSequence,
-                        captureID: captureID,
-                        sourceTimestampNs: sourceTimestampNs
-                    )
-                    state.nextConfidenceSequence += 1
-                    confidenceSample.width = depth.width
-                    confidenceSample.height = depth.height
-                    confidenceSample.rowStrideBytes = depth.width
-                    confidenceSample.data = confidence
-                    if let data = try? confidenceSample.serializedData() {
-                        self.submitRecorded(confidenceSample.identity,
-                                            protoName: IphoneRerun_V1_ConfidenceSample.protoMessageName, data: data)
-                    }
-                    confidenceQueue.enqueue(confidenceSample)
-                }
-            }
-
-            if let data = try? video.serializedData() {
-                self.submitRecorded(video.identity, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
-                                    data: data, isVideo: true, keyframe: keyframe)
-            }
-            if let data = try? poseSample.serializedData() {
-                self.submitRecorded(poseSample.identity, protoName: IphoneRerun_V1_PoseSample.protoMessageName,
-                                    data: data)
-            }
-            state.videoQueue?.enqueue(video)
-            state.poseQueue?.enqueue(poseSample)
-        }
-        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
-    }
-
-    private nonisolated func submitRecorded(
-        _ identity: IphoneRerun_V1_SampleIdentity, protoName: String, data: Data,
-        isVideo: Bool = false, keyframe: Bool = false
-    ) {
-        recorderIngress?.submit(RecordedSample(
-            streamID: identity.streamID, protoName: protoName, sessionID: identity.sessionID,
-            epoch: identity.streamEpoch, sequence: identity.sequence, isVideo: isVideo,
-            keyframe: keyframe, data: data,
-            ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
-        ))
-    }
-
-    private nonisolated static func sampleIdentity(
-        state: borrowing CaptureState,
-        streamID: String,
-        sequence: UInt64,
-        captureID: UInt64,
-        sourceTimestampNs: Int64
-    ) -> IphoneRerun_V1_SampleIdentity {
-        var identity = IphoneRerun_V1_SampleIdentity()
-        identity.nodeID = state.nodeID
-        identity.streamID = streamID
-        identity.sessionID = state.sessionID
-        identity.streamEpoch = state.epoch
-        identity.sequence = sequence
-        identity.captureID = captureID
-        identity.sourceTimestampNs = sourceTimestampNs
-        identity.clockDomainID = NodeClock.clockDomainID
-        return identity
     }
 
     private func connectionLoop() async {
@@ -604,7 +404,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let pair = AsyncStream<IphoneRerun_V1_NodeMessage>.makeStream()
         controlContinuation = pair.continuation
         var hello = IphoneRerun_V1_NodeHello()
-        hello.protocolVersion = .protocolVersion4
+        hello.protocolVersion = .protocolVersion5
         hello.nodeID = identity.nodeID
         hello.model = identity.model
         hello.camera = identity.camera
@@ -652,7 +452,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         switch message.msg {
         case .welcome(let welcome):
             guard !welcomed else { return }
-            guard welcome.protocolVersion == .protocolVersion4 else {
+            guard welcome.protocolVersion == .protocolVersion5 else {
                 throw NodeRuntimeError.versionMismatch(
                     "protocol version mismatch: node=4 coordinator=\(welcome.protocolVersion.rawValue)"
                 )
@@ -684,15 +484,15 @@ public actor NodeRuntime<Transport: ClientTransport> {
             let capability = capabilities.capability(for: request.streamID)
             updated.streams[index].supported = capability?.supported ?? false
             updated.streams[index].detail = capability?.detail ?? "unknown stream"
-            let isRequiredCaptureStream = request.streamID == videoStreamID
-                || request.streamID == Self.poseStreamID
+            let isRequiredCaptureStream = videoStreamIDs.contains(request.streamID)
+                || request.streamID == activePoseStreamID
             updated.streams[index].enabled = (isRequiredCaptureStream || request.enabled)
                 && (capability?.supported ?? false)
             if isRequiredCaptureStream, capability?.supported == true {
                 updated.streams[index].detail = "required capture stream; not runtime configurable"
             }
         }
-        if updated.streams.first(where: { $0.streamID == Self.depthStreamID })?.enabled != true,
+        if !updated.streamEnabled(activeDepthStreamID),
            let confidence = updated.streams.firstIndex(where: { $0.streamID == Self.confidenceStreamID }) {
             updated.streams[confidence].enabled = false
             if updated.streams[confidence].supported {
@@ -701,15 +501,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         }
         let changed = updated != appliedConfiguration
         captureState.withLock { state in
-            state.imuEnabled = updated.streams.first {
-                $0.streamID == Self.imuStreamID
-            }?.enabled == true
-            state.depthEnabled = updated.streams.first {
-                $0.streamID == Self.depthStreamID
-            }?.enabled == true
-            state.confidenceEnabled = state.depthEnabled && updated.streams.first {
-                $0.streamID == Self.confidenceStreamID
-            }?.enabled == true
+            state.imuEnabled = updated.streamEnabled(Self.imuStreamID)
+            state.depthEnabled = updated.streamEnabled(activeDepthStreamID)
+            state.confidenceEnabled = state.depthEnabled && updated.streamEnabled(Self.confidenceStreamID)
         }
         if changed { await reconfigureOptionalSenders(from: previous, to: updated) }
         appliedConfiguration = updated
@@ -728,84 +522,30 @@ public actor NodeRuntime<Transport: ClientTransport> {
         to updated: IphoneRerun_V1_AppliedConfiguration
     ) async {
         guard streaming, let client else { return }
-        func enabled(_ streamID: String, in configuration: IphoneRerun_V1_AppliedConfiguration) -> Bool {
-            configuration.streams.first { $0.streamID == streamID }?.enabled == true
-        }
-
-        if !enabled(Self.imuStreamID, in: previous), enabled(Self.imuStreamID, in: updated),
-           let queue = captureState.withLock({ $0.imuQueue }) {
-            startImuSender(client: client, queue: queue)
-        }
-        if !enabled(Self.depthStreamID, in: previous), enabled(Self.depthStreamID, in: updated),
-           let queue = captureState.withLock({ $0.depthQueue }) {
-            startDepthSender(client: client, queue: queue)
-        }
-        if !enabled(Self.confidenceStreamID, in: previous), enabled(Self.confidenceStreamID, in: updated),
-           let queue = captureState.withLock({ $0.confidenceQueue }) {
-            startConfidenceSender(client: client, queue: queue)
-        }
-
-        if enabled(Self.confidenceStreamID, in: previous), !enabled(Self.confidenceStreamID, in: updated) {
-            let task = confidenceTask
-            confidenceTask = nil
-            let old = captureState.withLock { state in
-                let old = state.confidenceQueue
-                state.confidenceQueue = BoundedSampleQueue(capacity: poseCapacity)
-                return old
-            }
-            await teardownOptionalSender(queue: old, task: task) { drops in
-                self.metrics.withLock { $0.confidenceDiscardedDrops += drops }
+        let optionalChannels: [(String, StreamChannelID)] = [
+            (Self.imuStreamID, .imu),
+            (activeDepthStreamID, .depth),
+            (Self.confidenceStreamID, .confidence),
+        ]
+        for (streamID, channelID) in optionalChannels {
+            let wasEnabled = previous.streamEnabled(streamID)
+            let isEnabled = updated.streamEnabled(streamID)
+            if !wasEnabled, isEnabled {
+                startSender(client: client, channelID: channelID)
+            } else if wasEnabled, !isEnabled,
+                      let teardown = captureState.withLock({ state in
+                          switch channelID {
+                          case .imu: state.imuChannel.replaceQueueForReconfiguration()
+                          case .depth: state.depthChannel.replaceQueueForReconfiguration()
+                          case .confidence: state.confidenceChannel.replaceQueueForReconfiguration()
+                          case .video, .pose: nil
+                          }
+                      }) {
+                teardown.sender.finish()
+                teardown.sender.cancel()
+                await teardown.sender.waitForResult()
             }
         }
-        if enabled(Self.depthStreamID, in: previous), !enabled(Self.depthStreamID, in: updated) {
-            let task = depthTask
-            depthTask = nil
-            let old = captureState.withLock { state in
-                let old = state.depthQueue
-                state.depthQueue = BoundedSampleQueue(capacity: poseCapacity)
-                return old
-            }
-            await teardownOptionalSender(queue: old, task: task) { drops in
-                self.metrics.withLock { $0.depthDiscardedDrops += drops }
-            }
-        }
-        if enabled(Self.imuStreamID, in: previous), !enabled(Self.imuStreamID, in: updated) {
-            let task = imuTask
-            imuTask = nil
-            let old = captureState.withLock { state in
-                let old = state.imuQueue
-                state.imuQueue = BoundedSampleQueue(capacity: imuCapacity)
-                return old
-            }
-            await teardownOptionalSender(queue: old, task: task) { drops in
-                self.metrics.withLock { $0.imuDiscardedDrops += drops }
-            }
-        }
-    }
-
-    private func teardownOptionalSender<Sample: Sendable>(
-        queue: BoundedSampleQueue<Sample>?,
-        task: Task<Void, Never>?,
-        recordDiscarded: (UInt64) -> Void
-    ) async {
-        let queuedDrops = queue?.dropCount ?? 0
-        let discarded = UInt64(queue?.discardAll() ?? 0)
-        recordDiscarded(queuedDrops + discarded)
-        let teardown = makeSenderTeardown(queue: queue, task: task)
-        teardown.finish()
-        teardown.cancel()
-        await teardown.waitForResult()
-    }
-
-    private func makeSenderTeardown<Sample: Sendable>(
-        queue: BoundedSampleQueue<Sample>?,
-        task: Task<Void, Never>?
-    ) -> SenderTeardown {
-        SenderTeardown(
-            finish: { queue?.finish() },
-            cancel: { task?.cancel() },
-            waitForResult: { await waitForSenderResult(task) }
-        )
     }
 
     private func apply(command: IphoneRerun_V1_Command, client: GRPCClient<Transport>) async {
@@ -829,62 +569,44 @@ public actor NodeRuntime<Transport: ClientTransport> {
             if !streaming {
                 let captureAlreadyActive = captureState.withLock { $0.active }
                 epoch = epochStore.next()
-                let queue = BoundedSampleQueue<IphoneRerun_V1_VideoSample>(capacity: videoCapacity)
-                let poseQueue = BoundedSampleQueue<IphoneRerun_V1_PoseSample>(capacity: poseCapacity)
-                let imuQueue = BoundedSampleQueue<IphoneRerun_V1_ImuSample>(capacity: imuCapacity)
-                let depthQueue = BoundedSampleQueue<IphoneRerun_V1_DepthSample>(capacity: poseCapacity)
-                let confidenceQueue = BoundedSampleQueue<IphoneRerun_V1_ConfidenceSample>(capacity: poseCapacity)
                 metrics.withLock { metrics in
-                    metrics.lastSequence = 0
                     metrics.lastCaptureToSendNs = 0
-                    metrics.discardedDrops = 0
-                    metrics.poseDiscardedDrops = 0
-                    metrics.poseLastSequence = 0
-                    metrics.imuDiscardedDrops = 0
-                    metrics.imuLastSequence = 0
-                    metrics.depthDiscardedDrops = 0
-                    metrics.depthLastSequence = 0
-                    metrics.confidenceDiscardedDrops = 0
-                    metrics.confidenceLastSequence = 0
                     metrics.epochStartedNs = NodeClock.nowNanoseconds()
                 }
+                captureSubmissionBarrier.activate()
                 captureState.withLock { state in
                     state.active = true
-                    state.imuEnabled = isStreamEnabled(Self.imuStreamID)
-                    state.depthEnabled = isStreamEnabled(Self.depthStreamID)
+                    state.poseEnabled = appliedConfiguration.streamEnabled(activePoseStreamID)
+                    state.imuEnabled = appliedConfiguration.streamEnabled(Self.imuStreamID)
+                    state.depthEnabled = appliedConfiguration.streamEnabled(activeDepthStreamID)
                     state.confidenceEnabled = state.depthEnabled
-                        && isStreamEnabled(Self.confidenceStreamID)
+                        && appliedConfiguration.streamEnabled(Self.confidenceStreamID)
                     state.sessionID = sessionID
                     state.epoch = epoch
-                    state.nextVideoSequence = 1
-                    state.nextPoseSequence = 1
+                    state.nextPoseCaptureID = 1
                     state.nextCaptureID = 1
-                    state.nextImuSequence = 1
                     state.nextImuCaptureID = 1
-                    state.nextDepthSequence = 1
-                    state.nextConfidenceSequence = 1
-                    state.videoQueue = queue
-                    state.poseQueue = poseQueue
-                    state.imuQueue = imuQueue
-                    state.depthQueue = depthQueue
-                    state.confidenceQueue = confidenceQueue
+                    state.resetChannels()
                 }
+                captureGeneration &+= 1
+                let startGeneration = captureGeneration
+                let startTask: Task<Void, Error>? = if captureAlreadyActive {
+                    nil
+                } else {
+                    Task { try await callbacks.onStartCapture() }
+                }
+                captureStartTask = startTask
                 do {
-                    if !captureAlreadyActive { try await callbacks.onStartCapture() }
+                    if let startTask { try await startTask.value }
                 } catch {
-                    captureState.withLock { state in
+                    if captureGeneration != startGeneration || stopping { return }
+                    captureStartTask = nil
+                    captureSubmissionBarrier.stopAndWait()
+                    let teardowns = captureState.withLock { state in
                         state.active = false
-                        state.videoQueue = nil
-                        state.poseQueue = nil
-                        state.imuQueue = nil
-                        state.depthQueue = nil
-                        state.confidenceQueue = nil
+                        return state.detachAllChannels(countDiscardedAsDrops: false)
                     }
-                    queue.finish()
-                    poseQueue.finish()
-                    imuQueue.finish()
-                    depthQueue.finish()
-                    confidenceQueue.finish()
+                    teardowns.forEach { $0.sender.finish() }
                     let message = String(describing: error)
                     metrics.withLock { $0.lastError = message }
                     await recorderIngress?.close()
@@ -896,23 +618,33 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     sendAck(commandID: command.commandID, state: .ready, error: message)
                     return
                 }
+                guard captureGeneration == startGeneration, !stopping,
+                      captureState.withLock({ $0.active }) else { return }
+                captureStartTask = nil
                 streaming = true
-                startVideoSender(client: client, queue: queue)
-                if identity.camera == "arkit-rgb" {
-                    startPoseSender(client: client, queue: poseQueue)
+                for streamID in videoStreamIDs {
+                    startSender(client: client, channelID: .video(streamID))
                 }
-                if isStreamEnabled(Self.imuStreamID) {
-                    startImuSender(client: client, queue: imuQueue)
+                if appliedConfiguration.streamEnabled(activePoseStreamID) {
+                    startSender(client: client, channelID: .pose)
                 }
-                if isStreamEnabled(Self.depthStreamID) {
-                    startDepthSender(client: client, queue: depthQueue)
-                    if isStreamEnabled(Self.confidenceStreamID) {
-                        startConfidenceSender(client: client, queue: confidenceQueue)
+                if appliedConfiguration.streamEnabled(Self.imuStreamID) {
+                    startSender(client: client, channelID: .imu)
+                }
+                if appliedConfiguration.streamEnabled(activeDepthStreamID) {
+                    startSender(client: client, channelID: .depth)
+                    if appliedConfiguration.streamEnabled(Self.confidenceStreamID) {
+                        startSender(client: client, channelID: .confidence)
                     }
                 }
                 transition(to: .streaming)
             }
             sendAck(commandID: command.commandID, state: .streaming)
+            // Report after EVERY streaming ack, not just a fresh epoch: an
+            // idempotent START (e.g. issued by a coordinator that restarted
+            // mid-capture) reaches a session that has never seen the rig.
+            // The coordinator dedupes identical epoch-scoped reports.
+            startCalibrationReporting()
         case .stop:
             await stopStreamingIfNeeded(countDiscardedAsDrops: true)
             await recorderIngress?.close()
@@ -939,120 +671,54 @@ public actor NodeRuntime<Transport: ClientTransport> {
         }
     }
 
-    private func startPoseSender(
-        client: GRPCClient<Transport>,
-        queue: BoundedSampleQueue<IphoneRerun_V1_PoseSample>
-    ) {
-        poseTask?.cancel()
-        poseTask = startSender(
-            client: client,
-            queue: queue,
-            stream: { coordinator, producer in
-                _ = try await coordinator.streamPoses(requestProducer: producer)
-            },
-            prepareSample: { sample in
-                self.metrics.withLock { $0.poseLastSequence = sample.identity.sequence }
-                return (sample, {})
-            }
-        )
-    }
-
-    private func startVideoSender(
-        client: GRPCClient<Transport>,
-        queue: BoundedSampleQueue<IphoneRerun_V1_VideoSample>
-    ) {
-        videoTask?.cancel()
-        videoTask = startSender(
-            client: client,
-            queue: queue,
-            stream: { coordinator, producer in
-                _ = try await coordinator.streamVideo(requestProducer: producer)
-            },
-            prepareSample: { queued in
-                var sample = queued
-                let now = NodeClock.nowNanoseconds()
-                sample.sendTimestampNs = max(now, sample.identity.sourceTimestampNs)
-                let latency = max(0, sample.sendTimestampNs - sample.identity.sourceTimestampNs)
-                self.metrics.withLock { metrics in
-                    metrics.lastSequence = sample.identity.sequence
-                    metrics.lastCaptureToSendNs = latency
+    private func startSender(client: GRPCClient<Transport>, channelID: StreamChannelID) {
+        captureState.withLock { state in
+            switch channelID {
+            case .video(let streamID):
+                guard let channel = state.videoChannels[streamID] else { return }
+                startChannelSender(client: client, channel: channel) { queued in
+                    var sample = queued
+                    let now = NodeClock.nowNanoseconds()
+                    sample.sendTimestampNs = max(now, sample.identity.sourceTimestampNs)
+                    let latency = max(0, sample.sendTimestampNs - sample.identity.sourceTimestampNs)
+                    channel.recordSentSequence(sample.identity.sequence)
+                    self.metrics.withLock { $0.lastCaptureToSendNs = latency }
+                    return (sample, { self.metrics.withLock { $0.samplesSent += 1 } })
                 }
-                return (sample, { self.metrics.withLock { $0.samplesSent += 1 } })
+            case .pose:
+                startIdentitySender(client: client, channel: state.poseChannel) { $0.identity }
+            case .imu:
+                startIdentitySender(client: client, channel: state.imuChannel) { $0.identity }
+            case .depth:
+                startIdentitySender(client: client, channel: state.depthChannel) { $0.identity }
+            case .confidence:
+                startIdentitySender(client: client, channel: state.confidenceChannel) { $0.identity }
             }
-        )
+        }
     }
 
-    private func startImuSender(
+    private func startIdentitySender<Sample: Sendable>(
         client: GRPCClient<Transport>,
-        queue: BoundedSampleQueue<IphoneRerun_V1_ImuSample>
+        channel: StreamChannel<Sample, Transport>,
+        identity: @escaping @Sendable (Sample) -> IphoneRerun_V1_SampleIdentity
     ) {
-        imuTask?.cancel()
-        imuTask = startSender(
-            client: client,
-            queue: queue,
-            stream: { coordinator, producer in
-                _ = try await coordinator.streamImu(requestProducer: producer)
-            },
-            prepareSample: { sample in
-                self.metrics.withLock { $0.imuLastSequence = sample.identity.sequence }
-                return (sample, {})
-            }
-        )
+        startChannelSender(client: client, channel: channel) { sample in
+            channel.recordSentSequence(identity(sample).sequence)
+            return (sample, {})
+        }
     }
 
-    private func isStreamEnabled(_ streamID: String) -> Bool {
-        appliedConfiguration.streams.first { $0.streamID == streamID }?.enabled == true
-    }
-
-    private func startDepthSender(
+    private func startChannelSender<Sample: Sendable>(
         client: GRPCClient<Transport>,
-        queue: BoundedSampleQueue<IphoneRerun_V1_DepthSample>
-    ) {
-        depthTask?.cancel()
-        depthTask = startSender(
-            client: client,
-            queue: queue,
-            stream: { coordinator, producer in
-                _ = try await coordinator.streamDepth(requestProducer: producer)
-            },
-            prepareSample: { sample in
-                self.metrics.withLock { $0.depthLastSequence = sample.identity.sequence }
-                return (sample, {})
-            }
-        )
-    }
-
-    private func startConfidenceSender(
-        client: GRPCClient<Transport>,
-        queue: BoundedSampleQueue<IphoneRerun_V1_ConfidenceSample>
-    ) {
-        confidenceTask?.cancel()
-        confidenceTask = startSender(
-            client: client,
-            queue: queue,
-            stream: { coordinator, producer in
-                _ = try await coordinator.streamConfidence(requestProducer: producer)
-            },
-            prepareSample: { sample in
-                self.metrics.withLock { $0.confidenceLastSequence = sample.identity.sequence }
-                return (sample, {})
-            }
-        )
-    }
-
-    private func startSender<Sample: Sendable>(
-        client: GRPCClient<Transport>,
-        queue: BoundedSampleQueue<Sample>,
-        stream: @escaping @Sendable (
-            IphoneRerun_V1_CoordinatorService.Client<Transport>,
-            @escaping @Sendable (RPCWriter<Sample>) async throws -> Void
-        ) async throws -> Void,
+        channel: StreamChannel<Sample, Transport>,
         prepareSample: @escaping @Sendable (Sample) -> (Sample, @Sendable () -> Void)
-    ) -> Task<Void, Never> {
-        Task {
+    ) {
+        channel.senderTask?.cancel()
+        guard let queue = channel.queue else { return }
+        channel.senderTask = Task {
             let coordinator = IphoneRerun_V1_CoordinatorService.Client(wrapping: client)
             do {
-                try await stream(coordinator) { writer in
+                try await channel.rpc(coordinator) { writer in
                     while let queued = await queue.next() {
                         if Task.isCancelled { return }
                         let (sample, didWrite) = prepareSample(queued)
@@ -1072,64 +738,27 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private func stopStreamingIfNeeded(countDiscardedAsDrops: Bool) async {
-        guard streaming else { return }
+        let captureActive = captureState.withLock { $0.active }
+        guard streaming || captureStartTask != nil || captureActive else { return }
+        captureGeneration &+= 1
+        let startTask = captureStartTask
+        captureStartTask = nil
+        startTask?.cancel()
+        _ = await startTask?.result
+        let calibrationTask = calibrationTask
+        self.calibrationTask = nil
+        calibrationTask?.cancel()
+        _ = await calibrationTask?.result
         streaming = false
-        let videoTask = videoTask
-        let poseTask = poseTask
-        let imuTask = imuTask
-        let depthTask = depthTask
-        let confidenceTask = confidenceTask
-        self.videoTask = nil
-        self.poseTask = nil
-        self.imuTask = nil
-        self.depthTask = nil
-        self.confidenceTask = nil
-        let result = captureState.withLock { state -> (
-            BoundedSampleQueue<IphoneRerun_V1_VideoSample>?, Int,
-            BoundedSampleQueue<IphoneRerun_V1_PoseSample>?, Int,
-            BoundedSampleQueue<IphoneRerun_V1_ImuSample>?, Int,
-            BoundedSampleQueue<IphoneRerun_V1_DepthSample>?, Int,
-            BoundedSampleQueue<IphoneRerun_V1_ConfidenceSample>?, Int
-        ) in
+        captureState.withLock { $0.active = false }
+        captureSubmissionBarrier.stopAndWait()
+        let teardowns = captureState.withLock { state in
             state.active = false
-            let videoQueue = state.videoQueue
-            let poseQueue = state.poseQueue
-            let imuQueue = state.imuQueue
-            let depthQueue = state.depthQueue
-            let confidenceQueue = state.confidenceQueue
-            state.videoQueue = nil
-            state.poseQueue = nil
-            state.imuQueue = nil
-            state.depthQueue = nil
-            state.confidenceQueue = nil
-            return (
-                videoQueue, Int(videoQueue?.dropCount ?? 0) + (videoQueue?.discardAll() ?? 0),
-                poseQueue, Int(poseQueue?.dropCount ?? 0) + (poseQueue?.discardAll() ?? 0),
-                imuQueue, Int(imuQueue?.dropCount ?? 0) + (imuQueue?.discardAll() ?? 0),
-                depthQueue, Int(depthQueue?.dropCount ?? 0) + (depthQueue?.discardAll() ?? 0),
-                confidenceQueue, Int(confidenceQueue?.dropCount ?? 0)
-                    + (confidenceQueue?.discardAll() ?? 0)
-            )
+            return state.detachAllChannels(countDiscardedAsDrops: countDiscardedAsDrops)
         }
-        if countDiscardedAsDrops {
-            metrics.withLock {
-                $0.discardedDrops += UInt64(result.1)
-                $0.poseDiscardedDrops += UInt64(result.3)
-                $0.imuDiscardedDrops += UInt64(result.5)
-                $0.depthDiscardedDrops += UInt64(result.7)
-                $0.confidenceDiscardedDrops += UInt64(result.9)
-            }
-        }
-        let teardowns = [
-            makeSenderTeardown(queue: result.0, task: videoTask),
-            makeSenderTeardown(queue: result.2, task: poseTask),
-            makeSenderTeardown(queue: result.4, task: imuTask),
-            makeSenderTeardown(queue: result.6, task: depthTask),
-            makeSenderTeardown(queue: result.8, task: confidenceTask),
-        ]
-        for teardown in teardowns { teardown.finish() }
-        for teardown in teardowns { teardown.cancel() }
-        for teardown in teardowns { await teardown.waitForResult() }
+        for teardown in teardowns { teardown.sender.finish() }
+        for teardown in teardowns { teardown.sender.cancel() }
+        for teardown in teardowns { await teardown.sender.waitForResult() }
         await callbacks.onStopCapture()
     }
 
@@ -1163,129 +792,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
         controlContinuation?.yield(message)
     }
 
-    private func emitStatus() async {
-        guard welcomed else { return }
-        let values = metrics.withLock { metrics in
-            (metrics.lastSequence, metrics.lastCaptureToSendNs, metrics.lastError)
-        }
-        var status = IphoneRerun_V1_NodeStatus()
-        status.state = streaming ? .streaming : .ready
-        status.streamEpoch = epoch
-        status.lastSequence = values.0
-        status.localDrops = currentDrops() + currentPoseDrops() + currentImuDrops()
-            + currentDepthDrops() + currentConfidenceDrops()
-        status.lastCaptureToSendNs = values.1
-        status.lastError = values.2
-        let deviceHealth = health.withLock { ($0.thermalState, $0.batteryLevel) }
-        status.thermalState = deviceHealth.0.protobuf
-        status.batteryLevel = deviceHealth.1
-        status.appliedConfiguration = appliedConfiguration
-        status.recording = await recorder?.state().protobuf ?? IphoneRerun_V1_RecordingState()
-        status.streams = makeStreamTelemetry()
-        var message = IphoneRerun_V1_NodeMessage()
-        message.status = status
-        controlContinuation?.yield(message)
-    }
-
-    private func transition(to newState: NodeRuntimeState) {
-        state = newState
-        callbacks.onStateChange(makeSnapshot())
-    }
-
-    private func publishSnapshot() {
-        callbacks.onStateChange(makeSnapshot())
-    }
-
-    private func currentDrops() -> UInt64 {
-        let queueDrops = captureState.withLock { $0.videoQueue?.dropCount ?? 0 }
-        return metrics.withLock { $0.discardedDrops } + queueDrops
-    }
-
-    private func currentPoseDrops() -> UInt64 {
-        let queueDrops = captureState.withLock { $0.poseQueue?.dropCount ?? 0 }
-        return metrics.withLock { $0.poseDiscardedDrops } + queueDrops
-    }
-
-    private func currentImuDrops() -> UInt64 {
-        let queueDrops = captureState.withLock { $0.imuQueue?.dropCount ?? 0 }
-        return metrics.withLock { $0.imuDiscardedDrops } + queueDrops
-    }
-
-    private func currentDepthDrops() -> UInt64 {
-        let queueDrops = captureState.withLock { $0.depthQueue?.dropCount ?? 0 }
-        return metrics.withLock { $0.depthDiscardedDrops } + queueDrops
-    }
-
-    private func currentConfidenceDrops() -> UInt64 {
-        let queueDrops = captureState.withLock { $0.confidenceQueue?.dropCount ?? 0 }
-        return metrics.withLock { $0.confidenceDiscardedDrops } + queueDrops
-    }
-
-    private func makeStreamTelemetry() -> [IphoneRerun_V1_StreamTelemetry] {
-        guard streaming else { return [] }
-        let metrics = metrics.withLock {
-            (
-                video: $0.lastSequence,
-                pose: $0.poseLastSequence,
-                imu: $0.imuLastSequence,
-                depth: $0.depthLastSequence,
-                confidence: $0.confidenceLastSequence,
-                started: $0.epochStartedNs
-            )
-        }
-        let depths = captureState.withLock {
-            [
-                videoStreamID: $0.videoQueue?.count ?? 0,
-                Self.poseStreamID: $0.poseQueue?.count ?? 0,
-                Self.imuStreamID: $0.imuQueue?.count ?? 0,
-                Self.depthStreamID: $0.depthQueue?.count ?? 0,
-                Self.confidenceStreamID: $0.confidenceQueue?.count ?? 0,
-            ]
-        }
-        let elapsed = max(0, NodeClock.nowNanoseconds() - metrics.started)
-        func make(_ streamID: String, _ sequence: UInt64, _ drops: UInt64) -> IphoneRerun_V1_StreamTelemetry {
-            var telemetry = IphoneRerun_V1_StreamTelemetry()
-            telemetry.streamID = streamID
-            telemetry.streamEpoch = epoch
-            telemetry.lastSequence = sequence
-            telemetry.localDrops = drops
-            telemetry.queueDepth = UInt64(depths[streamID] ?? 0)
-            telemetry.rateHz = elapsed > 0
-                ? Double(sequence) * 1_000_000_000 / Double(elapsed)
-                : 0
-            return telemetry
-        }
-        return appliedConfiguration.streams.compactMap { applied -> IphoneRerun_V1_StreamTelemetry? in
-            guard applied.enabled else { return nil }
-            switch applied.streamID {
-            case self.videoStreamID where videoTask != nil:
-                return make(applied.streamID, metrics.video, currentDrops())
-            case Self.poseStreamID where poseTask != nil:
-                return make(applied.streamID, metrics.pose, currentPoseDrops())
-            case Self.imuStreamID where imuTask != nil:
-                return make(applied.streamID, metrics.imu, currentImuDrops())
-            case Self.depthStreamID where depthTask != nil:
-                return make(applied.streamID, metrics.depth, currentDepthDrops())
-            case Self.confidenceStreamID where confidenceTask != nil:
-                return make(applied.streamID, metrics.confidence, currentConfidenceDrops())
-            default: return nil
-            }
-        }
-    }
-
-    private func makeSnapshot() -> NodeRuntimeSnapshot {
-        let values = metrics.withLock { ($0.samplesSent, $0.lastSequence, $0.poseLastSequence) }
-        return NodeRuntimeSnapshot(
-            state: state,
-            samplesSent: values.0,
-            drops: currentDrops(),
-            epoch: epoch,
-            lastSequence: values.1,
-            poseDrops: currentPoseDrops(),
-            poseLastSequence: values.2
-        )
-    }
-
     private var recordingDefaultsKey: String { "StreamCore.activeRecording.\(identity.nodeID)" }
 
     private func startRecorderIfNeeded() async {
@@ -1311,105 +817,21 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private func stopLiveSendersPreservingCapture() async {
         guard streaming else { return }
         streaming = false
-        let tasks = [videoTask, poseTask, imuTask, depthTask, confidenceTask]
-        videoTask = nil; poseTask = nil; imuTask = nil; depthTask = nil; confidenceTask = nil
-        let queues = captureState.withLock { state -> [AnyQueueFinish] in
-            let values: [AnyQueueFinish] = [
-                AnyQueueFinish(state.videoQueue), AnyQueueFinish(state.poseQueue),
-                AnyQueueFinish(state.imuQueue), AnyQueueFinish(state.depthQueue),
-                AnyQueueFinish(state.confidenceQueue),
-            ]
-            state.videoQueue = nil; state.poseQueue = nil; state.imuQueue = nil
-            state.depthQueue = nil; state.confidenceQueue = nil
-            return values
+        let teardowns = captureState.withLock { state in
+            // Keep per-stream sequences alive while the recorder continues
+            // through a transient control disconnect. Finished live queues
+            // reject new enqueues until the reconnect starts a new epoch.
+            state.stopSendersPreservingVideoQueues()
         }
-        queues.forEach { $0.finish() }
-        tasks.forEach { $0?.cancel() }
-        for task in tasks { await waitForSenderResult(task) }
+        teardowns.forEach { $0.finish() }
+        teardowns.forEach { $0.cancel() }
+        for teardown in teardowns { await teardown.waitForResult() }
     }
 
-    private func startTransfer(client: GRPCClient<Transport>) {
-        let previous = transferTask
-        previous?.cancel()
-        guard let recorder else { return }
-        transferTask = Task {
-            _ = await previous?.result
-            try? await self.transfer(recorder: recorder, client: client)
+    nonisolated func currentTransferMetrics() -> LiveTransferMetrics {
+        let (active, depth) = captureState.withLock { state in
+            (state.active, state.videoChannels.values.reduce(0) { $0 + ($1.queue?.count ?? 0) })
         }
-    }
-
-    private func transfer(recorder: RecorderActor, client: GRPCClient<Transport>) async throws {
-        let currentManifest = await recorder.currentManifest()
-        let currentDirectory = await recorder.directory
-        var recordings: [(RecordingManifest, URL)] = [(currentManifest, currentDirectory)]
-        if let root = recordingStorageRoot,
-           let directories = try? FileManager.default.contentsOfDirectory(
-               at: root, includingPropertiesForKeys: [.isDirectoryKey]
-           ) {
-            for directory in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-            where directory.standardizedFileURL != currentDirectory.standardizedFileURL {
-                let manifestURL = directory.appendingPathComponent("manifest.json")
-                guard let data = try? Data(contentsOf: manifestURL),
-                      let manifest = try? JSONDecoder().decode(RecordingManifest.self, from: data)
-                else { continue }
-                recordings.append((manifest, directory))
-            }
-        }
-        var firstError: (any Error)?
-        for (manifest, recordingDirectory) in recordings {
-            do {
-                try await synchronize(
-                    manifest: manifest, recordingDirectory: recordingDirectory, client: client
-                )
-            } catch {
-                if firstError == nil { firstError = error }
-            }
-        }
-        if let firstError { throw firstError }
-    }
-
-    private func synchronize(
-        manifest: RecordingManifest,
-        recordingDirectory: URL,
-        client: GRPCClient<Transport>
-    ) async throws {
-        let segments: [TransferSegment] = manifest.segments.compactMap { segment in
-            let state: IphoneRerun_V1_SegmentState
-            let filename: String
-            switch segment.state {
-            case .sealed, .uploadPartial, .verified:
-                state = .sealed
-                filename = "\(segment.segmentID).mcap"
-            case .recoveryNeeded where manifest.complete:
-                state = .recoveryCandidate
-                filename = "\(segment.segmentID).mcap.recovery"
-            default:
-                return nil
-            }
-            var descriptor = IphoneRerun_V1_SegmentDescriptor()
-            descriptor.recordingID = manifest.recordingID
-            descriptor.segmentID = segment.segmentID
-            descriptor.index = segment.index
-            descriptor.byteSize = segment.byteSize
-            descriptor.sha256 = segment.sha256
-            descriptor.state = state
-            return TransferSegment(
-                descriptor: descriptor,
-                fileURL: recordingDirectory.appendingPathComponent(filename)
-            )
-        }
-        guard !segments.isEmpty else { return }
-        let agent = try TransferAgent(
-            nodeID: identity.nodeID,
-            stateURL: recordingDirectory.appendingPathComponent("transfer-state.json"),
-            transport: GRPCTransferTransport(client: client),
-            metrics: { [weak self] in self?.currentTransferMetrics() ?? LiveTransferMetrics() }
-        )
-        try await agent.synchronize(recordingID: manifest.recordingID, segments: segments)
-    }
-
-    private nonisolated func currentTransferMetrics() -> LiveTransferMetrics {
-        let (active, depth) = captureState.withLock { ($0.active, $0.videoQueue?.count ?? 0) }
         // With capture stopped there is no live path to protect, and the
         // frozen last-submit timestamp would otherwise pause the stop-time
         // transfer forever.
@@ -1418,12 +840,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let age = last == 0 ? 0 : UInt64(max(0, NodeClock.nowNanoseconds() - last))
         return LiveTransferMetrics(oldestLiveAgeNs: age, videoQueueDepth: depth)
     }
-}
-
-private struct AnyQueueFinish: Sendable {
-    let action: @Sendable () -> Void
-    init<T: Sendable>(_ queue: BoundedSampleQueue<T>?) { action = { queue?.finish() } }
-    func finish() { action() }
 }
 
 extension NodeRuntime where Transport == HTTP2ClientTransport.Posix {

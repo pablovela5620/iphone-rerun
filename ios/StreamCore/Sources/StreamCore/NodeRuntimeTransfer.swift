@@ -8,24 +8,32 @@ extension NodeRuntime {
         let previous = transferTask
         previous?.cancel()
         let recorder = recorder
+        var schedule = transferBackoff
+        let attemptLimit = transferAttemptLimit
         transferTask = Task {
             _ = await previous?.result
-            var retryDelaySeconds = 1
-            for attempt in 1...5 {
+            var lastWrittenError: String?
+            for attempt in 1...attemptLimit {
                 do {
                     try Task.checkCancellation()
                     try await self.transfer(recorder: recorder, client: client)
+                    if let written = lastWrittenError {
+                        self.metrics.withLock {
+                            if $0.lastError == written { $0.lastError = "" }
+                        }
+                    }
                     return
                 } catch {
                     guard !Task.isCancelled else { return }
-                    self.metrics.withLock { $0.lastError = String(describing: error) }
-                    guard attempt < 5 else { return }
+                    let written = String(describing: error)
+                    lastWrittenError = written
+                    self.metrics.withLock { $0.lastError = written }
+                    guard attempt < attemptLimit else { return }
                     do {
-                        try await Task.sleep(for: .seconds(retryDelaySeconds))
+                        try await Task.sleep(for: .seconds(schedule.nextDelay()))
                     } catch {
                         return
                     }
-                    retryDelaySeconds = min(retryDelaySeconds * 2, 8)
                 }
             }
         }
@@ -33,29 +41,29 @@ extension NodeRuntime {
 
     func transfer(recorder: RecorderActor?, client: GRPCClient<Transport>) async throws {
         var recordings: [(RecordingManifest, URL)] = []
-        let currentDirectory: URL?
-        if let recorder {
+        var firstError: (any Error)?
+        let currentDirectory = await recorder?.directory
+        if let recorder, let currentDirectory {
             let currentManifest = await recorder.currentManifest()
-            let directory = await recorder.directory
-            currentDirectory = directory
-            recordings.append((currentManifest, directory))
-        } else {
-            currentDirectory = nil
+            recordings.append((currentManifest, currentDirectory))
         }
-        if let root = recordingStorageRoot,
-           let directories = try? FileManager.default.contentsOfDirectory(
-               at: root, includingPropertiesForKeys: [.isDirectoryKey]
-           ) {
+        if let root = recordingStorageRoot {
+            let directories = try FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: [.isDirectoryKey]
+            )
             for directory in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             where directory.standardizedFileURL != currentDirectory?.standardizedFileURL {
                 let manifestURL = directory.appendingPathComponent("manifest.json")
-                guard let data = try? Data(contentsOf: manifestURL),
-                      let manifest = try? JSONDecoder().decode(RecordingManifest.self, from: data)
-                else { continue }
-                recordings.append((manifest, directory))
+                guard FileManager.default.fileExists(atPath: manifestURL.path) else { continue }
+                do {
+                    let data = try Data(contentsOf: manifestURL)
+                    let manifest = try JSONDecoder().decode(RecordingManifest.self, from: data)
+                    recordings.append((manifest, directory))
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
             }
         }
-        var firstError: (any Error)?
         for (manifest, recordingDirectory) in recordings {
             do {
                 try await synchronize(

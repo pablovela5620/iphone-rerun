@@ -1,0 +1,57 @@
+[workspace]
+name = "iphone-rerun"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[pypi-dependencies]
+iphone_rerun = { path = ".", editable = true }
+
+# Values shared by tasks and scripts. The dev-phone UDID is discovered at
+# task time (scripts/select_device.py); export IPHONE_RERUN_DEVICE_UDID to
+# pin a device explicitly for deterministic automation.
+[activation.env]
+APP_BUNDLE = "com.emve.iPhoneRerun"
+
+[tasks]
+app = "python -m iphone_rerun.app"
+synthetic-client = "python -m iphone_rerun.synthetic_client"
+test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" } }
+soak = "python scripts/soak.py"
+codegen = "python scripts/codegen.py"
+codegen-check = "python scripts/codegen.py --check"
+codegen-check-python = "python scripts/codegen.py --check --skip-swift"
+# Portable CI entry points (CI steps stay `pixi run <task>`): every
+# platform runs `check`; macOS additionally runs `check-macos`.
+check = { depends-on = ["codegen-check-python", "test"] }
+check-macos = { depends-on = ["test", "swift-test", "codegen-check"] }
+
+[tasks.ios-build]
+cmd = "xcodegen generate && xcodebuild -project iPhoneRerun.xcodeproj -scheme iPhoneRerun -destination id=$(python ../scripts/select_device.py) -derivedDataPath build/dd -allowProvisioningUpdates build"
+cwd = "ios"
+
+[tasks.ios-install]
+cmd = "xcrun devicectl device install app --device $(python ../scripts/select_device.py) build/dd/Build/Products/Debug-iphoneos/iPhoneRerun.app"
+cwd = "ios"
+
+[tasks.ios-launch]
+cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE"
+
+[tasks.ios-terminate]
+cmd = "UDID=$(python scripts/select_device.py); xcrun devicectl device process terminate --device $UDID --pid $(xcrun devicectl device info processes --device $UDID 2>/dev/null | grep 'iPhoneRerun.app/iPhoneRerun' | awk '{print $1}')"
+
+[tasks.swift-test]
+cmd = "swift test"
+cwd = "ios/StreamCore"
+
+[dependencies]
+python = ">=3.11,<3.13"
+pytest = ">=9.1.1,<10"
+numpy = ">=2.5.1,<3"
+av = ">=18.0.0,<19"
+rerun-sdk = "==0.34.1"
+beartype = ">=0.22.9,<0.23"
+tyro = ">=1.0.15,<2"
+grpcio = ">=1.71,<2"
+grpcio-tools = ">=1.71,<2"
+protobuf = ">=5.28"

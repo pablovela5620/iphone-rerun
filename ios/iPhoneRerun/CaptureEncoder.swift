@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import StreamCore
+import Synchronization
 import VideoToolbox
 
 enum CaptureEncoderError: Error {
@@ -15,33 +16,70 @@ enum CaptureEncoderError: Error {
 /// start()/stop() are idempotent; stop tears down deterministically so
 /// reconnects never stack sessions or encoders.
 final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    typealias EncodedSampleCallback = @Sendable (
+        _ ptsNs: Int64, _ keyframe: Bool, _ codecConfigID: UInt32, _ data: Data
+    ) -> Void
+    private struct Callbacks: ~Copyable {
+        var encodedSample: EncodedSampleCallback?
+        var counters: (@Sendable (_ captured: Int) -> Void)?
+        var error: (@Sendable (String) -> Void)?
+    }
+
     private let queue = DispatchQueue(label: "com.emve.iphonererun.capture")
+    private let callbacks = Mutex(Callbacks())
     private var session: AVCaptureSession?
     private var compressionSession: VTCompressionSession?
     private var capturedCount = 0
     private var encodedCount = 0
+    private var codecConfigID: UInt32 = 0
+    private var generation: UInt64 = 0
 
-    var onEncodedSample: (@Sendable (_ ptsNs: Int64, _ keyframe: Bool, _ data: Data) -> Void)?
-    var onCounters: (@Sendable (_ captured: Int) -> Void)?
-    var onError: (@Sendable (String) -> Void)?
-
-    func start() {
-        queue.async { self.startLocked() }
+    var onEncodedSample: EncodedSampleCallback? {
+        get { callbacks.withLock { $0.encodedSample } }
+        set { callbacks.withLock { $0.encodedSample = newValue } }
+    }
+    var onCounters: (@Sendable (_ captured: Int) -> Void)? {
+        get { callbacks.withLock { $0.counters } }
+        set { callbacks.withLock { $0.counters = newValue } }
+    }
+    var onError: (@Sendable (String) -> Void)? {
+        get { callbacks.withLock { $0.error } }
+        set { callbacks.withLock { $0.error = newValue } }
     }
 
-    func stop() {
-        queue.async { self.stopLocked() }
+    func start() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    try self.startLocked()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
-    private func startLocked() {
+    func stop() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.stopLocked()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func startLocked() throws {
         guard session == nil else { return }
+        generation &+= 1
         do {
             try setUpLocked()
             appLog.info("encoder: capture session started")
         } catch {
             appLog.error("encoder: start failed: \(error)")
-            onError?(String(describing: error))
+            callbacks.withLock { $0.error }?(String(describing: error))
             stopLocked()
+            throw error
         }
     }
 
@@ -88,6 +126,8 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard status == noErr, let compression else {
             throw CaptureEncoderError.compressionSessionCreation(status)
         }
+        codecConfigID &+= 1
+        if codecConfigID == 0 { codecConfigID = 1 }
         VTSessionSetProperty(compression, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(compression, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
         VTSessionSetProperty(compression, key: kVTCompressionPropertyKey_AverageBitRate, value: 4_000_000 as CFNumber)
@@ -104,6 +144,7 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func stopLocked() {
+        generation &+= 1
         if let compressionSession {
             VTCompressionSessionCompleteFrames(compressionSession, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(compressionSession)
@@ -125,6 +166,8 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
               let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         capturedCount += 1
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let generation = generation
+        let codecConfigID = codecConfigID
         VTCompressionSessionEncodeFrame(
             compressionSession,
             imageBuffer: imageBuffer,
@@ -135,14 +178,25 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         ) { [weak self] status, _, encodedBuffer in
             // VideoToolbox invokes this on its own thread; hop back to `queue`.
             guard let self, status == noErr, let encodedBuffer else { return }
-            self.queue.async { self.handleEncoded(encodedBuffer) }
+            self.queue.async {
+                self.handleEncoded(
+                    encodedBuffer,
+                    generation: generation,
+                    codecConfigID: codecConfigID
+                )
+            }
         }
         if capturedCount % 150 == 0 {
-            onCounters?(capturedCount)
+            callbacks.withLock { $0.counters }?(capturedCount)
         }
     }
 
-    private func handleEncoded(_ sampleBuffer: CMSampleBuffer) {
+    private func handleEncoded(
+        _ sampleBuffer: CMSampleBuffer,
+        generation: UInt64,
+        codecConfigID: UInt32
+    ) {
+        guard generation == self.generation else { return }
         guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer),
               let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
 
@@ -196,10 +250,12 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 parameterSets: parameterSets,
                 isKeyframe: keyframe
             )
+            // AVFoundation PTS uses the mach absolute/uptime timebase, the
+            // same domain as NodeClock.nowNanoseconds().
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             let ptsNs = Int64(pts.seconds * 1_000_000_000)
             encodedCount += 1
-            onEncodedSample?(ptsNs, keyframe, accessUnit)
+            callbacks.withLock { $0.encodedSample }?(ptsNs, keyframe, codecConfigID, accessUnit)
         } catch {
             appLog.error("encoder: Annex-B conversion failed: \(error)")
         }

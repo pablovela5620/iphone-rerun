@@ -1,5 +1,5 @@
 [project]
-dependencies = ["gradio>=6,<7", "gradio-rerun>=0.34.1,<0.35", "zeroconf>=0.150.0,<0.151"]
+dependencies = ["gradio>=6,<7", "gradio-rerun>=0.34.1,<0.35"]
 name = "iphone-rerun"
 requires-python = ">= 3.11"
 version = "0.1.0"
@@ -8,28 +8,5 @@ version = "0.1.0"
 build-backend = "hatchling.build"
 requires = ["hatchling"]
 
-[tool.pixi.workspace]
-channels = ["conda-forge"]
-platforms = ["osx-arm64"]
-
-[tool.pixi.pypi-dependencies]
-iphone_rerun = { path = ".", editable = true }
-
-[tool.pixi.tasks]
-app = "python -m iphone_rerun.app"
-synthetic-client = "python -m iphone_rerun.synthetic_client"
-test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" } }
-ios-build = { cmd = "xcodegen generate && xcodebuild -project iPhoneRerun.xcodeproj -scheme iPhoneRerun -destination id=$MINI1_UDID -derivedDataPath build/dd -allowProvisioningUpdates build", cwd = "ios", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
-ios-install = { cmd = "xcrun devicectl device install app --device $MINI1_UDID build/dd/Build/Products/Debug-iphoneos/iPhoneRerun.app", cwd = "ios", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
-ios-launch = { cmd = "xcrun devicectl device process launch --console --device $MINI1_UDID com.emve.iPhoneRerun", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
-ios-terminate = { cmd = "xcrun devicectl device process terminate --device $MINI1_UDID --pid $(xcrun devicectl device info processes --device $MINI1_UDID 2>/dev/null | grep 'iPhoneRerun.app/iPhoneRerun' | awk '{print $1}')", env = { MINI1_UDID = "E9766329-FF80-5DA2-84E6-DF305155E0C5" } }
-swift-test = { cmd = "swift test", cwd = "ios/StreamCore" }
-
-[tool.pixi.dependencies]
-python = ">=3.11,<3.13"
-pytest = ">=9.1.1,<10"
-numpy = ">=2.5.1,<3"
-av = ">=18.0.0,<19"
-rerun-sdk = "==0.34.1"
-beartype = ">=0.22.9,<0.23"
-tyro = ">=1.0.15,<2"
+[tool.pytest.ini_options]
+markers = ["mdns_soak: opt-in 150-second production mDNS regression soak"]

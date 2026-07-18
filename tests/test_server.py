@@ -1,0 +1,458 @@
+"""Behavioral tests for the V1 gRPC coordinator."""
+
+import asyncio
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import grpc
+import pytest
+
+from iphone_rerun.server import CoordinatorServer
+from iphone_rerun.samples import VideoSampleEvent
+from iphone_rerun.v1 import common_pb2, control_pb2, service_pb2_grpc, video_pb2
+
+
+class PeerContext:
+    """Minimal valid gRPC context for direct service-stream scheduling tests."""
+
+    def __init__(self, peer: str) -> None:
+        self._peer: str = peer
+
+    def peer(self) -> str:
+        """Return this synthetic transport's peer identity."""
+        return self._peer
+
+
+@asynccontextmanager
+async def live_control(
+    stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> AsyncIterator[None]:
+    """Keep one valid Control RPC alive for an RPC test."""
+    finished: asyncio.Event = asyncio.Event()
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                node_id="phone-1",
+                model="iPhone",
+                camera="rear",
+            )
+        )
+        await finished.wait()
+
+    call: Any = stub.Control(messages())
+    welcome: control_pb2.CoordinatorMessage = await call.read()
+    assert welcome.WhichOneof("msg") == "welcome"
+    try:
+        yield
+    finally:
+        finished.set()
+        call.cancel()
+
+
+def video_sample(
+    session_id: str,
+    sequence: int = 1,
+    epoch: int = 1,
+    keyframe: bool = False,
+) -> video_pb2.VideoSample:
+    """Build one complete protobuf sample for transport tests."""
+    return video_pb2.VideoSample(
+        identity=common_pb2.SampleIdentity(
+            node_id="phone-1",
+            stream_id="video/rear",
+            session_id=session_id,
+            stream_epoch=epoch,
+            sequence=sequence,
+            capture_id=sequence,
+            source_timestamp_ns=1_000_000_000 + sequence,
+            clock_domain_id="test-clock",
+        ),
+        keyframe=keyframe,
+        codec_config_id=7,
+        send_timestamp_ns=1_003_000_000 + sequence,
+        payload=b"annex-b",
+    )
+
+
+@pytest.mark.anyio
+async def test_video_without_live_control_is_rejected(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Video cannot be ingested before its channel owns Control."""
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id)
+
+    with pytest.raises(grpc.aio.AioRpcError) as raised:
+        await coordinator_stub.StreamVideo(samples())
+    assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+
+@pytest.mark.anyio
+async def test_video_from_peer_superseded_by_new_control_is_rejected(
+    coordinator: CoordinatorServer,
+) -> None:
+    """An RPC started by the old channel cannot send after reconnect."""
+    first_channel: grpc.aio.Channel = grpc.aio.insecure_channel(
+        f"127.0.0.1:{coordinator.port}",
+        options=(("grpc.use_local_subchannel_pool", 1),),
+    )
+    second_channel: grpc.aio.Channel = grpc.aio.insecure_channel(
+        f"127.0.0.1:{coordinator.port}",
+        options=(("grpc.use_local_subchannel_pool", 1),),
+    )
+    first_stub = service_pb2_grpc.CoordinatorServiceStub(first_channel)
+    second_stub = service_pb2_grpc.CoordinatorServiceStub(second_channel)
+    first_sample_seen: asyncio.Event = asyncio.Event()
+    coordinator._on_sample = lambda _event: first_sample_seen.set()
+    try:
+        async with live_control(first_stub):
+            video_call: Any = first_stub.StreamVideo()
+            await video_call.write(video_sample(coordinator.session_id, sequence=1))
+            await asyncio.wait_for(first_sample_seen.wait(), timeout=1.0)
+            async with live_control(second_stub):
+                await video_call.write(video_sample(coordinator.session_id, sequence=2))
+                await video_call.done_writing()
+                with pytest.raises(grpc.aio.AioRpcError) as raised:
+                    await video_call
+                assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    finally:
+        await first_channel.close()
+        await second_channel.close()
+
+
+@pytest.mark.anyio
+async def test_control_handshake_returns_process_session_and_auto_start(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A valid hello receives Welcome followed by the automatic START."""
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                node_id="phone-1",
+                model="iPhone",
+                camera="rear",
+            )
+        )
+
+    call = coordinator_stub.Control(messages())
+    welcome_message: control_pb2.CoordinatorMessage = await call.read()
+    command_message: control_pb2.CoordinatorMessage = await call.read()
+
+    assert welcome_message.welcome.session_id == coordinator.session_id
+    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_1
+    assert command_message.command.type == control_pb2.COMMAND_TYPE_START
+    assert command_message.command.command_id
+    assert coordinator.health.node_id == "phone-1"
+
+
+@pytest.mark.anyio
+async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
+    coordinator: CoordinatorServer,
+) -> None:
+    """Only the newest Control RPC can receive commands or mutate health."""
+    channels: list[grpc.aio.Channel] = [
+        grpc.aio.insecure_channel(
+            f"127.0.0.1:{coordinator.port}",
+            options=(("grpc.use_local_subchannel_pool", 1),),
+        )
+        for _index in range(2)
+    ]
+    stubs: list[service_pb2_grpc.CoordinatorServiceStub] = [
+        service_pb2_grpc.CoordinatorServiceStub(channel) for channel in channels
+    ]
+
+    async def hello(call: Any, node_id: str) -> control_pb2.Command:
+        await call.write(
+            control_pb2.NodeMessage(
+                hello=control_pb2.NodeHello(
+                    protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                    node_id=node_id,
+                )
+            )
+        )
+        welcome: control_pb2.CoordinatorMessage = await call.read()
+        command: control_pb2.CoordinatorMessage = await call.read()
+        assert welcome.WhichOneof("msg") == "welcome"
+        assert command.command.type == control_pb2.COMMAND_TYPE_START
+        return command.command
+
+    first_call: Any = stubs[0].Control()
+    second_call: Any = stubs[1].Control()
+    try:
+        first_command: control_pb2.Command = await hello(first_call, "old-phone")
+        second_command: control_pb2.Command = await hello(second_call, "new-phone")
+        await second_call.write(
+            control_pb2.NodeMessage(
+                status=control_pb2.NodeStatus(
+                    state=control_pb2.NODE_STATE_STREAMING,
+                    stream_epoch=20,
+                    last_sequence=200,
+                )
+            )
+        )
+        await asyncio.sleep(0.01)
+        await first_call.write(
+            control_pb2.NodeMessage(
+                status=control_pb2.NodeStatus(
+                    state=control_pb2.NODE_STATE_ERROR,
+                    stream_epoch=10,
+                    last_sequence=100,
+                    last_error="stale",
+                )
+            )
+        )
+        await first_call.write(
+            control_pb2.NodeMessage(
+                ack=control_pb2.CommandAck(
+                    command_id=first_command.command_id,
+                    applied_state=control_pb2.NODE_STATE_ERROR,
+                    error="stale ack",
+                )
+            )
+        )
+        await second_call.write(
+            control_pb2.NodeMessage(
+                ack=control_pb2.CommandAck(
+                    command_id=second_command.command_id,
+                    applied_state=control_pb2.NODE_STATE_STREAMING,
+                )
+            )
+        )
+        await asyncio.sleep(0.01)
+
+        health = coordinator.health
+        assert health.node_id == "new-phone"
+        assert health.state == "streaming"
+        assert health.stream_epoch == 20
+        assert health.last_sequence == 200
+        assert health.last_error == ""
+        assert health.last_ack_state == control_pb2.NODE_STATE_STREAMING
+    finally:
+        first_call.cancel()
+        second_call.cancel()
+        for channel in channels:
+            await channel.close()
+
+
+@pytest.mark.anyio
+async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
+    """A paused old handshake cannot enqueue START onto the new queue."""
+    coordinator: CoordinatorServer = CoordinatorServer(auto_start=True)
+    requests_finished: asyncio.Event = asyncio.Event()
+
+    async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                node_id=node_id,
+            )
+        )
+        await requests_finished.wait()
+
+    first_responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
+        messages("old-phone"),
+        PeerContext("peer-old"),
+    )
+    second_responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
+        messages("new-phone"),
+        PeerContext("peer-new"),
+    )
+    try:
+        assert (await anext(first_responses)).WhichOneof("msg") == "welcome"
+        assert (await anext(second_responses)).WhichOneof("msg") == "welcome"
+        second_command: control_pb2.CoordinatorMessage = await anext(second_responses)
+        assert second_command.command.type == control_pb2.COMMAND_TYPE_START
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(first_responses), timeout=0.2)
+    finally:
+        requests_finished.set()
+        await first_responses.aclose()
+        await second_responses.aclose()
+
+
+@pytest.mark.anyio
+async def test_pending_commands_are_cleared_when_control_ends(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """An unacknowledged command is discarded with its Control RPC."""
+    call: Any = coordinator_stub.Control()
+    await call.write(
+        control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                node_id="phone-1",
+            )
+        )
+    )
+    await call.read()
+    command_message: control_pb2.CoordinatorMessage = await call.read()
+    command_id: str = command_message.command.command_id
+    assert any(command_id in pending for pending in coordinator._pending_commands.values())
+
+    await call.done_writing()
+    assert await call.read() is grpc.aio.EOF
+    assert all(command_id not in pending for pending in coordinator._pending_commands.values())
+
+
+@pytest.mark.anyio
+async def test_protocol_version_mismatch_aborts_with_both_versions(
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A mismatched hello fails clearly instead of negotiating."""
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(protocol_version=99, node_id="phone-1")
+        )
+
+    call = coordinator_stub.Control(messages())
+    with pytest.raises(grpc.aio.AioRpcError) as raised:
+        await call.read()
+    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert "99" in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_1) in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_video_ingest_emits_domain_events_summary_and_health(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Accepted protobuf samples cross the boundary as domain events."""
+    events: list[VideoSampleEvent] = []
+    coordinator._on_sample = events.append
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, sequence=1, keyframe=True)
+        yield video_sample(coordinator.session_id, sequence=3)
+
+    async with live_control(coordinator_stub):
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+    health = coordinator.health
+    assert summary.received_count == 2
+    assert [event.sequence for event in events] == [1, 3]
+    assert all(isinstance(event, VideoSampleEvent) for event in events)
+    assert health.sample_count == 2
+    assert health.keyframe_count == 1
+    assert health.last_sequence == 3
+    assert health.observed_drops == 1
+    assert health.capture_to_send_ms_mean == pytest.approx(3.0)
+
+
+@pytest.mark.anyio
+async def test_old_session_is_counted_as_drop_but_not_accepted(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A delayed sample from a dead coordinator session is nonfatal."""
+    events: list[VideoSampleEvent] = []
+    coordinator._on_sample = events.append
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample("old-session")
+
+    async with live_control(coordinator_stub):
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+    assert summary.received_count == 0
+    assert events == []
+    assert coordinator.health.observed_drops == 1
+
+
+@pytest.mark.anyio
+async def test_epoch_regression_within_video_rpc_is_rejected(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A single transport connection cannot move backward to an old epoch."""
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, epoch=2)
+        yield video_sample(coordinator.session_id, epoch=1)
+
+    async with live_control(coordinator_stub):
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await coordinator_stub.StreamVideo(samples())
+    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert "epoch regressed" in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_epoch_regression_across_video_rpcs_is_rejected(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A later RPC cannot return a stream to an older epoch."""
+
+    async def epoch_samples(epoch: int) -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, epoch=epoch)
+
+    async with live_control(coordinator_stub):
+        first_summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
+            epoch_samples(2)
+        )
+        assert first_summary.received_count == 1
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await coordinator_stub.StreamVideo(epoch_samples(1))
+    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert "epoch regressed" in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_zero_and_duplicate_sequences_are_dropped_and_counted(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Invalid and non-advancing sequence numbers never reach consumers."""
+    events: list[VideoSampleEvent] = []
+    coordinator._on_sample = events.append
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        for sequence in (0, 1, 1, 2):
+            yield video_sample(coordinator.session_id, sequence=sequence)
+
+    async with live_control(coordinator_stub):
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+    assert summary.received_count == 2
+    assert [event.sequence for event in events] == [1, 2]
+    assert coordinator.health.observed_drops == 2
+
+
+@pytest.mark.anyio
+async def test_slow_sample_consumer_is_serial_and_backpressured(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A slow callback cannot create an unbounded set of delivery tasks."""
+    active_callbacks: int = 0
+    maximum_active_callbacks: int = 0
+    sequences: list[int] = []
+
+    def consume(event: VideoSampleEvent) -> None:
+        nonlocal active_callbacks, maximum_active_callbacks
+        active_callbacks += 1
+        maximum_active_callbacks = max(maximum_active_callbacks, active_callbacks)
+        time.sleep(0.001)
+        sequences.append(event.sequence)
+        active_callbacks -= 1
+
+    coordinator._on_sample = consume
+
+    async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+        for sequence in range(1, 51):
+            yield video_sample(coordinator.session_id, sequence=sequence)
+
+    async with live_control(coordinator_stub):
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+    assert summary.received_count == 50
+    assert sequences == list(range(1, 51))
+    assert maximum_active_callbacks == 1

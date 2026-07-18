@@ -1,0 +1,89 @@
+import Foundation
+import SensorProto
+import Testing
+
+/// Cross-language protobuf compatibility against the committed
+/// Python-encoded fixtures. Canonical values must stay in sync with
+/// tests/fixtures/generate_python_fixtures.py.
+///
+/// `IPHONE_RERUN_WRITE_FIXTURE=1 swift test --filter writeSwiftFixtures`
+/// regenerates the Swift-encoded fixtures the Python suite decodes.
+
+private let fixtureDirectory = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()  // -> StreamCoreTests/
+    .deletingLastPathComponent()  // -> Tests/
+    .deletingLastPathComponent()  // -> StreamCore/
+    .deletingLastPathComponent()  // -> ios/
+    .deletingLastPathComponent()  // -> repo root
+    .appendingPathComponent("tests/fixtures/v1")
+
+private func canonicalVideoSample() -> IphoneRerun_V1_VideoSample {
+    var identity = IphoneRerun_V1_SampleIdentity()
+    identity.nodeID = "node-α"
+    identity.streamID = "video/ultrawide"
+    identity.sessionID = "sess-0123456789abcdef"
+    identity.streamEpoch = 3
+    identity.sequence = UInt64.max
+    identity.captureID = 42
+    identity.sourceTimestampNs = -123_456_789
+    identity.clockDomainID = "mach_absolute"
+    var sample = IphoneRerun_V1_VideoSample()
+    sample.identity = identity
+    sample.keyframe = true
+    sample.codecConfigID = 7
+    sample.sendTimestampNs = Int64.max
+    sample.payload = Data([0x00, 0x00, 0x00, 0x01, 0x65, 0xFF])
+    return sample
+}
+
+private func canonicalNodeHello() -> IphoneRerun_V1_NodeMessage {
+    var hello = IphoneRerun_V1_NodeHello()
+    hello.protocolVersion = .protocolVersion1
+    hello.nodeID = "node-α"
+    hello.model = "iPhone13,1"
+    hello.camera = "rear-ultra-wide"
+    var message = IphoneRerun_V1_NodeMessage()
+    message.hello = hello
+    return message
+}
+
+private func fixtureData(_ name: String) throws -> Data {
+    try Data(contentsOf: fixtureDirectory.appendingPathComponent(name))
+}
+
+@Test func pythonEncodedVideoSampleDecodesToCanonicalValues() throws {
+    let decoded = try IphoneRerun_V1_VideoSample(
+        serializedBytes: try fixtureData("video_sample.python.binpb")
+    )
+    #expect(decoded == canonicalVideoSample())
+    #expect(decoded.identity.sequence == UInt64.max)
+    #expect(decoded.identity.sourceTimestampNs == -123_456_789)
+    #expect(decoded.identity.nodeID == "node-α")
+    #expect(decoded.sendTimestampNs == Int64.max)
+    #expect(decoded.payload == Data([0x00, 0x00, 0x00, 0x01, 0x65, 0xFF]))
+}
+
+@Test func pythonEncodedNodeHelloDecodesToCanonicalValues() throws {
+    let decoded = try IphoneRerun_V1_NodeMessage(
+        serializedBytes: try fixtureData("node_hello.python.binpb")
+    )
+    guard case .hello(let hello) = decoded.msg else {
+        Issue.record("expected hello oneof, got \(String(describing: decoded.msg))")
+        return
+    }
+    #expect(hello.protocolVersion == .protocolVersion1)
+    #expect(hello.nodeID == "node-α")
+    #expect(hello.model == "iPhone13,1")
+    #expect(hello.camera == "rear-ultra-wide")
+    #expect(decoded == canonicalNodeHello())
+}
+
+@Test func writeSwiftFixtures() throws {
+    guard ProcessInfo.processInfo.environment["IPHONE_RERUN_WRITE_FIXTURE"] == "1" else {
+        return
+    }
+    try canonicalVideoSample().serializedData()
+        .write(to: fixtureDirectory.appendingPathComponent("video_sample.swift.binpb"))
+    try canonicalNodeHello().serializedData()
+        .write(to: fixtureDirectory.appendingPathComponent("node_hello.swift.binpb"))
+}

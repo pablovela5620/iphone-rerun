@@ -1,0 +1,443 @@
+"""Async gRPC coordinator for the V1 sensor protocol."""
+
+import asyncio
+import time
+from _thread import LockType
+from collections import deque
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, replace
+from threading import Lock
+from typing import Any, Final, Literal, TypeAlias
+from uuid import uuid4
+
+import grpc
+
+from iphone_rerun.samples import VideoSampleEvent
+from iphone_rerun.v1 import common_pb2, control_pb2, service_pb2_grpc, video_pb2
+
+DEFAULT_COORDINATOR_PORT: Final[int] = 50051
+STALL_SECONDS: Final[float] = 2.0
+ROLLING_SAMPLE_COUNT: Final[int] = 120
+
+HealthState: TypeAlias = Literal[
+    "disconnected", "connected", "ready", "streaming", "stalled", "error"
+]
+
+
+@dataclass(slots=True)
+class NodeHealth:
+    """Observable coordinator snapshot for the current or latest node."""
+
+    state: HealthState = "disconnected"
+    """Coordinator-derived lifecycle state."""
+    session_id: str = ""
+    """Coordinator process session identifier."""
+    node_id: str = ""
+    """Stable sensor-node identifier."""
+    model: str = ""
+    """Device model reported during handshake."""
+    camera: str = ""
+    """Capture source reported during handshake."""
+    stream_epoch: int = 0
+    """Most recent stream epoch."""
+    last_sequence: int = 0
+    """Most recent accepted or reported sequence."""
+    sample_count: int = 0
+    """Accepted samples in this coordinator session."""
+    keyframe_count: int = 0
+    """Accepted keyframes in this coordinator session."""
+    last_sample_monotonic: float | None = None
+    """Coordinator receive time of the latest accepted sample."""
+    approx_rate_hz: float = 0.0
+    """Approximate receive rate over the rolling sample window."""
+    local_drops: int = 0
+    """Node-reported bounded-queue drops for the active epoch."""
+    observed_drops: int = 0
+    """Sequence gaps and stale-session samples observed by coordinator."""
+    last_capture_to_send_ns: int = 0
+    """Latest node-reported capture-to-send latency."""
+    last_error: str = ""
+    """Latest node or protocol error."""
+    last_ack_state: int = control_pb2.NODE_STATE_UNSPECIFIED
+    """Node state from the latest matching command acknowledgement."""
+    capture_to_send_ms_mean: float = 0.0
+    """Rolling mean node capture-to-send latency in milliseconds."""
+    capture_to_send_ms_max: float = 0.0
+    """Rolling maximum node capture-to-send latency in milliseconds."""
+
+    def last_frame_age_seconds(self, now: float) -> float | None:
+        """Return elapsed time since the latest accepted sample.
+
+        Args:
+            now: Current coordinator monotonic time.
+
+        Returns:
+            Age in seconds, or None before any sample has arrived.
+        """
+        if self.last_sample_monotonic is None:
+            return None
+        return max(0.0, now - self.last_sample_monotonic)
+
+
+class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
+    """V1 coordinator service and its process-lifetime session state."""
+
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = DEFAULT_COORDINATOR_PORT,
+        on_sample: Callable[[VideoSampleEvent], None] | None = None,
+        auto_start: bool = True,
+    ) -> None:
+        """Configure an unstarted coordinator.
+
+        Args:
+            host: Interface on which to listen.
+            port: TCP port, or zero for an ephemeral loopback-test port.
+            on_sample: Synchronous callback for each accepted domain event.
+            auto_start: Whether a valid hello is immediately followed by START.
+        """
+        self._host: str = host
+        self._requested_port: int = port
+        self._bound_port: int | None = None
+        self._on_sample: Callable[[VideoSampleEvent], None] = on_sample or (lambda _event: None)
+        self.auto_start: bool = auto_start
+        self.session_id: str = uuid4().hex
+        self._server: grpc.aio.Server | None = None
+        self._health: NodeHealth = NodeHealth(session_id=self.session_id)
+        self._health_lock: LockType = Lock()
+        self._command_queue: asyncio.Queue[control_pb2.Command] | None = None
+        self._connection_token: str | None = None
+        self._control_peer: str | None = None
+        self._pending_commands: dict[str, set[str]] = {}
+        self._sample_times: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
+        self._capture_to_send_ms: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
+        self._capture_to_send_ms_sum: float = 0.0
+        self._stale_session_logged: bool = False
+        self._streaming_since_monotonic: float | None = None
+        self._highest_epochs: dict[tuple[str, str], int] = {}
+        self._last_sequences: dict[tuple[str, str, int], int] = {}
+
+    @property
+    def port(self) -> int:
+        """Return the bound listener port.
+
+        Raises:
+            RuntimeError: If the server has not started.
+        """
+        if self._bound_port is None:
+            raise RuntimeError("coordinator server is not started")
+        return self._bound_port
+
+    @property
+    def health(self) -> NodeHealth:
+        """Return a detached, derived health snapshot."""
+        with self._health_lock:
+            snapshot: NodeHealth = replace(self._health)
+        if snapshot.state == "streaming":
+            advancement_time: float | None = snapshot.last_sample_monotonic
+            if advancement_time is None:
+                advancement_time = self._streaming_since_monotonic
+            if (
+                advancement_time is not None
+                and time.monotonic() - advancement_time > STALL_SECONDS
+            ):
+                snapshot.state = "stalled"
+        return snapshot
+
+    async def start(self) -> None:
+        """Start accepting gRPC connections.
+
+        Raises:
+            RuntimeError: If already started or binding fails.
+        """
+        if self._server is not None:
+            raise RuntimeError("coordinator server is already started")
+        server: grpc.aio.Server = grpc.aio.server()
+        service_pb2_grpc.add_CoordinatorServiceServicer_to_server(self, server)
+        bound_port: int = server.add_insecure_port(f"{self._host}:{self._requested_port}")
+        if bound_port == 0:
+            raise RuntimeError("failed to bind coordinator server")
+        await server.start()
+        self._server = server
+        self._bound_port = bound_port
+
+    async def stop(self) -> None:
+        """Stop accepting RPCs and disconnect active streams."""
+        server: grpc.aio.Server | None = self._server
+        self._server = None
+        self._bound_port = None
+        if server is not None:
+            await server.stop(grace=0.0)
+        with self._health_lock:
+            self._health.state = "disconnected"
+
+    async def start_capture(self) -> str:
+        """Send an idempotent START command to the connected node.
+
+        Returns:
+            Unique command identifier.
+
+        Raises:
+            RuntimeError: If no node has a live Control stream.
+        """
+        return await self._send_command(control_pb2.COMMAND_TYPE_START)
+
+    async def stop_capture(self) -> str:
+        """Send an idempotent STOP command to the connected node.
+
+        Returns:
+            Unique command identifier.
+
+        Raises:
+            RuntimeError: If no node has a live Control stream.
+        """
+        return await self._send_command(control_pb2.COMMAND_TYPE_STOP)
+
+    async def _send_command(self, command_type: int) -> str:
+        """Queue a command for the current Control RPC.
+
+        Args:
+            command_type: START or STOP enum value.
+
+        Returns:
+            Generated command identifier.
+
+        Raises:
+            RuntimeError: If no node is connected.
+        """
+        command_queue: asyncio.Queue[control_pb2.Command] | None = self._command_queue
+        connection_token: str | None = self._connection_token
+        if command_queue is None or connection_token is None:
+            raise RuntimeError("no node is connected")
+        pending_commands: set[str] | None = self._pending_commands.get(connection_token)
+        if pending_commands is None:
+            raise RuntimeError("no node is connected")
+        return self._enqueue_command(command_type, command_queue, pending_commands)
+
+    @staticmethod
+    def _enqueue_command(
+        command_type: int,
+        command_queue: asyncio.Queue[control_pb2.Command],
+        pending_commands: set[str],
+    ) -> str:
+        """Put one command on a specific Control connection's queue."""
+        command_id: str = uuid4().hex
+        command: control_pb2.Command = control_pb2.Command(
+            command_id=command_id,
+            type=command_type,
+        )
+        pending_commands.add(command_id)
+        command_queue.put_nowait(command)
+        return command_id
+
+    async def Control(
+        self,
+        request_iterator: AsyncIterator[control_pb2.NodeMessage],
+        context: Any,
+    ) -> AsyncIterator[control_pb2.CoordinatorMessage]:
+        """Handshake and operate one node Control stream."""
+        try:
+            first_message: control_pb2.NodeMessage = await anext(request_iterator)
+        except StopAsyncIteration:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
+            return
+        if first_message.WhichOneof("msg") != "hello":
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
+            return
+        hello: control_pb2.NodeHello = first_message.hello
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_1:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_1}",
+            )
+            return
+
+        connection_token: str = uuid4().hex
+        command_queue: asyncio.Queue[control_pb2.Command] = asyncio.Queue()
+        pending_commands: set[str] = set()
+        self._connection_token = connection_token
+        self._control_peer = context.peer()
+        self._command_queue = command_queue
+        self._pending_commands[connection_token] = pending_commands
+        with self._health_lock:
+            self._health.state = "connected"
+            self._health.node_id = hello.node_id
+            self._health.model = hello.model
+            self._health.camera = hello.camera
+            self._health.last_error = ""
+
+        consumer_task: asyncio.Task[None] = asyncio.create_task(
+            self._consume_control(request_iterator, connection_token, pending_commands)
+        )
+        try:
+            yield control_pb2.CoordinatorMessage(
+                welcome=control_pb2.Welcome(
+                    protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                    session_id=self.session_id,
+                )
+            )
+            if self.auto_start and self._connection_token == connection_token:
+                self._enqueue_command(
+                    control_pb2.COMMAND_TYPE_START,
+                    command_queue,
+                    pending_commands,
+                )
+            while True:
+                if self._connection_token != connection_token:
+                    return
+                if consumer_task.done() and command_queue.empty():
+                    await consumer_task
+                    return
+                try:
+                    command: control_pb2.Command = await asyncio.wait_for(command_queue.get(), timeout=0.1)
+                except TimeoutError:
+                    continue
+                yield control_pb2.CoordinatorMessage(command=command)
+        finally:
+            consumer_task.cancel()
+            await asyncio.gather(consumer_task, return_exceptions=True)
+            self._pending_commands.pop(connection_token, None)
+            if self._connection_token == connection_token:
+                self._connection_token = None
+                self._control_peer = None
+                self._command_queue = None
+                with self._health_lock:
+                    self._health.state = "disconnected"
+
+    async def _consume_control(
+        self,
+        request_iterator: AsyncIterator[control_pb2.NodeMessage],
+        connection_token: str,
+        pending_commands: set[str],
+    ) -> None:
+        """Consume acknowledgements and status updates for one Control RPC."""
+        async for message in request_iterator:
+            if self._connection_token != connection_token:
+                return
+            message_type: str | None = message.WhichOneof("msg")
+            if message_type == "ack":
+                ack: control_pb2.CommandAck = message.ack
+                if ack.command_id in pending_commands:
+                    pending_commands.discard(ack.command_id)
+                    with self._health_lock:
+                        self._health.last_ack_state = ack.applied_state
+                        self._health.last_error = ack.error
+            elif message_type == "status":
+                self._apply_status(message.status)
+
+    def _apply_status(self, status: control_pb2.NodeStatus) -> None:
+        """Apply one node-owned health update."""
+        state_names: dict[int, HealthState] = {
+            control_pb2.NODE_STATE_READY: "ready",
+            control_pb2.NODE_STATE_STREAMING: "streaming",
+            control_pb2.NODE_STATE_ERROR: "error",
+        }
+        with self._health_lock:
+            previous_state: HealthState = self._health.state
+            self._health.state = state_names.get(status.state, "connected")
+            self._health.stream_epoch = status.stream_epoch
+            self._health.last_sequence = status.last_sequence
+            self._health.local_drops = status.local_drops
+            self._health.last_capture_to_send_ns = status.last_capture_to_send_ns
+            self._health.last_error = status.last_error
+            if self._health.state == "streaming" and previous_state != "streaming":
+                self._streaming_since_monotonic = time.monotonic()
+            elif self._health.state != "streaming":
+                self._streaming_since_monotonic = None
+
+    async def StreamVideo(
+        self,
+        request_iterator: AsyncIterator[video_pb2.VideoSample],
+        context: Any,
+    ) -> video_pb2.VideoStreamSummary:
+        """Accept one ordered client-streaming video RPC."""
+        active_peer: str | None = self._control_peer
+        if active_peer is None or context.peer() != active_peer:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "video RPC must share the active Control connection",
+            )
+        received_count: int = 0
+        async for sample in request_iterator:
+            if context.peer() != self._control_peer:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "video RPC no longer shares the active Control connection",
+                )
+            identity: common_pb2.SampleIdentity = sample.identity
+            if identity.session_id != self.session_id:
+                with self._health_lock:
+                    self._health.observed_drops += 1
+                # observed_drops records these; log only the first so a
+                # persistently stale node cannot spam blocking writes on
+                # the event loop once per sample.
+                if not self._stale_session_logged:
+                    self._stale_session_logged = True
+                    print(
+                        f"warning: dropping stale-session samples ({identity.session_id!r}; current {self.session_id!r})",
+                        flush=True,
+                    )
+                continue
+            stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
+            previous_epoch: int | None = self._highest_epochs.get(stream_key)
+            if previous_epoch is not None and identity.stream_epoch < previous_epoch:
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream epoch regressed")
+            if previous_epoch is None or identity.stream_epoch > previous_epoch:
+                self._highest_epochs[stream_key] = identity.stream_epoch
+                self._last_sequences = {
+                    key: sequence
+                    for key, sequence in self._last_sequences.items()
+                    if key[:2] != stream_key
+                }
+            sequence_key: tuple[str, str, int] = (*stream_key, identity.stream_epoch)
+            previous_sequence: int = self._last_sequences.get(sequence_key, 0)
+            if identity.sequence <= previous_sequence:
+                with self._health_lock:
+                    self._health.observed_drops += 1
+                continue
+            gap: int = max(0, identity.sequence - previous_sequence - 1)
+            self._last_sequences[sequence_key] = identity.sequence
+            receive_monotonic: float = time.monotonic()
+            event: VideoSampleEvent = VideoSampleEvent(
+                node_id=identity.node_id,
+                stream_id=identity.stream_id,
+                session_id=identity.session_id,
+                stream_epoch=identity.stream_epoch,
+                sequence=identity.sequence,
+                capture_id=identity.capture_id,
+                source_timestamp_ns=identity.source_timestamp_ns,
+                clock_domain_id=identity.clock_domain_id,
+                keyframe=sample.keyframe,
+                codec_config_id=sample.codec_config_id,
+                payload=sample.payload,
+                send_timestamp_ns=sample.send_timestamp_ns,
+                receive_monotonic=receive_monotonic,
+            )
+            self._on_sample(event)
+            received_count += 1
+            capture_to_send_ns: int = sample.send_timestamp_ns - identity.source_timestamp_ns
+            capture_to_send_ms: float = capture_to_send_ns / 1_000_000.0
+            self._sample_times.append(receive_monotonic)
+            # Rolling sum keeps the windowed mean O(1) per sample.
+            if len(self._capture_to_send_ms) == ROLLING_SAMPLE_COUNT:
+                self._capture_to_send_ms_sum -= self._capture_to_send_ms[0]
+            self._capture_to_send_ms.append(capture_to_send_ms)
+            self._capture_to_send_ms_sum += capture_to_send_ms
+            rate_hz: float = 0.0
+            if len(self._sample_times) > 1:
+                elapsed: float = self._sample_times[-1] - self._sample_times[0]
+                if elapsed > 0.0:
+                    rate_hz = (len(self._sample_times) - 1) / elapsed
+            with self._health_lock:
+                self._health.stream_epoch = identity.stream_epoch
+                self._health.last_sequence = identity.sequence
+                self._health.sample_count += 1
+                self._health.keyframe_count += int(sample.keyframe)
+                self._health.last_sample_monotonic = receive_monotonic
+                self._health.approx_rate_hz = rate_hz
+                self._health.observed_drops += gap
+                self._health.last_capture_to_send_ns = capture_to_send_ns
+                self._health.capture_to_send_ms_mean = self._capture_to_send_ms_sum / len(self._capture_to_send_ms)
+                self._health.capture_to_send_ms_max = max(self._capture_to_send_ms)
+        return video_pb2.VideoStreamSummary(received_count=received_count)

@@ -94,6 +94,12 @@ MODE_POLICIES: Final[Mapping[CameraMode, ModePolicy]] = MappingProxyType({
         uses_lidar_depth=False,
     ),
 })
+LEGACY_MODE_POLICY: Final[ModePolicy] = ModePolicy(
+    wants_video_association=False,
+    expects_pose=False,
+    uses_lidar_depth=False,
+)
+"""Pre-enum behavior for an admitted legacy camera string."""
 if set(MODE_POLICIES) != set(CameraMode):
     raise RuntimeError("MODE_POLICIES must define every CameraMode")
 
@@ -103,7 +109,7 @@ class LoggingSink(Protocol):
     """Logger calls available to one event dispatch."""
 
     def on_calibration(self, event: CalibrationEvent) -> None: ...
-    def log_video(self, event: VideoSampleEvent, *, camera: CameraMode) -> None: ...
+    def log_video(self, event: VideoSampleEvent, *, camera: CameraMode | str) -> None: ...
     def log_pose(self, event: PoseSampleEvent) -> None: ...
     def log_depth_pinhole(
         self,
@@ -355,7 +361,7 @@ class CoordinatorRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def _rotate_recording(self, camera_mode: str) -> bool:
+    def _rotate_recording(self, camera_mode: CameraMode | str) -> bool:
         """Open a fresh viewer recording for the next capture."""
         with self._logging_boundary:
             stuck_generation: int = self._logging_generation
@@ -374,8 +380,7 @@ class CoordinatorRuntime:
                 return False
             try:
                 try:
-                    mode: CameraMode = CameraMode(camera_mode)
-                    recording_id: str = self.logger.rotate_recording(mode)
+                    recording_id: str = self.logger.rotate_recording(camera_mode)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
                     return False
@@ -467,9 +472,11 @@ class CoordinatorRuntime:
         camera: CameraMode | str | None = envelope.camera
         if camera is None:
             raise ValueError("sample logging envelope is missing its camera mode")
-        if not isinstance(camera, CameraMode):
-            raise ValueError(f"{camera!r} is not a valid CameraMode")
-        policy: ModePolicy = MODE_POLICIES[camera]
+        policy: ModePolicy = (
+            MODE_POLICIES[camera]
+            if isinstance(camera, CameraMode)
+            else LEGACY_MODE_POLICY
+        )
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
             sink.log_video(event, camera=camera)

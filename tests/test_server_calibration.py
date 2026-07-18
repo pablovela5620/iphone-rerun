@@ -149,6 +149,36 @@ async def test_present_malformed_calibration_matrix_is_rejected_with_reason(
 
 
 @pytest.mark.anyio
+async def test_absent_calibration_matrix_with_parent_is_accepted_as_no_extrinsic(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A device may identify the parent stream without vouching for a matrix."""
+    events: list[CalibrationEvent] = []
+    coordinator._on_calibration = events.append
+    async with live_control(
+        coordinator_stub,
+        camera="rear-dual",
+        stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+        writable=True,
+    ) as call:
+        assert (await call.read()).WhichOneof("msg") == "command"
+        report: calibration_pb2.CalibrationReport = calibration_report(
+            session_id=coordinator.session_id,
+            parent_stream_id=VIDEO_WIDE,
+            parent_from_camera=(),
+        )
+        assert not report.cameras[0].HasField("parent_from_camera")
+        await call.write(control_pb2.NodeMessage(calibration=report))
+        await asyncio.sleep(0.01)
+
+    assert len(events) == 1
+    assert events[0].parent_stream_id == VIDEO_WIDE
+    assert events[0].parent_from_camera == ()
+    assert coordinator.health.calibrations[VIDEO_ULTRAWIDE].parent_from_camera == ()
+
+
+@pytest.mark.anyio
 async def test_dual_lidar_calibration_entry_reaches_health_and_sink(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,

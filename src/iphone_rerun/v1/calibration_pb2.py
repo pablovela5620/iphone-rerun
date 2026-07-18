@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from iphone_rerun.v1 import pose_pb2 as iphone__rerun_dot_v1_dot_pose__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n!iphone_rerun/v1/calibration.proto\x12\x0fiphone_rerun.v1\x1a\x1aiphone_rerun/v1/pose.proto\"\x16\n\x04Mat4\x12\x0e\n\x06values\x18\x01 \x03(\x02\"\xc2\x01\n\x11\x43\x61meraCalibration\x12\x11\n\tstream_id\x18\x01 \x01(\t\x12\x35\n\nintrinsics\x18\x02 \x01(\x0b\x32!.iphone_rerun.v1.CameraIntrinsics\x12\x18\n\x10parent_stream_id\x18\x03 \x01(\t\x12\x31\n\x12parent_from_camera\x18\x04 \x01(\x0b\x32\x15.iphone_rerun.v1.Mat4\x12\x16\n\x0e\x63\x61libration_id\x18\x05 \x01(\r\"\x83\x01\n\x11\x43\x61librationReport\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nsession_id\x18\x02 \x01(\t\x12\x14\n\x0cstream_epoch\x18\x03 \x01(\x04\x12\x33\n\x07\x63\x61meras\x18\x04 \x03(\x0b\x32\".iphone_rerun.v1.CameraCalibrationb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n!iphone_rerun/v1/calibration.proto\x12\x0fiphone_rerun.v1\x1a\x1aiphone_rerun/v1/pose.proto\"\x16\n\x04Mat4\x12\x0e\n\x06values\x18\x01 \x03(\x02\"\xc8\x01\n\x11\x43\x61meraCalibration\x12\x11\n\tstream_id\x18\x01 \x01(\t\x12\x35\n\nintrinsics\x18\x02 \x01(\x0b\x32!.iphone_rerun.v1.CameraIntrinsics\x12\x18\n\x10parent_stream_id\x18\x03 \x01(\t\x12\x31\n\x12parent_from_camera\x18\x06 \x01(\x0b\x32\x15.iphone_rerun.v1.Mat4\x12\x16\n\x0e\x63\x61libration_id\x18\x05 \x01(\rJ\x04\x08\x04\x10\x05\"\x83\x01\n\x11\x43\x61librationReport\x12\x0f\n\x07node_id\x18\x01 \x01(\t\x12\x12\n\nsession_id\x18\x02 \x01(\t\x12\x14\n\x0cstream_epoch\x18\x03 \x01(\x04\x12\x33\n\x07\x63\x61meras\x18\x04 \x03(\x0b\x32\".iphone_rerun.v1.CameraCalibrationb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -35,7 +35,7 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_MAT4']._serialized_start=82
   _globals['_MAT4']._serialized_end=104
   _globals['_CAMERACALIBRATION']._serialized_start=107
-  _globals['_CAMERACALIBRATION']._serialized_end=301
-  _globals['_CALIBRATIONREPORT']._serialized_start=304
-  _globals['_CALIBRATIONREPORT']._serialized_end=435
+  _globals['_CAMERACALIBRATION']._serialized_end=307
+  _globals['_CALIBRATIONREPORT']._serialized_start=310
+  _globals['_CALIBRATIONREPORT']._serialized_end=441
 # @@protoc_insertion_point(module_scope)

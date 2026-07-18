@@ -4,10 +4,8 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from beartype.roar import BeartypeCallHintParamViolation
-import pytest
 import rerun as rr
 
 from iphone_rerun.camera_geometry import BlueprintLayout
@@ -52,6 +50,8 @@ from support import (
 
 def test_dropped_pose_never_delays_or_reroutes_arkit_video() -> None:
     """Every ARKit access unit logs immediately to one mode-stable entity."""
+    logger: VideoLogger
+    recording: FakeRecording
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
@@ -223,10 +223,28 @@ def test_mode_application_id_maps_every_capture_mode() -> None:
     assert _mode_application_id("iphone-rerun", None) == "iphone-rerun"
 
 
-def test_mode_application_id_rejects_unknown_mode() -> None:
-    """An unknown mode cannot silently reuse the base application id."""
-    with pytest.raises((AssertionError, BeartypeCallHintParamViolation)):
-        _mode_application_id("iphone-rerun", cast(CameraMode, "unknown"))
+def test_mode_application_id_preserves_legacy_unknown_mode() -> None:
+    """An unknown legacy mode retains the pre-refactor base application id."""
+    assert _mode_application_id("iphone-rerun", "vendor-camera") == "iphone-rerun"
+
+
+def test_unknown_mode_uses_legacy_video_entity_and_fallback_blueprint() -> None:
+    """Legacy strings retain the unnamed trailing layout without enum aliasing."""
+    encoded: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=0.5
+    )
+    logger, recording = fake_logger()
+
+    logger.log_video(
+        event(encoded[0], epoch=1, timestamp_ns=10_000_000_000),
+        camera="vendor-camera",
+    )
+
+    assert logger._blueprints.layouts_by_node == {
+        "synthetic-cam": BlueprintLayout("vendor-camera", False)
+    }
+    assert len(recording.blueprints) == 1
+    assert recording.logs[-1][0] == "video/synthetic-cam/ultrawide/pinhole/video"
 
 
 def test_rotations_in_same_mode_share_application_id_with_fresh_recording_ids() -> None:

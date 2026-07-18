@@ -152,7 +152,7 @@ nonisolated extension IphoneRerun_V1_Mat4: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension IphoneRerun_V1_CameraCalibration: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CameraCalibration"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}stream_id\0\u{1}intrinsics\0\u{3}parent_stream_id\0\u{3}parent_from_camera\0\u{3}calibration_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}stream_id\0\u{1}intrinsics\0\u{3}parent_stream_id\0\u{4}\u{2}calibration_id\0\u{3}parent_from_camera\0\u{c}\u{4}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -163,8 +163,8 @@ nonisolated extension IphoneRerun_V1_CameraCalibration: SwiftProtobuf.Message, S
       case 1: try { try decoder.decodeSingularStringField(value: &self.streamID) }()
       case 2: try { try decoder.decodeSingularMessageField(value: &self._intrinsics) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.parentStreamID) }()
-      case 4: try { try decoder.decodeSingularMessageField(value: &self._parentFromCamera) }()
       case 5: try { try decoder.decodeSingularUInt32Field(value: &self.calibrationID) }()
+      case 6: try { try decoder.decodeSingularMessageField(value: &self._parentFromCamera) }()
       default: break
       }
     }
@@ -184,12 +184,12 @@ nonisolated extension IphoneRerun_V1_CameraCalibration: SwiftProtobuf.Message, S
     if !self.parentStreamID.isEmpty {
       try visitor.visitSingularStringField(value: self.parentStreamID, fieldNumber: 3)
     }
-    try { if let v = self._parentFromCamera {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
-    } }()
     if self.calibrationID != 0 {
       try visitor.visitSingularUInt32Field(value: self.calibrationID, fieldNumber: 5)
     }
+    try { if let v = self._parentFromCamera {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 

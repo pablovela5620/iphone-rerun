@@ -61,10 +61,12 @@ message DeviceAttitude {
 // by (node_id, stream_epoch, capture_id), never arrival order or wall time.
 // "pose/motion" carries `attitude` with a pose-stream-local capture id.
 message PoseSample {
+  reserved 2, 3;
+  reserved "pose", "intrinsics";
   SampleIdentity identity = 1;
   oneof pose {
-    WorldPose world = 2;
-    DeviceAttitude attitude = 3;
+    WorldPose world = 4;
+    DeviceAttitude attitude = 5;
   }
 }
 

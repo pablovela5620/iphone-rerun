@@ -6,8 +6,6 @@ depth/confidence column, IMU plots in a narrow bottom row with
 cursor-centered axes, side panels collapsed.
 """
 
-from typing import assert_never
-
 import rerun as rr
 import rerun.blueprint as rrb
 
@@ -35,7 +33,7 @@ def _imu_axis() -> rrb.archetypes.TimeAxis:
 
 
 def _camera_views(
-    node_id: str, camera: CameraMode, *, has_depth: bool
+    node_id: str, camera: CameraMode | str, *, has_depth: bool
 ) -> rrb.ContainerLike:
     """Camera-mode-specific top row: world + posed views, or flat 2D views."""
     match camera:
@@ -83,12 +81,20 @@ def _camera_views(
                 ),
                 column_shares=[2.6, 1.0],
             )
-        case _ as unreachable:
-            assert_never(unreachable)
+        case _:
+            # Historical camera strings used the unnamed trailing fallback.
+            return rrb.Horizontal(
+                rrb.Spatial2DView(name="camera", origin=dual_camera_entity(node_id, "ultrawide")),
+                rrb.Vertical(
+                    rrb.Spatial2DView(name="depth (synthetic)", origin=f"depth/{node_id}"),
+                    rrb.Spatial2DView(name="confidence (synthetic)", origin=f"confidence/{node_id}"),
+                ),
+                column_shares=[2.6, 1.0],
+            )
 
 
 def make_node_blueprint(
-    node_id: str, camera: CameraMode, *, has_depth: bool = False
+    node_id: str, camera: CameraMode | str, *, has_depth: bool = False
 ) -> rrb.Blueprint:
     """Build the camera-over-IMU layout for one node's streams."""
     return rrb.Blueprint(

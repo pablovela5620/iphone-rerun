@@ -23,6 +23,7 @@ message Mat4 {
 
 // Calibration for one camera-bearing stream, valid for one stream epoch.
 message CameraCalibration {
+  reserved 4;
   // The stream this calibration describes, e.g. "video/wide" or "depth/lidar".
   string stream_id = 1;
   // Pinhole intrinsics at the declared reference dimensions. For depth/lidar,
@@ -36,7 +37,7 @@ message CameraCalibration {
   // the parent camera's frame, translation in meters. Absent when
   // parent_stream_id is empty or the device does not vouch for one. When
   // present, values must contain exactly 16 floats.
-  Mat4 parent_from_camera = 4;
+  Mat4 parent_from_camera = 6;
   // Bumps when calibration is re-derived within a session.
   uint32 calibration_id = 5;
 }

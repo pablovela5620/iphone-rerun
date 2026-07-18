@@ -361,7 +361,7 @@ nonisolated extension IphoneRerun_V1_DeviceAttitude: SwiftProtobuf.Message, Swif
 
 nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".PoseSample"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}identity\0\u{1}world\0\u{1}attitude\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}identity\0\u{2}\u{3}world\0\u{1}attitude\0\u{b}pose\0\u{b}intrinsics\0\u{c}\u{2}\u{1}\u{c}\u{3}\u{1}")
 
   fileprivate class _StorageClass {
     var _identity: IphoneRerun_V1_SampleIdentity? = nil
@@ -397,7 +397,7 @@ nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftPro
         // enabled. https://github.com/apple/swift-protobuf/issues/1034
         switch fieldNumber {
         case 1: try { try decoder.decodeSingularMessageField(value: &_storage._identity) }()
-        case 2: try {
+        case 4: try {
           var v: IphoneRerun_V1_WorldPose?
           var hadOneofValue = false
           if let current = _storage._pose {
@@ -410,7 +410,7 @@ nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftPro
             _storage._pose = .world(v)
           }
         }()
-        case 3: try {
+        case 5: try {
           var v: IphoneRerun_V1_DeviceAttitude?
           var hadOneofValue = false
           if let current = _storage._pose {
@@ -441,11 +441,11 @@ nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftPro
       switch _storage._pose {
       case .world?: try {
         guard case .world(let v)? = _storage._pose else { preconditionFailure() }
-        try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
       }()
       case .attitude?: try {
         guard case .attitude(let v)? = _storage._pose else { preconditionFailure() }
-        try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
       }()
       case nil: break
       }

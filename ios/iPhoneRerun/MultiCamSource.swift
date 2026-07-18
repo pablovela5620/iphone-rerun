@@ -163,7 +163,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var encoders: [CameraKind: H264Encoder] = [:]
     private var intrinsics: [CameraKind: FirstFrameIntrinsics] = [:]
     private var depthIntrinsics: FirstFrameIntrinsics?
-    private var ultraWideParentFromCamera: [Float] = []
+    private var ultraWideParentFromCamera: [Float]?
     private var capturedCount = 0
     private var encodedCount = 0
     private var generation: UInt64 = 0
@@ -319,7 +319,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func intrinsicsSnapshot() async -> (
-        FirstFrameIntrinsics?, FirstFrameIntrinsics?, FirstFrameIntrinsics?, [Float]
+        FirstFrameIntrinsics?, FirstFrameIntrinsics?, FirstFrameIntrinsics?, [Float]?
     ) {
         await withCheckedContinuation { continuation in
             queue.async {
@@ -337,27 +337,32 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         wide: FirstFrameIntrinsics,
         ultraWide: FirstFrameIntrinsics,
         depth: FirstFrameIntrinsics?,
-        extrinsic: [Float]
+        extrinsic: [Float]?
     ) -> [IphoneRerun_V1_CameraCalibration] {
         let revision = calibrationRevision.withLock { value in
             precondition(value < UInt32.max, "calibration revision exhausted")
             value += 1
             return value
         }
-        var wideCalibration = IphoneRerun_V1_CameraCalibration()
-        wideCalibration.streamID = NodeRuntimeStream.videoWide
-        wideCalibration.intrinsics = wide.proto
-        wideCalibration.calibrationID = revision
-
-        var ultraWideCalibration = IphoneRerun_V1_CameraCalibration()
-        ultraWideCalibration.streamID = NodeRuntimeStream.videoUltraWide
-        ultraWideCalibration.intrinsics = ultraWide.proto
-        ultraWideCalibration.parentStreamID = NodeRuntimeStream.videoWide
-        precondition(extrinsic.count == 16, "factory extrinsic must be a complete Mat4")
-        var parentFromCamera = IphoneRerun_V1_Mat4()
-        parentFromCamera.values = extrinsic
-        ultraWideCalibration.parentFromCamera = parentFromCamera
-        ultraWideCalibration.calibrationID = revision
+        let wideCalibration = CameraCalibrationWire.make(
+            streamID: NodeRuntimeStream.videoWide,
+            intrinsics: wide.proto,
+            parentStreamID: "",
+            parentFromCamera: nil,
+            calibrationID: revision
+        )
+        if let extrinsic, extrinsic.count != 16 {
+            appLog.error(
+                "multicam: omitting factory extrinsic with invalid count \(extrinsic.count)"
+            )
+        }
+        let ultraWideCalibration = CameraCalibrationWire.make(
+            streamID: NodeRuntimeStream.videoUltraWide,
+            intrinsics: ultraWide.proto,
+            parentStreamID: NodeRuntimeStream.videoWide,
+            parentFromCamera: extrinsic,
+            calibrationID: revision
+        )
         var calibrations = [wideCalibration, ultraWideCalibration]
         if let depth {
             var depthCalibration = IphoneRerun_V1_CameraCalibration()
@@ -376,7 +381,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         encodedCount = 0
         intrinsics.removeAll()
         depthIntrinsics = nil
-        ultraWideParentFromCamera = factoryExtrinsic ?? []
+        ultraWideParentFromCamera = factoryExtrinsic
         lidarInput = nil
 
         guard let ultraWide = AVCaptureDevice.default(

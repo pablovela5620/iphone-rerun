@@ -61,8 +61,7 @@ def test_dual_calibration_revision_is_monotonic_and_shared_by_rig() -> None:
     source: str = Path("ios/iPhoneRerun/MultiCamSource.swift").read_text()
     assert "private let calibrationRevision = Mutex<UInt32>(0)" in source
     assert "value += 1" in source
-    assert "wideCalibration.calibrationID = revision" in source
-    assert "ultraWideCalibration.calibrationID = revision" in source
+    assert source.count("calibrationID: revision") == 2
 
 
 def test_dual_encoded_callback_does_not_spawn_one_main_actor_task_per_frame() -> None:

@@ -37,7 +37,10 @@ from iphone_rerun.streams import (
 TRAJECTORY_CAPACITY: Final[int] = 2000
 
 
-def _mode_application_id(application_id: str, camera_mode: CameraMode | None) -> str:
+def _mode_application_id(
+    application_id: str,
+    camera_mode: CameraMode | str | None,
+) -> str:
     """Return the stable viewer application identifier for a capture mode."""
     match camera_mode:
         case CameraMode.ARKIT:
@@ -46,8 +49,8 @@ def _mode_application_id(application_id: str, camera_mode: CameraMode | None) ->
             return f"{application_id}-dual"
         case CameraMode.ULTRAWIDE | None:
             return application_id
-        case _ as unreachable:
-            assert_never(unreachable)
+        case _:
+            return application_id
 
 
 @runtime_checkable
@@ -89,7 +92,7 @@ class BlueprintSender:
     def send(
         self,
         node_id: str,
-        camera: CameraMode,
+        camera: CameraMode | str,
         *,
         has_depth: bool | None = None,
         force: bool = False,
@@ -168,7 +171,10 @@ class VideoLogger:
         with self._lock:
             return self._recording_id
 
-    def rotate_recording(self, camera_mode: CameraMode | None = None) -> str:
+    def rotate_recording(
+        self,
+        camera_mode: CameraMode | str | None = None,
+    ) -> str:
         """Start a fresh viewer recording while preserving unread old bytes."""
         with self._lock:
             old_tail: bytes | None = self.stream.read(flush_timeout_sec=2.0)  # type: ignore[call-arg]
@@ -206,7 +212,12 @@ class VideoLogger:
         """Log one H.264 access unit in fallback ultrawide mode."""
         self.log_video(sample, camera=CameraMode.ULTRAWIDE)
 
-    def log_video(self, sample: VideoSampleEvent, *, camera: CameraMode) -> None:
+    def log_video(
+        self,
+        sample: VideoSampleEvent,
+        *,
+        camera: CameraMode | str,
+    ) -> None:
         """Log one video sample immediately to its node-and-mode entity."""
         stream_camera: str = sample.stream_id.removeprefix("video/")
         match camera:
@@ -214,8 +225,8 @@ class VideoLogger:
                 entity_path: str = f"{arkit_pinhole_entity(sample.node_id)}/video"
             case CameraMode.DUAL | CameraMode.ULTRAWIDE:
                 entity_path = dual_video_entity(sample.node_id, stream_camera)
-            case _ as unreachable:
-                assert_never(unreachable)
+            case _:
+                entity_path = dual_video_entity(sample.node_id, stream_camera)
         with self._lock:
             relative_seconds: float = self._set_time(sample)
             self._dual.log_video_calibration(sample)
@@ -327,7 +338,11 @@ class VideoLogger:
         self.recording.set_time("video", duration=relative_seconds)
         return relative_seconds
 
-    def _record_mode(self, sample: VideoSampleEvent | PoseSampleEvent, camera: CameraMode) -> None:
+    def _record_mode(
+        self,
+        sample: VideoSampleEvent | PoseSampleEvent,
+        camera: CameraMode | str,
+    ) -> None:
         """Track node mode and discard snapshots invalidated by transitions."""
         previous: NodeMode | None = self._mode_by_node.get(sample.node_id)
         match camera:
@@ -339,8 +354,10 @@ class VideoLogger:
                 self._dual.clear_motion_replay(sample.node_id)
                 if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
                     self._arkit.clear_replay(sample.node_id)
-            case _ as unreachable:
-                assert_never(unreachable)
+            case _:
+                self._dual.clear_motion_replay(sample.node_id)
+                if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
+                    self._arkit.clear_replay(sample.node_id)
         self._mode_by_node[sample.node_id] = NodeMode(sample.session_id, sample.stream_epoch, camera)
         self._blueprints.send(sample.node_id, camera)
 

@@ -11,6 +11,7 @@ import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
+from iphone_rerun.app import CoordinatorRuntime
 from iphone_rerun.node_health import StreamHealth
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
 from iphone_rerun.server import CoordinatorServer
@@ -47,12 +48,14 @@ from iphone_rerun.v1 import (
     video_pb2,
 )
 from support import (
+    FakeVideoLogger,
     PeerContext,
     calibration_report,
     live_control,
     pose_sample,
     sample_identity,
     video_sample,
+    make_runtime,
 )
 
 
@@ -452,11 +455,59 @@ async def test_unknown_camera_fallback_allows_only_advertised_video_and_imu(
             unit_scale=0.001, data=b"\x01\x00",
         )
 
-    async with live_control(coordinator_stub, camera="rear-ultra-wide"):
+    async with live_control(coordinator_stub, camera="vendor-camera"):
         pose: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(pose_samples())
         depth: depth_pb2.DepthStreamSummary = await coordinator_stub.StreamDepth(depth_samples())
     assert pose.received_count == 0
     assert depth.received_count == 0
+
+
+@pytest.mark.anyio
+async def test_unknown_camera_auto_start_admits_and_logs_advertised_video(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A legacy camera string starts capture and reaches live video logging."""
+
+    class LegacyCameraLogger(FakeVideoLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rotation_cameras: list[CameraMode | str] = []
+
+        def rotate_recording(self, camera: CameraMode | str) -> str:
+            self.rotation_cameras.append(camera)
+            self.recording_id = "legacy-recording"
+            return self.recording_id
+
+    logger: LegacyCameraLogger = LegacyCameraLogger()
+    runtime: CoordinatorRuntime = make_runtime(logger=logger, server=coordinator)
+    coordinator._on_capture_start = runtime._rotate_recording
+    coordinator._on_sample = runtime._on_video
+
+    async with live_control(
+        coordinator_stub,
+        camera="vendor-camera",
+        video_stream_id="video/vendor-camera",
+    ) as control:
+        command: control_pb2.CoordinatorMessage = await control.read()
+        assert command.command.type == control_pb2.COMMAND_TYPE_START
+
+        async def samples() -> AsyncIterator[video_pb2.VideoSample]:
+            yield video_sample(
+                coordinator.session_id,
+                stream_id="video/vendor-camera",
+            )
+
+        summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
+
+    envelope = runtime._logging_queue.get(timeout=0.0)
+    assert envelope is not None
+    runtime._log_event(envelope)
+
+    assert summary.received_count == 1
+    assert logger.rotation_cameras == ["vendor-camera"]
+    assert logger.video_cameras == ["vendor-camera"]
+    assert runtime._logging_failed_events == 0
 
 
 @pytest.mark.anyio

@@ -41,7 +41,7 @@ class NodeMode:
     """Capture session containing the mode."""
     stream_epoch: int
     """Epoch within the capture session."""
-    camera: CameraMode
+    camera: CameraMode | str
     """Active camera mode."""
 
     def matches_run(self, session_id: str, stream_epoch: int) -> bool:
@@ -53,7 +53,7 @@ class NodeMode:
 class BlueprintLayout:
     """Viewer layout already sent for one node."""
 
-    camera: CameraMode
+    camera: CameraMode | str
     """Camera mode represented by the layout."""
     has_depth: bool
     """Whether the layout includes a depth pane."""

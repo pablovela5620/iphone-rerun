@@ -37,6 +37,7 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
 /// transfer.
 /// Version 5 added per-camera calibration reporting and simultaneous
 /// dual-camera (wide + ultra-wide) video streams.
+/// Version 6 added NTP-style time synchronization over Control (TimePing/TimePong) and multi-node sessions.
 public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
@@ -45,6 +46,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
   case protocolVersion3 // = 3
   case protocolVersion4 // = 4
   case protocolVersion5 // = 5
+  case protocolVersion6 // = 6
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -59,6 +61,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case 3: self = .protocolVersion3
     case 4: self = .protocolVersion4
     case 5: self = .protocolVersion5
+    case 6: self = .protocolVersion6
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -71,6 +74,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case .protocolVersion3: return 3
     case .protocolVersion4: return 4
     case .protocolVersion5: return 5
+    case .protocolVersion6: return 6
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -83,6 +87,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     .protocolVersion3,
     .protocolVersion4,
     .protocolVersion5,
+    .protocolVersion6,
   ]
 
 }
@@ -422,6 +427,42 @@ public nonisolated struct IphoneRerun_V1_ConfigureAck: Sendable {
   fileprivate var _applied: IphoneRerun_V1_AppliedConfiguration? = nil
 }
 
+/// Coordinator timestamp for one NTP-style time synchronization exchange.
+public nonisolated struct IphoneRerun_V1_TimePing: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var pingID: String = String()
+
+  public var coordinatorSendNs: Int64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Node timestamps for one NTP-style time synchronization exchange. The node
+/// timestamps use the node's sample clock domain (the same clock as sample
+/// source timestamps).
+public nonisolated struct IphoneRerun_V1_TimePong: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var pingID: String = String()
+
+  public var coordinatorSendNs: Int64 = 0
+
+  public var nodeReceiveNs: Int64 = 0
+
+  public var nodeSendNs: Int64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct IphoneRerun_V1_NodeMessage: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -469,6 +510,14 @@ public nonisolated struct IphoneRerun_V1_NodeMessage: Sendable {
     set {msg = .calibration(newValue)}
   }
 
+  public var timePong: IphoneRerun_V1_TimePong {
+    get {
+      if case .timePong(let v)? = msg {return v}
+      return IphoneRerun_V1_TimePong()
+    }
+    set {msg = .timePong(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Msg: Equatable, Sendable {
@@ -477,6 +526,7 @@ public nonisolated struct IphoneRerun_V1_NodeMessage: Sendable {
     case status(IphoneRerun_V1_NodeStatus)
     case configureAck(IphoneRerun_V1_ConfigureAck)
     case calibration(IphoneRerun_V1_CalibrationReport)
+    case timePong(IphoneRerun_V1_TimePong)
 
   }
 
@@ -514,12 +564,21 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
     set {msg = .configure(newValue)}
   }
 
+  public var timePing: IphoneRerun_V1_TimePing {
+    get {
+      if case .timePing(let v)? = msg {return v}
+      return IphoneRerun_V1_TimePing()
+    }
+    set {msg = .timePing(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Msg: Equatable, Sendable {
     case welcome(IphoneRerun_V1_Welcome)
     case command(IphoneRerun_V1_Command)
     case configure(IphoneRerun_V1_Configure)
+    case timePing(IphoneRerun_V1_TimePing)
 
   }
 
@@ -531,7 +590,7 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
 nonisolated extension IphoneRerun_V1_ProtocolVersion: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0\u{1}PROTOCOL_VERSION_4\0\u{1}PROTOCOL_VERSION_5\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0\u{1}PROTOCOL_VERSION_4\0\u{1}PROTOCOL_VERSION_5\0\u{1}PROTOCOL_VERSION_6\0")
 }
 
 nonisolated extension IphoneRerun_V1_NodeState: SwiftProtobuf._ProtoNameProviding {
@@ -923,9 +982,89 @@ nonisolated extension IphoneRerun_V1_ConfigureAck: SwiftProtobuf.Message, SwiftP
   }
 }
 
+nonisolated extension IphoneRerun_V1_TimePing: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".TimePing"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}ping_id\0\u{3}coordinator_send_ns\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.pingID) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.coordinatorSendNs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.pingID.isEmpty {
+      try visitor.visitSingularStringField(value: self.pingID, fieldNumber: 1)
+    }
+    if self.coordinatorSendNs != 0 {
+      try visitor.visitSingularInt64Field(value: self.coordinatorSendNs, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: IphoneRerun_V1_TimePing, rhs: IphoneRerun_V1_TimePing) -> Bool {
+    if lhs.pingID != rhs.pingID {return false}
+    if lhs.coordinatorSendNs != rhs.coordinatorSendNs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension IphoneRerun_V1_TimePong: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".TimePong"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}ping_id\0\u{3}coordinator_send_ns\0\u{3}node_receive_ns\0\u{3}node_send_ns\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.pingID) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.coordinatorSendNs) }()
+      case 3: try { try decoder.decodeSingularInt64Field(value: &self.nodeReceiveNs) }()
+      case 4: try { try decoder.decodeSingularInt64Field(value: &self.nodeSendNs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.pingID.isEmpty {
+      try visitor.visitSingularStringField(value: self.pingID, fieldNumber: 1)
+    }
+    if self.coordinatorSendNs != 0 {
+      try visitor.visitSingularInt64Field(value: self.coordinatorSendNs, fieldNumber: 2)
+    }
+    if self.nodeReceiveNs != 0 {
+      try visitor.visitSingularInt64Field(value: self.nodeReceiveNs, fieldNumber: 3)
+    }
+    if self.nodeSendNs != 0 {
+      try visitor.visitSingularInt64Field(value: self.nodeSendNs, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: IphoneRerun_V1_TimePong, rhs: IphoneRerun_V1_TimePong) -> Bool {
+    if lhs.pingID != rhs.pingID {return false}
+    if lhs.coordinatorSendNs != rhs.coordinatorSendNs {return false}
+    if lhs.nodeReceiveNs != rhs.nodeReceiveNs {return false}
+    if lhs.nodeSendNs != rhs.nodeSendNs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NodeMessage"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}hello\0\u{1}ack\0\u{1}status\0\u{3}configure_ack\0\u{1}calibration\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}hello\0\u{1}ack\0\u{1}status\0\u{3}configure_ack\0\u{1}calibration\0\u{3}time_pong\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -998,6 +1137,19 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
           self.msg = .calibration(v)
         }
       }()
+      case 6: try {
+        var v: IphoneRerun_V1_TimePong?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .timePong(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .timePong(v)
+        }
+      }()
       default: break
       }
     }
@@ -1029,6 +1181,10 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
       guard case .calibration(let v)? = self.msg else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
     }()
+    case .timePong?: try {
+      guard case .timePong(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    }()
     case nil: break
     }
     try unknownFields.traverse(visitor: &visitor)
@@ -1043,7 +1199,7 @@ nonisolated extension IphoneRerun_V1_NodeMessage: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension IphoneRerun_V1_CoordinatorMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CoordinatorMessage"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}welcome\0\u{1}command\0\u{1}configure\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}welcome\0\u{1}command\0\u{1}configure\0\u{3}time_ping\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1090,6 +1246,19 @@ nonisolated extension IphoneRerun_V1_CoordinatorMessage: SwiftProtobuf.Message, 
           self.msg = .configure(v)
         }
       }()
+      case 4: try {
+        var v: IphoneRerun_V1_TimePing?
+        var hadOneofValue = false
+        if let current = self.msg {
+          hadOneofValue = true
+          if case .timePing(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.msg = .timePing(v)
+        }
+      }()
       default: break
       }
     }
@@ -1112,6 +1281,10 @@ nonisolated extension IphoneRerun_V1_CoordinatorMessage: SwiftProtobuf.Message, 
     case .configure?: try {
       guard case .configure(let v)? = self.msg else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    }()
+    case .timePing?: try {
+      guard case .timePing(let v)? = self.msg else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
     }()
     case nil: break
     }

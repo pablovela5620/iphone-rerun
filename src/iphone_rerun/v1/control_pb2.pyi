@@ -17,6 +17,7 @@ class ProtocolVersion(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PROTOCOL_VERSION_3: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_4: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_5: _ClassVar[ProtocolVersion]
+    PROTOCOL_VERSION_6: _ClassVar[ProtocolVersion]
 
 class NodeState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -36,6 +37,7 @@ PROTOCOL_VERSION_2: ProtocolVersion
 PROTOCOL_VERSION_3: ProtocolVersion
 PROTOCOL_VERSION_4: ProtocolVersion
 PROTOCOL_VERSION_5: ProtocolVersion
+PROTOCOL_VERSION_6: ProtocolVersion
 NODE_STATE_UNSPECIFIED: NodeState
 NODE_STATE_READY: NodeState
 NODE_STATE_STREAMING: NodeState
@@ -142,26 +144,50 @@ class ConfigureAck(_message.Message):
     applied: _capability_pb2.AppliedConfiguration
     def __init__(self, command_id: _Optional[str] = ..., applied: _Optional[_Union[_capability_pb2.AppliedConfiguration, _Mapping]] = ...) -> None: ...
 
+class TimePing(_message.Message):
+    __slots__ = ("ping_id", "coordinator_send_ns")
+    PING_ID_FIELD_NUMBER: _ClassVar[int]
+    COORDINATOR_SEND_NS_FIELD_NUMBER: _ClassVar[int]
+    ping_id: str
+    coordinator_send_ns: int
+    def __init__(self, ping_id: _Optional[str] = ..., coordinator_send_ns: _Optional[int] = ...) -> None: ...
+
+class TimePong(_message.Message):
+    __slots__ = ("ping_id", "coordinator_send_ns", "node_receive_ns", "node_send_ns")
+    PING_ID_FIELD_NUMBER: _ClassVar[int]
+    COORDINATOR_SEND_NS_FIELD_NUMBER: _ClassVar[int]
+    NODE_RECEIVE_NS_FIELD_NUMBER: _ClassVar[int]
+    NODE_SEND_NS_FIELD_NUMBER: _ClassVar[int]
+    ping_id: str
+    coordinator_send_ns: int
+    node_receive_ns: int
+    node_send_ns: int
+    def __init__(self, ping_id: _Optional[str] = ..., coordinator_send_ns: _Optional[int] = ..., node_receive_ns: _Optional[int] = ..., node_send_ns: _Optional[int] = ...) -> None: ...
+
 class NodeMessage(_message.Message):
-    __slots__ = ("hello", "ack", "status", "configure_ack", "calibration")
+    __slots__ = ("hello", "ack", "status", "configure_ack", "calibration", "time_pong")
     HELLO_FIELD_NUMBER: _ClassVar[int]
     ACK_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
     CONFIGURE_ACK_FIELD_NUMBER: _ClassVar[int]
     CALIBRATION_FIELD_NUMBER: _ClassVar[int]
+    TIME_PONG_FIELD_NUMBER: _ClassVar[int]
     hello: NodeHello
     ack: CommandAck
     status: NodeStatus
     configure_ack: ConfigureAck
     calibration: _calibration_pb2.CalibrationReport
-    def __init__(self, hello: _Optional[_Union[NodeHello, _Mapping]] = ..., ack: _Optional[_Union[CommandAck, _Mapping]] = ..., status: _Optional[_Union[NodeStatus, _Mapping]] = ..., configure_ack: _Optional[_Union[ConfigureAck, _Mapping]] = ..., calibration: _Optional[_Union[_calibration_pb2.CalibrationReport, _Mapping]] = ...) -> None: ...
+    time_pong: TimePong
+    def __init__(self, hello: _Optional[_Union[NodeHello, _Mapping]] = ..., ack: _Optional[_Union[CommandAck, _Mapping]] = ..., status: _Optional[_Union[NodeStatus, _Mapping]] = ..., configure_ack: _Optional[_Union[ConfigureAck, _Mapping]] = ..., calibration: _Optional[_Union[_calibration_pb2.CalibrationReport, _Mapping]] = ..., time_pong: _Optional[_Union[TimePong, _Mapping]] = ...) -> None: ...
 
 class CoordinatorMessage(_message.Message):
-    __slots__ = ("welcome", "command", "configure")
+    __slots__ = ("welcome", "command", "configure", "time_ping")
     WELCOME_FIELD_NUMBER: _ClassVar[int]
     COMMAND_FIELD_NUMBER: _ClassVar[int]
     CONFIGURE_FIELD_NUMBER: _ClassVar[int]
+    TIME_PING_FIELD_NUMBER: _ClassVar[int]
     welcome: Welcome
     command: Command
     configure: Configure
-    def __init__(self, welcome: _Optional[_Union[Welcome, _Mapping]] = ..., command: _Optional[_Union[Command, _Mapping]] = ..., configure: _Optional[_Union[Configure, _Mapping]] = ...) -> None: ...
+    time_ping: TimePing
+    def __init__(self, welcome: _Optional[_Union[Welcome, _Mapping]] = ..., command: _Optional[_Union[Command, _Mapping]] = ..., configure: _Optional[_Union[Configure, _Mapping]] = ..., time_ping: _Optional[_Union[TimePing, _Mapping]] = ...) -> None: ...

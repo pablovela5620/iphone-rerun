@@ -1,4 +1,4 @@
-"""Async gRPC coordinator for the V4 sensor protocol."""
+"""Async gRPC coordinator for the V6 sensor protocol."""
 
 import asyncio
 import time
@@ -105,7 +105,7 @@ def _rolling_rate(times: deque[float]) -> float:
 
 
 class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
-    """V4 coordinator service and its process-lifetime session state."""
+    """V6 coordinator service and its process-lifetime session state."""
 
     def __init__(
         self,
@@ -166,6 +166,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._control_peer: str | None = None
         self._pending_commands: dict[str, set[str]] = {}
         self._pending_configurations: dict[str, set[str]] = {}
+        self._time_pongs: deque[tuple[str, int, int, int, int]] = deque(maxlen=256)
         self._sample_times: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
         self._stream_sample_times: dict[tuple[str, str], deque[float]] = {}
         self._capture_to_send_ms: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
@@ -322,6 +323,28 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         command_queue.put_nowait(control_pb2.CoordinatorMessage(configure=configure))
         return command_id
 
+    async def send_time_ping(self) -> str:
+        """Queue one NTP-style time ping for the connected node.
+
+        Returns:
+            Unique ping identifier echoed by the node.
+
+        Raises:
+            RuntimeError: If no node has a live Control stream.
+        """
+        command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] | None = self._command_queue
+        if command_queue is None or self._connection_token is None:
+            raise RuntimeError("no node is connected")
+        ping_id: str = uuid4().hex
+        coordinator_send_ns: int = time.monotonic_ns()
+        command_queue.put_nowait(control_pb2.CoordinatorMessage(
+            time_ping=control_pb2.TimePing(
+                ping_id=ping_id,
+                coordinator_send_ns=coordinator_send_ns,
+            )
+        ))
+        return ping_id
+
     async def _send_command(self, command_type: int) -> str:
         """Queue a command for the current Control RPC.
 
@@ -415,10 +438,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
             return
         hello: control_pb2.NodeHello = first_message.hello
-        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_5:
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_6:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_5}",
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_6}",
             )
             return
 
@@ -432,6 +455,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._command_queue = command_queue
         self._pending_commands[connection_token] = pending_commands
         self._pending_configurations[connection_token] = pending_configurations
+        self._time_pongs = deque(maxlen=256)
         self._admission.reset_node_timestamps(hello.node_id)
         camera: CameraMode | str = camera_mode_from_wire(hello.camera)
         with self._health_lock:
@@ -467,7 +491,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_6,
                     session_id=self.session_id,
                 )
             )
@@ -517,6 +541,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     ) -> None:
         """Consume acknowledgements and status updates for one Control RPC."""
         async for message in request_iterator:
+            coordinator_receive_ns: int = time.monotonic_ns()
             if self._connection_token != connection_token:
                 return
             message_type: str | None = message.WhichOneof("msg")
@@ -536,6 +561,15 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     self._apply_configuration(configure_ack.applied)
             elif message_type == "calibration":
                 self._apply_calibration(message.calibration)
+            elif message_type == "time_pong":
+                pong: control_pb2.TimePong = message.time_pong
+                self._time_pongs.append((
+                    pong.ping_id,
+                    pong.coordinator_send_ns,
+                    pong.node_receive_ns,
+                    pong.node_send_ns,
+                    coordinator_receive_ns,
+                ))
 
     def _apply_calibration(self, report: calibration_pb2.CalibrationReport) -> None:
         """Validate and publish one epoch-scoped camera-rig report."""

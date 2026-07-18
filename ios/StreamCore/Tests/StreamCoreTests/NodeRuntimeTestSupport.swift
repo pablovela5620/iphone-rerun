@@ -73,7 +73,7 @@ actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
 
     init(
         sessionID: String = "session-1",
-        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion5,
+        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion6,
         failVideoRPC: Bool = false,
         failPoseRPC: Bool = false,
         blockVideoRPC: Bool = false,
@@ -113,6 +113,15 @@ actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
         commandContinuation.yield(message)
     }
 
+    nonisolated func timePing(id: String, coordinatorSendNs: Int64) {
+        var ping = IphoneRerun_V1_TimePing()
+        ping.pingID = id
+        ping.coordinatorSendNs = coordinatorSendNs
+        var message = IphoneRerun_V1_CoordinatorMessage()
+        message.timePing = ping
+        commandContinuation.yield(message)
+    }
+
     nonisolated func endControl() {
         commandContinuation.finish()
     }
@@ -143,7 +152,7 @@ actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
         }
         try await eventually("hello received") { await self.hellos() > 0 }
 
-        guard protocolVersion == .protocolVersion5 else {
+        guard protocolVersion == .protocolVersion6 else {
             reader.cancel()
             throw RPCError(code: .failedPrecondition, message: "protocol version mismatch")
         }

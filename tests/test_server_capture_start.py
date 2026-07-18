@@ -66,7 +66,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -83,7 +83,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
-    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_5
+    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_6
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.node_id == "phone-1"
@@ -102,7 +102,7 @@ async def test_control_handshake_does_not_start_capture_by_default() -> None:
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
             )
         )
@@ -137,7 +137,7 @@ async def test_start_capture_fires_capture_start_callback_once_per_command() -> 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
                 camera="rear-dual",
             )
@@ -251,7 +251,7 @@ async def test_failed_auto_start_preparation_does_not_enqueue_command() -> None:
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(hello=control_pb2.NodeHello(
-            protocol_version=control_pb2.PROTOCOL_VERSION_5,
+            protocol_version=control_pb2.PROTOCOL_VERSION_6,
             node_id="phone-1",
             camera="rear-dual",
         ))

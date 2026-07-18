@@ -417,7 +417,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let pair = AsyncStream<IphoneRerun_V1_NodeMessage>.makeStream()
         controlContinuation = pair.continuation
         var hello = IphoneRerun_V1_NodeHello()
-        hello.protocolVersion = .protocolVersion5
+        hello.protocolVersion = .protocolVersion6
         hello.nodeID = identity.nodeID
         hello.model = identity.model
         hello.camera = identity.camera
@@ -465,9 +465,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         switch message.msg {
         case .welcome(let welcome):
             guard !welcomed else { return }
-            guard welcome.protocolVersion == .protocolVersion5 else {
+            guard welcome.protocolVersion == .protocolVersion6 else {
                 throw NodeRuntimeError.versionMismatch(
-                    "protocol version mismatch: node=4 coordinator=\(welcome.protocolVersion.rawValue)"
+                    "protocol version mismatch: node=6 coordinator=\(welcome.protocolVersion.rawValue)"
                 )
             }
             welcomed = true
@@ -482,6 +482,17 @@ public actor NodeRuntime<Transport: ClientTransport> {
         case .configure(let configure):
             guard welcomed else { throw NodeRuntimeError.expectedWelcome }
             await apply(configure: configure)
+        case .timePing(let ping):
+            let nodeReceiveNs = NodeClock.nowNanoseconds()
+            guard welcomed else { throw NodeRuntimeError.expectedWelcome }
+            var pong = IphoneRerun_V1_TimePong()
+            pong.pingID = ping.pingID
+            pong.coordinatorSendNs = ping.coordinatorSendNs
+            pong.nodeReceiveNs = nodeReceiveNs
+            pong.nodeSendNs = NodeClock.nowNanoseconds()
+            var pongMessage = IphoneRerun_V1_NodeMessage()
+            pongMessage.timePong = pong
+            controlContinuation?.yield(pongMessage)
         case nil:
             break
         }

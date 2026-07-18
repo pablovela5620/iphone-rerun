@@ -187,7 +187,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_6,
                     node_id=node_id,
                 )
             )
@@ -265,7 +265,7 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id=node_id,
             )
         )
@@ -302,7 +302,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
             )
         )
@@ -325,15 +325,61 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
-            hello=control_pb2.NodeHello(protocol_version=99, node_id="phone-1")
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                node_id="phone-1",
+            )
         )
 
     call = coordinator_stub.Control(messages())
     with pytest.raises(grpc.aio.AioRpcError) as raised:
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert "99" in raised.value.details()
     assert str(control_pb2.PROTOCOL_VERSION_5) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_6) in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_time_ping_and_pong_are_recorded(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A sent ping and its returned node timestamps form one raw NTP sample."""
+    async with live_control(coordinator_stub, writable=True) as call:
+        start_message: control_pb2.CoordinatorMessage = await call.read()
+        assert start_message.WhichOneof("msg") == "command"
+        before_send_ns: int = time.monotonic_ns()
+        ping_id: str = await coordinator.send_time_ping()
+        ping_message: control_pb2.CoordinatorMessage = await call.read()
+        after_send_ns: int = time.monotonic_ns()
+
+        assert ping_message.WhichOneof("msg") == "time_ping"
+        assert ping_message.time_ping.ping_id == ping_id
+        assert before_send_ns <= ping_message.time_ping.coordinator_send_ns <= after_send_ns
+
+        node_receive_ns: int = ping_message.time_ping.coordinator_send_ns + 10
+        node_send_ns: int = node_receive_ns + 20
+        await call.write(control_pb2.NodeMessage(time_pong=control_pb2.TimePong(
+            ping_id=ping_id,
+            coordinator_send_ns=ping_message.time_ping.coordinator_send_ns,
+            node_receive_ns=node_receive_ns,
+            node_send_ns=node_send_ns,
+        )))
+        for _attempt in range(100):
+            if coordinator._time_pongs:
+                break
+            await asyncio.sleep(0.01)
+
+        assert len(coordinator._time_pongs) == 1
+        assert coordinator._time_pongs.maxlen == 256
+        sample: tuple[str, int, int, int, int] = coordinator._time_pongs[0]
+        assert sample[:4] == (
+            ping_id,
+            ping_message.time_ping.coordinator_send_ns,
+            node_receive_ns,
+            node_send_ns,
+        )
+        assert sample[4] >= after_send_ns
 
 
 @pytest.mark.anyio
@@ -471,7 +517,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
@@ -547,7 +593,7 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="new-phone",
                 camera=CameraMode.ULTRAWIDE,
                 capabilities=capability_pb2.NodeCapabilities(

@@ -471,7 +471,7 @@ async def live_control(
 
     hello: control_pb2.NodeMessage = control_pb2.NodeMessage(
         hello=control_pb2.NodeHello(
-            protocol_version=control_pb2.PROTOCOL_VERSION_5,
+            protocol_version=control_pb2.PROTOCOL_VERSION_6,
             node_id="phone-1",
             model="iPhone",
             camera=camera,

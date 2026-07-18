@@ -22,6 +22,7 @@ import "iphone_rerun/v1/capability.proto";
 // transfer.
 // Version 5 added per-camera calibration reporting and simultaneous
 // dual-camera (wide + ultra-wide) video streams.
+// Version 6 added NTP-style time synchronization over Control (TimePing/TimePong) and multi-node sessions.
 enum ProtocolVersion {
   PROTOCOL_VERSION_UNSPECIFIED = 0;
   PROTOCOL_VERSION_1 = 1;
@@ -29,6 +30,7 @@ enum ProtocolVersion {
   PROTOCOL_VERSION_3 = 3;
   PROTOCOL_VERSION_4 = 4;
   PROTOCOL_VERSION_5 = 5;
+  PROTOCOL_VERSION_6 = 6;
 }
 
 // Node lifecycle states as reported by the node itself. The coordinator
@@ -155,6 +157,22 @@ message ConfigureAck {
   AppliedConfiguration applied = 2;
 }
 
+// Coordinator timestamp for one NTP-style time synchronization exchange.
+message TimePing {
+  string ping_id = 1;
+  int64 coordinator_send_ns = 2;
+}
+
+// Node timestamps for one NTP-style time synchronization exchange. The node
+// timestamps use the node's sample clock domain (the same clock as sample
+// source timestamps).
+message TimePong {
+  string ping_id = 1;
+  int64 coordinator_send_ns = 2;
+  int64 node_receive_ns = 3;
+  int64 node_send_ns = 4;
+}
+
 message NodeMessage {
   oneof msg {
     NodeHello hello = 1;
@@ -162,6 +180,7 @@ message NodeMessage {
     NodeStatus status = 3;
     ConfigureAck configure_ack = 4;
     CalibrationReport calibration = 5;
+    TimePong time_pong = 6;
   }
 }
 
@@ -170,5 +189,6 @@ message CoordinatorMessage {
     Welcome welcome = 1;
     Command command = 2;
     Configure configure = 3;
+    TimePing time_ping = 4;
   }
 }

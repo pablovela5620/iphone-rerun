@@ -5,7 +5,9 @@ struct IPhoneRerunApp: App {
     var body: some Scene {
         WindowGroup {
 #if DEBUG
-            if let probeMode = CameraConcurrencyProbe.launchMode() {
+            if CalibrationProbe.isLaunchMode() {
+                CalibrationProbeView()
+            } else if let probeMode = CameraConcurrencyProbe.launchMode() {
                 ProbeView(mode: probeMode)
             } else {
                 StreamView()
@@ -18,6 +20,27 @@ struct IPhoneRerunApp: App {
 }
 
 #if DEBUG
+/// Diagnostic screen for `--calibration-probe`: runs the sequential GDC
+/// calibration dump once and then remains visible for console collection.
+struct CalibrationProbeView: View {
+    @State private var probe = CalibrationProbe()
+    @State private var finished = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("calibration probe")
+                .font(.title3.bold())
+            Text(finished ? "done (see stdout)" : "running…")
+                .foregroundStyle(finished ? .green : .secondary)
+        }
+        .task {
+            UIApplication.shared.isIdleTimerDisabled = true
+            await probe.run()
+            finished = true
+        }
+    }
+}
+
 /// Diagnostic screen for `--camera-probe <mode>` launches: runs one
 /// dual-camera concurrency probe and reports through the console log.
 struct ProbeView: View {

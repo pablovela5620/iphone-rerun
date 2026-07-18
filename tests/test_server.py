@@ -1,4 +1,4 @@
-"""Behavioral tests for the V3 gRPC coordinator."""
+"""Behavioral tests for the V4 gRPC coordinator."""
 
 import asyncio
 import time
@@ -10,6 +10,7 @@ import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
+from iphone_rerun.observations import ObservedIdentity, read_live_observations
 from iphone_rerun.server import AppliedStreamHealth, CoordinatorServer, StreamHealth
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
@@ -60,10 +61,15 @@ async def live_control(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                protocol_version=control_pb2.PROTOCOL_VERSION_4,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
+                recording=control_pb2.RecordingState(
+                    recording_id="recording-1",
+                    active=True,
+                    segment_index=7,
+                ),
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
                         capability_pb2.StreamCapability(stream_id=stream_id, supported=True)
@@ -157,7 +163,7 @@ def sample_identity(
     epoch: int = 1,
     capture_id: int | None = None,
 ) -> common_pb2.SampleIdentity:
-    """Build a complete identity for a V3 sensor stream."""
+    """Build a complete identity for a V4 sensor stream."""
     return common_pb2.SampleIdentity(
         node_id="phone-1",
         stream_id=stream_id,
@@ -243,10 +249,15 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                protocol_version=control_pb2.PROTOCOL_VERSION_4,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
+                recording=control_pb2.RecordingState(
+                    recording_id="recording-1",
+                    active=True,
+                    segment_index=7,
+                ),
             )
         )
 
@@ -255,11 +266,52 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
-    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_3
+    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_4
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.node_id == "phone-1"
     assert coordinator.camera == "rear"
+    assert coordinator.health.recording.recording_id == "recording-1"
+    assert coordinator.health.recording.active is True
+    assert coordinator.health.recording.segment_index == 7
+
+
+@pytest.mark.anyio
+async def test_recording_status_transition_persists_unique_observation_sidecars(
+    coordinator: CoordinatorServer,
+) -> None:
+    """Stopping or replacing a recording durably snapshots its live identities."""
+    first_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 1, 1, 1, 10)
+    second_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 2, 1, 1, 20)
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        recording=control_pb2.RecordingState(recording_id="recording-a", active=True),
+    ))
+    coordinator._observed_identities_by_recording["recording-a"] = {first_identity}
+
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_READY,
+        recording=control_pb2.RecordingState(recording_id="recording-a", active=False),
+    ))
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        recording=control_pb2.RecordingState(recording_id="recording-b", active=True),
+    ))
+    coordinator._observed_identities_by_recording["recording-b"] = {second_identity}
+    coordinator._apply_status(control_pb2.NodeStatus(
+        state=control_pb2.NODE_STATE_STREAMING,
+        recording=control_pb2.RecordingState(recording_id="recording-c", active=True),
+    ))
+    coordinator._persist_live_observations("recording-a")
+
+    first = read_live_observations(
+        coordinator._observation_root / f"{coordinator.session_id}-recording-a.json"
+    )
+    second = read_live_observations(
+        coordinator._observation_root / f"{coordinator.session_id}-recording-b.json"
+    )
+    assert first is not None and first.identities == [first_identity]
+    assert second is not None and second.identities == [second_identity]
 
 
 @pytest.mark.anyio
@@ -282,7 +334,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_4,
                     node_id=node_id,
                 )
             )
@@ -360,7 +412,7 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                protocol_version=control_pb2.PROTOCOL_VERSION_4,
                 node_id=node_id,
             )
         )
@@ -397,7 +449,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                protocol_version=control_pb2.PROTOCOL_VERSION_4,
                 node_id="phone-1",
             )
         )
@@ -428,7 +480,7 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "99" in raised.value.details()
-    assert str(control_pb2.PROTOCOL_VERSION_3) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_4) in raised.value.details()
 
 
 @pytest.mark.anyio
@@ -817,7 +869,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                protocol_version=control_pb2.PROTOCOL_VERSION_4,
                 node_id="phone-1",
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
@@ -893,7 +945,7 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                protocol_version=control_pb2.PROTOCOL_VERSION_4,
                 node_id="new-phone",
                 camera="ultrawide",
                 capabilities=capability_pb2.NodeCapabilities(

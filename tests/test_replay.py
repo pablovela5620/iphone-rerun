@@ -1,0 +1,120 @@
+"""Behavioral tests for authoritative MCAP replay."""
+
+import random
+from pathlib import Path
+from typing import Any
+
+from mcap_protobuf.writer import Writer
+
+from iphone_rerun.mcap_events import accepted_segment_paths
+from iphone_rerun.replay import replay_recording
+from iphone_rerun.samples import (
+    ConfidenceSampleEvent,
+    DepthSampleEvent,
+    ImuSampleEvent,
+    PoseSampleEvent,
+    VideoSampleEvent,
+)
+from iphone_rerun.v1 import common_pb2, depth_pb2, imu_pb2, video_pb2
+
+
+class CountingLogger:
+    """Minimal public VideoLogger mapping stub."""
+
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+
+    def log_video(self, event: VideoSampleEvent, *, camera: str) -> None:
+        self.events.append((event, camera))
+
+    def log_pose(self, event: PoseSampleEvent) -> None:
+        self.events.append(event)
+
+    def log_imu(self, event: ImuSampleEvent) -> None:
+        self.events.append(event)
+
+    def log_depth(self, event: DepthSampleEvent, *, associated_with_pose: bool) -> None:
+        self.events.append((event, associated_with_pose))
+
+    def log_confidence(self, event: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None:
+        self.events.append((event, associated_with_depth))
+
+
+def _identity(stream: str, sequence: int) -> common_pb2.SampleIdentity:
+    return common_pb2.SampleIdentity(
+        node_id="phone", stream_id=stream, session_id="session", stream_epoch=1,
+        sequence=sequence, capture_id=sequence, source_timestamp_ns=sequence,
+        clock_domain_id="clock",
+    )
+
+
+def test_replay_maps_synthetic_depth_and_confidence_through_video_logger(tmp_path: Path) -> None:
+    """Every supported master payload is fed once through the existing logger API."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    with (accepted / "segment-000001.mcap").open("wb") as output:
+        writer: Writer = Writer(output, compression=None)
+        writer.write_message("/video", video_pb2.VideoSample(
+            identity=_identity("video/ultrawide", 1), keyframe=True, payload=b"frame",
+        ), log_time=1)
+        writer.write_message("/imu", imu_pb2.ImuSample(
+            identity=_identity("imu/motion", 2), accel_x=1.0,
+        ), log_time=2)
+        writer.write_message("/depth", depth_pb2.DepthSample(
+            identity=_identity("depth/arkit", 3), width=1, height=1,
+            row_stride_bytes=2, unit_scale=0.001, data=b"\x01\x00",
+        ), log_time=3)
+        writer.write_message("/confidence", depth_pb2.ConfidenceSample(
+            identity=_identity("confidence/arkit", 4), width=1, height=1,
+            row_stride_bytes=1, data=b"\x02",
+        ), log_time=4)
+        writer.finish()
+    logger: CountingLogger = CountingLogger()
+
+    count: int = replay_recording(tmp_path, "recording", tmp_path / "derived.rrd", logger=logger)
+
+    assert count == 4
+    assert len(logger.events) == 4
+    assert isinstance(logger.events[2][0], DepthSampleEvent)
+    assert isinstance(logger.events[3][0], ConfidenceSampleEvent)
+
+    output: Path = tmp_path / "derived.rrd"
+    assert replay_recording(tmp_path, "recording", output) == 4
+    assert output.is_file()
+    assert output.stat().st_size > 0
+
+
+def test_replay_writes_master_data_to_the_output_rrd(tmp_path: Path) -> None:
+    """The derived RRD holds the replayed payloads, not just stream headers."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    # Deterministic but incompressible: the RRD stream is compressed, so a
+    # repeating pattern would shrink to nothing and mask a dropped payload.
+    payload: bytes = random.Random(0).randbytes(200_000)
+    with (accepted / "segment-000001.mcap").open("wb") as output:
+        writer: Writer = Writer(output, compression=None)
+        writer.write_message("/video", video_pb2.VideoSample(
+            identity=_identity("video/ultrawide", 1), keyframe=True, payload=payload,
+        ), log_time=1)
+        writer.finish()
+
+    output_rrd: Path = tmp_path / "derived.rrd"
+    count: int = replay_recording(tmp_path, "recording", output_rrd)
+    assert count == 1
+    assert output_rrd.stat().st_size > len(payload) // 2
+
+
+def test_accepted_segments_sort_by_numeric_suffix_with_lexical_fallback(tmp_path: Path) -> None:
+    """Swift segment indexes retain numeric order across width expansion."""
+    accepted: Path = tmp_path / "accepted" / "recording"
+    accepted.mkdir(parents=True)
+    for name in ("segment-1000000.mcap", "segment-999999.mcap"):
+        (accepted / name).touch()
+    assert [path.name for path in accepted_segment_paths(tmp_path, "recording")] == [
+        "segment-999999.mcap", "segment-1000000.mcap",
+    ]
+
+    (accepted / "custom.mcap").touch()
+    assert [path.name for path in accepted_segment_paths(tmp_path, "recording")] == [
+        "custom.mcap", "segment-1000000.mcap", "segment-999999.mcap",
+    ]

@@ -20,6 +20,7 @@ final class H264Encoder: @unchecked Sendable {
     private let compressionSession: VTCompressionSession
     private let callbackQueue: DispatchQueue
     private var acceptingCallbacks = true
+    private var forceNextKeyframe = false
 
     init(
         width: Int32,
@@ -68,12 +69,16 @@ final class H264Encoder: @unchecked Sendable {
         presentationTimeStamp: CMTime,
         onSample: @escaping SampleCallback
     ) {
+        let frameProperties: CFDictionary? = forceNextKeyframe
+            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            : nil
+        forceNextKeyframe = false
         let status = VTCompressionSessionEncodeFrame(
             compressionSession,
             imageBuffer: imageBuffer,
             presentationTimeStamp: presentationTimeStamp,
             duration: .invalid,
-            frameProperties: nil,
+            frameProperties: frameProperties,
             infoFlagsOut: nil
         ) { [weak self] status, _, encodedBuffer in
             guard let self else { return }
@@ -96,6 +101,12 @@ final class H264Encoder: @unchecked Sendable {
         if status != noErr {
             appLog.error("encoder: enqueue failed, status=\(status)")
         }
+    }
+
+    /// Queue-confined request used by segment rotation. The next submitted
+    /// frame is forced to be an IDR by VideoToolbox.
+    func requestKeyframe() {
+        callbackQueue.async { [weak self] in self?.forceNextKeyframe = true }
     }
 
     /// Completion barrier. Called on the owning serial queue before a new

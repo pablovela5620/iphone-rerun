@@ -90,6 +90,7 @@ class FakeRecording:
     def __init__(self) -> None:
         self.times: list[tuple[str, float]] = []
         self.logs: list[tuple[str, Any, bool]] = []
+        self.blueprints: list[Any] = []
 
     def set_time(self, timeline: str, *, duration: float) -> None:
         """Record one timeline update."""
@@ -98,6 +99,10 @@ class FakeRecording:
     def log(self, entity_path: str, archetype: Any, *, static: bool = False) -> None:
         """Record one entity log call."""
         self.logs.append((entity_path, archetype, static))
+
+    def send_blueprint(self, blueprint: Any) -> None:
+        """Record one viewer layout send."""
+        self.blueprints.append(blueprint)
 
 
 class FakeBinaryStream:
@@ -405,3 +410,19 @@ def test_epoch_change_keeps_original_node_time_base_and_recording() -> None:
     assert logger._latest_time_seconds == 5.0
     assert logger.recording is recording
     assert logger.drain()
+
+
+def test_node_blueprint_sent_once_per_camera_mode_not_per_epoch() -> None:
+    """One layout per node/camera pair; epoch changes never resend it."""
+    logger, recording = fake_logger()
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=1.5,
+    )
+    logger.log_video(event(samples[0], epoch=1, timestamp_ns=1_000_000_000), camera="arkit-rgb")
+    logger.log_video(event(samples[1], epoch=2, timestamp_ns=2_000_000_000), camera="arkit-rgb")
+    assert len(recording.blueprints) == 1
+    logger.log_video(event(samples[2], epoch=3, timestamp_ns=3_000_000_000), camera="ultrawide")
+    assert len(recording.blueprints) == 2
+    # A late-joining viewer replays static state and must get the layout too.
+    logger.replay_static_state()
+    assert len(recording.blueprints) == 3

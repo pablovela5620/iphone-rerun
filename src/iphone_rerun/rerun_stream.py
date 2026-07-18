@@ -12,6 +12,7 @@ import numpy as np
 import rerun as rr
 from rerun.recording_stream import BinaryStream
 
+from iphone_rerun.blueprint import make_node_blueprint
 from iphone_rerun.samples import (
     AssociatedFrame,
     ConfidenceSampleEvent,
@@ -162,6 +163,9 @@ class RecordingSink(Protocol):
     def log(self, entity_path: str, archetype: Any, *, static: bool = False) -> None:
         """Log one archetype at an entity path."""
 
+    def send_blueprint(self, blueprint: Any) -> None:
+        """Send a viewer layout for the recording."""
+
 
 @runtime_checkable
 class BinarySink(Protocol):
@@ -203,6 +207,8 @@ class VideoLogger:
     """Complete current ARKit replay state, isolated by node."""
     _mode_by_node: dict[str, tuple[int, str]] = field(default_factory=dict)
     """Latest epoch and camera mode observed for each node."""
+    _blueprint_camera_by_node: dict[str, str] = field(default_factory=dict)
+    """Camera mode whose layout blueprint was last sent for each node."""
     _latest_time_seconds_by_node: dict[str, float] = field(default_factory=dict)
     """Latest normalized logged time for each node."""
     _confidence_annotations_logged: set[str] = field(default_factory=set)
@@ -379,6 +385,9 @@ class VideoLogger:
         elif previous is not None and previous[0] != sample.stream_epoch:
             self._replay_by_node.pop(sample.node_id, None)
         self._mode_by_node[sample.node_id] = (sample.stream_epoch, camera)
+        if self._blueprint_camera_by_node.get(sample.node_id) != camera:
+            self.recording.send_blueprint(make_node_blueprint(sample.node_id, camera))
+            self._blueprint_camera_by_node[sample.node_id] = camera
         # Clearing a different node on handoff remains out of scope while V2-V4
         # support one phone; per-node snapshots prevent cross-node contamination.
 
@@ -496,6 +505,10 @@ class VideoLogger:
     def replay_static_state(self) -> None:
         """Re-log complete current ARKit state for every node."""
         with self._lock:
+            # Blueprints ride the stream, so late-joining viewers need the
+            # layout resent alongside the static state.
+            for node_id, camera in sorted(self._blueprint_camera_by_node.items()):
+                self.recording.send_blueprint(make_node_blueprint(node_id, camera))
             for node_id, snapshot in sorted(self._replay_by_node.items()):
                 prefix: str = f"{node_id}/world"
                 self.recording.set_time("video", duration=snapshot.time_seconds)

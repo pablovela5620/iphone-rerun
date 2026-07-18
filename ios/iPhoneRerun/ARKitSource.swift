@@ -112,6 +112,12 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         appLog.info(
             "arkit: started \(Int(resolution.width))x\(Int(resolution.height))@\(configuration.videoFormat.framesPerSecond) device=\(configuration.videoFormat.captureDeviceType.rawValue)"
         )
+        for format in ARWorldTrackingConfiguration.supportedVideoFormats {
+            let size = format.imageResolution
+            appLog.info(
+                "arkit: format \(Int(size.width))x\(Int(size.height))@\(format.framesPerSecond) device=\(format.captureDeviceType.rawValue)"
+            )
+        }
     }
 
     private func makeConfiguration() -> ARWorldTrackingConfiguration {
@@ -136,6 +142,8 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         encoder = nil
         appLog.info("arkit: stopped (captured=\(capturedCount) encoded=\(encodedCount))")
     }
+
+    func requestKeyframe() { queue.async { self.encoder?.requestKeyframe() } }
 
     /// The 30 fps format this source will run: ultra-wide when ARKit offers
     /// one (no current iPhone does — every world-tracking format on e.g. the

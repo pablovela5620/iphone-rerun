@@ -69,6 +69,8 @@ final class CaptureEncoder: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
+    func requestKeyframe() { queue.async { self.encoder?.requestKeyframe() } }
+
     private func startLocked() throws {
         guard session == nil else { return }
         generation &+= 1

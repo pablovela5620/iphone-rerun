@@ -1,5 +1,5 @@
 {
-  "originHash" : "40dbacf65dcaeac8273577e54efed2195ba2086526465047c1982b60aa42fb15",
+  "originHash" : "37e10a5fa30c6165138b655abce8c54462675736cc24d9eec7e5de39482b929e",
   "pins" : [
     {
       "identity" : "grpc-swift-2",
@@ -26,6 +26,14 @@
       "state" : {
         "revision" : "176c5a434fd76f6f479848d1a8f7d44967534168",
         "version" : "2.4.1"
+      }
+    },
+    {
+      "identity" : "mcap",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/foxglove/mcap.git",
+      "state" : {
+        "revision" : "bb46eee0c0566c9f4800f6b5e33bed8cc0fdda0f"
       }
     },
     {

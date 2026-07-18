@@ -9,13 +9,14 @@ from iphone_rerun.server import (
     AppliedStreamHealth,
     CapabilityHealth,
     NodeHealth,
+    RecordingHealth,
     StreamHealth,
 )
 from iphone_rerun.status import CoordinatorStatus
 from iphone_rerun.streams import DEPTH_ARKIT, POSE_ARKIT
 
 
-def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
+def test_status_schema_four_contains_recording_multimodal_health_and_latency() -> None:
     health: NodeHealth = NodeHealth(
         state="streaming",
         session_id="session",
@@ -33,6 +34,11 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
         last_error="",
         thermal_state="fair",
         battery_level=0.75,
+        recording=RecordingHealth(
+            recording_id="recording-1",
+            active=True,
+            segment_index=4,
+        ),
         capabilities={
             DEPTH_ARKIT: CapabilityHealth(supported=False, detail="no LiDAR")
         },
@@ -82,6 +88,7 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
         "association_pose_evictions",
         "logging_dropped_events",
         "capabilities", "applied_configuration", "thermal_state", "battery_level",
+        "recording",
     }
     assert status.schema_version == STATUS_SCHEMA_VERSION
     assert status.state == "streaming"
@@ -105,5 +112,7 @@ def test_status_schema_three_contains_multimodal_health_and_latency() -> None:
     assert status.applied_configuration[DEPTH_ARKIT].enabled is False
     assert status.thermal_state == "fair"
     assert status.battery_level == 0.75
+    assert status.recording.recording_id == "recording-1"
+    assert status.recording.active is True
     round_tripped: CoordinatorStatus = from_json(CoordinatorStatus, serialized)
     assert round_tripped == status

@@ -1,6 +1,7 @@
 import Foundation
 import GRPCCore
 import GRPCNIOTransportHTTP2
+import LocalRecorder
 import SensorProto
 import Synchronization
 
@@ -80,6 +81,7 @@ public struct NodeRuntimeCallbacks: Sendable {
     public var onStopCapture: @Sendable () async -> Void
     public var onStateChange: @Sendable (NodeRuntimeSnapshot) -> Void
     public var onConfigurationChange: @Sendable (IphoneRerun_V1_AppliedConfiguration) async -> Void
+    public var onRequestKeyframe: @Sendable () -> Void
 
     public init(
         onStartCapture: @escaping @Sendable () async throws -> Void = {},
@@ -87,12 +89,14 @@ public struct NodeRuntimeCallbacks: Sendable {
         onStateChange: @escaping @Sendable (NodeRuntimeSnapshot) -> Void = { _ in },
         onConfigurationChange: @escaping @Sendable (
             IphoneRerun_V1_AppliedConfiguration
-        ) async -> Void = { _ in }
+        ) async -> Void = { _ in },
+        onRequestKeyframe: @escaping @Sendable () -> Void = {}
     ) {
         self.onStartCapture = onStartCapture
         self.onStopCapture = onStopCapture
         self.onStateChange = onStateChange
         self.onConfigurationChange = onConfigurationChange
+        self.onRequestKeyframe = onRequestKeyframe
     }
 }
 
@@ -133,6 +137,7 @@ private struct RuntimeMetrics: ~Copyable {
     var lastCaptureToSendNs: Int64 = 0
     var lastError = ""
     var epochStartedNs: Int64 = 0
+    var lastLiveSubmitNs: Int64 = 0
 }
 
 private struct RuntimeHealth: ~Copyable {
@@ -221,6 +226,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private let captureState: Mutex<CaptureState>
     private let metrics = Mutex(RuntimeMetrics())
     private let health = Mutex(RuntimeHealth())
+    private let recordingStorageRoot: URL?
+    private let recordingDefaults: UserDefaults?
 
     private var state: NodeRuntimeState = .connecting
     private var sessionID = ""
@@ -239,6 +246,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private var depthTask: Task<Void, Never>?
     private var confidenceTask: Task<Void, Never>?
     private var controlContinuation: AsyncStream<IphoneRerun_V1_NodeMessage>.Continuation?
+    private var transferTask: Task<Void, Never>?
+    private var recorder: RecorderActor?
+    nonisolated(unsafe) private var recorderIngress: RecorderIngress?
 
     public init(
         identity: NodeIdentity,
@@ -251,6 +261,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
         backoff: BackoffSchedule = BackoffSchedule(),
         epochStore: (any EpochStore)? = nil,
         callbacks: NodeRuntimeCallbacks = NodeRuntimeCallbacks(),
+        recordingStorageRoot: URL? = nil,
+        recordingDefaults: UserDefaults? = nil,
         transportFactory: @escaping @Sendable () async throws -> Transport
     ) {
         self.identity = identity
@@ -263,9 +275,10 @@ public actor NodeRuntime<Transport: ClientTransport> {
             ),
         ])
         let resolvedCapabilities = capabilities ?? defaultCapabilities
+        let videoStreamID = resolvedCapabilities.videoStreamID
         self.capabilities = resolvedCapabilities
         self.appliedConfiguration = resolvedCapabilities.initialAppliedConfiguration()
-        self.videoStreamID = resolvedCapabilities.videoStreamID
+        self.videoStreamID = videoStreamID
         self.videoCapacity = videoCapacity
         self.poseCapacity = poseCapacity
         self.imuCapacity = imuCapacity
@@ -276,6 +289,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
             key: "StreamCore.lastUsedEpoch.\(identity.nodeID).\(videoStreamID)"
         )
         self.callbacks = callbacks
+        self.recordingStorageRoot = recordingStorageRoot
+        self.recordingDefaults = recordingDefaults
         self.transportFactory = transportFactory
         self.captureState = Mutex(CaptureState(nodeID: identity.nodeID))
     }
@@ -332,7 +347,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         payload: Data
     ) {
         captureState.withLock { state in
-            guard state.active, let queue = state.videoQueue else { return }
+            guard state.active else { return }
             let sequence = state.nextVideoSequence
             let captureID = state.nextCaptureID
             state.nextVideoSequence += 1
@@ -353,8 +368,17 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sample.keyframe = keyframe
             sample.codecConfigID = codecConfigId
             sample.payload = payload
-            queue.enqueue(sample)
+            if let data = try? sample.serializedData() {
+                self.recorderIngress?.submit(RecordedSample(
+                    streamID: videoStreamID, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+                    sessionID: state.sessionID, epoch: state.epoch, sequence: sequence,
+                    isVideo: true, keyframe: keyframe, data: data,
+                    ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
+                ))
+            }
+            state.videoQueue?.enqueue(sample)
         }
+        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
     }
 
     /// Accepts one CoreMotion accelerometer/gyroscope reading without awaiting I/O.
@@ -364,7 +388,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         gyro: (x: Double, y: Double, z: Double)
     ) {
         captureState.withLock { state in
-            guard state.active, state.imuEnabled, let queue = state.imuQueue else { return }
+            guard state.active, state.imuEnabled else { return }
             let sequence = state.nextImuSequence
             let captureID = state.nextImuCaptureID
             state.nextImuSequence += 1
@@ -383,8 +407,16 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sample.gyroX = gyro.x
             sample.gyroY = gyro.y
             sample.gyroZ = gyro.z
-            queue.enqueue(sample)
+            if let data = try? sample.serializedData() {
+                self.recorderIngress?.submit(RecordedSample(
+                    streamID: Self.imuStreamID, protoName: IphoneRerun_V1_ImuSample.protoMessageName,
+                    sessionID: state.sessionID, epoch: state.epoch, sequence: sequence,
+                    data: data, ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
+                ))
+            }
+            state.imuQueue?.enqueue(sample)
         }
+        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
     }
 
     /// Enqueues video and pose from one ARFrame with one shared capture id.
@@ -399,9 +431,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         depth: ArkitDepthFrame? = nil
     ) {
         captureState.withLock { state in
-            guard state.active,
-                  let videoQueue = state.videoQueue,
-                  let poseQueue = state.poseQueue else { return }
+            guard state.active else { return }
             let captureID = state.nextCaptureID
             let videoSequence = state.nextVideoSequence
             let poseSequence = state.nextPoseSequence
@@ -447,6 +477,10 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 depthSample.unitScale = 0.001
                 depthSample.invalidValue = 0
                 depthSample.data = depth.depthMillimetersLE
+                if let data = try? depthSample.serializedData() {
+                    self.submitRecorded(depthSample.identity, protoName: IphoneRerun_V1_DepthSample.protoMessageName,
+                                        data: data)
+                }
                 depthQueue.enqueue(depthSample)
 
                 if state.confidenceEnabled, let confidence = depth.confidence,
@@ -464,13 +498,38 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     confidenceSample.height = depth.height
                     confidenceSample.rowStrideBytes = depth.width
                     confidenceSample.data = confidence
+                    if let data = try? confidenceSample.serializedData() {
+                        self.submitRecorded(confidenceSample.identity,
+                                            protoName: IphoneRerun_V1_ConfidenceSample.protoMessageName, data: data)
+                    }
                     confidenceQueue.enqueue(confidenceSample)
                 }
             }
 
-            videoQueue.enqueue(video)
-            poseQueue.enqueue(poseSample)
+            if let data = try? video.serializedData() {
+                self.submitRecorded(video.identity, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+                                    data: data, isVideo: true, keyframe: keyframe)
+            }
+            if let data = try? poseSample.serializedData() {
+                self.submitRecorded(poseSample.identity, protoName: IphoneRerun_V1_PoseSample.protoMessageName,
+                                    data: data)
+            }
+            state.videoQueue?.enqueue(video)
+            state.poseQueue?.enqueue(poseSample)
         }
+        metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
+    }
+
+    private nonisolated func submitRecorded(
+        _ identity: IphoneRerun_V1_SampleIdentity, protoName: String, data: Data,
+        isVideo: Bool = false, keyframe: Bool = false
+    ) {
+        recorderIngress?.submit(RecordedSample(
+            streamID: identity.streamID, protoName: protoName, sessionID: identity.sessionID,
+            epoch: identity.streamEpoch, sequence: identity.sequence, isVideo: isVideo,
+            keyframe: keyframe, data: data,
+            ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
+        ))
     }
 
     private nonisolated static func sampleIdentity(
@@ -545,11 +604,12 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let pair = AsyncStream<IphoneRerun_V1_NodeMessage>.makeStream()
         controlContinuation = pair.continuation
         var hello = IphoneRerun_V1_NodeHello()
-        hello.protocolVersion = .protocolVersion3
+        hello.protocolVersion = .protocolVersion4
         hello.nodeID = identity.nodeID
         hello.model = identity.model
         hello.camera = identity.camera
         hello.capabilities = capabilities.protobuf
+        hello.recording = await recorder?.state().protobuf ?? IphoneRerun_V1_RecordingState()
         var helloMessage = IphoneRerun_V1_NodeMessage()
         helloMessage.hello = hello
         pair.continuation.yield(helloMessage)
@@ -562,7 +622,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             while !Task.isCancelled {
                 try? await Task.sleep(for: statusInterval)
                 if !Task.isCancelled {
-                    self.emitStatus()
+                    await self.emitStatus()
                     self.publishSnapshot()
                 }
             }
@@ -592,9 +652,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         switch message.msg {
         case .welcome(let welcome):
             guard !welcomed else { return }
-            guard welcome.protocolVersion == .protocolVersion3 else {
+            guard welcome.protocolVersion == .protocolVersion4 else {
                 throw NodeRuntimeError.versionMismatch(
-                    "protocol version mismatch: node=3 coordinator=\(welcome.protocolVersion.rawValue)"
+                    "protocol version mismatch: node=4 coordinator=\(welcome.protocolVersion.rawValue)"
                 )
             }
             welcomed = true
@@ -602,6 +662,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             backoff.reset()
             metrics.withLock { $0.lastError = "" }
             transition(to: .ready)
+            startTransfer(client: client)
         case .command(let command):
             guard welcomed else { throw NodeRuntimeError.expectedWelcome }
             await apply(command: command, client: client)
@@ -750,7 +811,23 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private func apply(command: IphoneRerun_V1_Command, client: GRPCClient<Transport>) async {
         switch command.type {
         case .start:
+            let hadRecorder = recorder != nil
+            await startRecorderIfNeeded()
+            if recordingStorageRoot != nil, recorder == nil {
+                let detail = metrics.withLock { $0.lastError }
+                transition(to: .ready)
+                sendAck(
+                    commandID: command.commandID, state: .ready,
+                    error: detail.isEmpty ? "recorder failed to start" : detail
+                )
+                return
+            }
+            // The welcome-time transfer kick is a no-op on a fresh launch
+            // (no recorder yet), so segments pending from a previous run
+            // start uploading here, once the resumed recorder exists.
+            if !hadRecorder, recorder != nil { startTransfer(client: client) }
             if !streaming {
+                let captureAlreadyActive = captureState.withLock { $0.active }
                 epoch = epochStore.next()
                 let queue = BoundedSampleQueue<IphoneRerun_V1_VideoSample>(capacity: videoCapacity)
                 let poseQueue = BoundedSampleQueue<IphoneRerun_V1_PoseSample>(capacity: poseCapacity)
@@ -793,7 +870,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     state.confidenceQueue = confidenceQueue
                 }
                 do {
-                    try await callbacks.onStartCapture()
+                    if !captureAlreadyActive { try await callbacks.onStartCapture() }
                 } catch {
                     captureState.withLock { state in
                         state.active = false
@@ -810,6 +887,11 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     confidenceQueue.finish()
                     let message = String(describing: error)
                     metrics.withLock { $0.lastError = message }
+                    await recorderIngress?.close()
+                    await recorder?.finish()
+                    recorder = nil
+                    recorderIngress = nil
+                    recordingDefaults?.removeObject(forKey: recordingDefaultsKey)
                     transition(to: .ready)
                     sendAck(commandID: command.commandID, state: .ready, error: message)
                     return
@@ -833,6 +915,23 @@ public actor NodeRuntime<Transport: ClientTransport> {
             sendAck(commandID: command.commandID, state: .streaming)
         case .stop:
             await stopStreamingIfNeeded(countDiscardedAsDrops: true)
+            await recorderIngress?.close()
+            await recorder?.finish()
+            let activeTransfer = transferTask
+            activeTransfer?.cancel()
+            _ = await activeTransfer?.result
+            transferTask = nil
+            let finalManifest: RecordingManifest? = if let recorder {
+                await recorder.currentManifest()
+            } else {
+                nil
+            }
+            if let recorder { try? await transfer(recorder: recorder, client: client) }
+            recorder = nil
+            recorderIngress = nil
+            if finalManifest?.complete == true {
+                recordingDefaults?.removeObject(forKey: recordingDefaultsKey)
+            }
             transition(to: .ready)
             sendAck(commandID: command.commandID, state: .ready)
         case .unspecified, .UNRECOGNIZED:
@@ -1035,8 +1134,16 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private func disconnected(_ error: Error) async {
+        let activeTransfer = transferTask
+        activeTransfer?.cancel()
+        _ = await activeTransfer?.result
+        transferTask = nil
         metrics.withLock { $0.lastError = String(describing: error) }
-        await stopStreamingIfNeeded(countDiscardedAsDrops: true)
+        if recorder != nil {
+            await stopLiveSendersPreservingCapture()
+        } else {
+            await stopStreamingIfNeeded(countDiscardedAsDrops: true)
+        }
         welcomed = false
         controlContinuation?.finish()
         controlContinuation = nil
@@ -1056,7 +1163,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         controlContinuation?.yield(message)
     }
 
-    private func emitStatus() {
+    private func emitStatus() async {
         guard welcomed else { return }
         let values = metrics.withLock { metrics in
             (metrics.lastSequence, metrics.lastCaptureToSendNs, metrics.lastError)
@@ -1073,6 +1180,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         status.thermalState = deviceHealth.0.protobuf
         status.batteryLevel = deviceHealth.1
         status.appliedConfiguration = appliedConfiguration
+        status.recording = await recorder?.state().protobuf ?? IphoneRerun_V1_RecordingState()
         status.streams = makeStreamTelemetry()
         var message = IphoneRerun_V1_NodeMessage()
         message.status = status
@@ -1177,6 +1285,145 @@ public actor NodeRuntime<Transport: ClientTransport> {
             poseLastSequence: values.2
         )
     }
+
+    private var recordingDefaultsKey: String { "StreamCore.activeRecording.\(identity.nodeID)" }
+
+    private func startRecorderIfNeeded() async {
+        guard recorder == nil, let root = recordingStorageRoot else { return }
+        do {
+            let id = recordingDefaults?.string(forKey: recordingDefaultsKey)
+                ?? UUID().uuidString.lowercased()
+            recordingDefaults?.set(id, forKey: recordingDefaultsKey)
+            let value = try RecorderActor(
+                storageRoot: root, recordingID: id, nodeID: identity.nodeID,
+                appliedConfiguration: (try? appliedConfiguration.jsonString()) ?? "{}",
+                capabilities: "{}", clockID: NodeClock.clockDomainID,
+                configuration: RecorderConfiguration(requestKeyframe: callbacks.onRequestKeyframe)
+            )
+            try await value.start()
+            recorder = value
+            recorderIngress = RecorderIngress(recorder: value)
+        } catch {
+            metrics.withLock { $0.lastError = "recorder: \(error)" }
+        }
+    }
+
+    private func stopLiveSendersPreservingCapture() async {
+        guard streaming else { return }
+        streaming = false
+        let tasks = [videoTask, poseTask, imuTask, depthTask, confidenceTask]
+        videoTask = nil; poseTask = nil; imuTask = nil; depthTask = nil; confidenceTask = nil
+        let queues = captureState.withLock { state -> [AnyQueueFinish] in
+            let values: [AnyQueueFinish] = [
+                AnyQueueFinish(state.videoQueue), AnyQueueFinish(state.poseQueue),
+                AnyQueueFinish(state.imuQueue), AnyQueueFinish(state.depthQueue),
+                AnyQueueFinish(state.confidenceQueue),
+            ]
+            state.videoQueue = nil; state.poseQueue = nil; state.imuQueue = nil
+            state.depthQueue = nil; state.confidenceQueue = nil
+            return values
+        }
+        queues.forEach { $0.finish() }
+        tasks.forEach { $0?.cancel() }
+        for task in tasks { await waitForSenderResult(task) }
+    }
+
+    private func startTransfer(client: GRPCClient<Transport>) {
+        let previous = transferTask
+        previous?.cancel()
+        guard let recorder else { return }
+        transferTask = Task {
+            _ = await previous?.result
+            try? await self.transfer(recorder: recorder, client: client)
+        }
+    }
+
+    private func transfer(recorder: RecorderActor, client: GRPCClient<Transport>) async throws {
+        let currentManifest = await recorder.currentManifest()
+        let currentDirectory = await recorder.directory
+        var recordings: [(RecordingManifest, URL)] = [(currentManifest, currentDirectory)]
+        if let root = recordingStorageRoot,
+           let directories = try? FileManager.default.contentsOfDirectory(
+               at: root, includingPropertiesForKeys: [.isDirectoryKey]
+           ) {
+            for directory in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where directory.standardizedFileURL != currentDirectory.standardizedFileURL {
+                let manifestURL = directory.appendingPathComponent("manifest.json")
+                guard let data = try? Data(contentsOf: manifestURL),
+                      let manifest = try? JSONDecoder().decode(RecordingManifest.self, from: data)
+                else { continue }
+                recordings.append((manifest, directory))
+            }
+        }
+        var firstError: (any Error)?
+        for (manifest, recordingDirectory) in recordings {
+            do {
+                try await synchronize(
+                    manifest: manifest, recordingDirectory: recordingDirectory, client: client
+                )
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func synchronize(
+        manifest: RecordingManifest,
+        recordingDirectory: URL,
+        client: GRPCClient<Transport>
+    ) async throws {
+        let segments: [TransferSegment] = manifest.segments.compactMap { segment in
+            let state: IphoneRerun_V1_SegmentState
+            let filename: String
+            switch segment.state {
+            case .sealed, .uploadPartial, .verified:
+                state = .sealed
+                filename = "\(segment.segmentID).mcap"
+            case .recoveryNeeded where manifest.complete:
+                state = .recoveryCandidate
+                filename = "\(segment.segmentID).mcap.recovery"
+            default:
+                return nil
+            }
+            var descriptor = IphoneRerun_V1_SegmentDescriptor()
+            descriptor.recordingID = manifest.recordingID
+            descriptor.segmentID = segment.segmentID
+            descriptor.index = segment.index
+            descriptor.byteSize = segment.byteSize
+            descriptor.sha256 = segment.sha256
+            descriptor.state = state
+            return TransferSegment(
+                descriptor: descriptor,
+                fileURL: recordingDirectory.appendingPathComponent(filename)
+            )
+        }
+        guard !segments.isEmpty else { return }
+        let agent = try TransferAgent(
+            nodeID: identity.nodeID,
+            stateURL: recordingDirectory.appendingPathComponent("transfer-state.json"),
+            transport: GRPCTransferTransport(client: client),
+            metrics: { [weak self] in self?.currentTransferMetrics() ?? LiveTransferMetrics() }
+        )
+        try await agent.synchronize(recordingID: manifest.recordingID, segments: segments)
+    }
+
+    private nonisolated func currentTransferMetrics() -> LiveTransferMetrics {
+        let (active, depth) = captureState.withLock { ($0.active, $0.videoQueue?.count ?? 0) }
+        // With capture stopped there is no live path to protect, and the
+        // frozen last-submit timestamp would otherwise pause the stop-time
+        // transfer forever.
+        guard active else { return LiveTransferMetrics() }
+        let last = metrics.withLock { $0.lastLiveSubmitNs }
+        let age = last == 0 ? 0 : UInt64(max(0, NodeClock.nowNanoseconds() - last))
+        return LiveTransferMetrics(oldestLiveAgeNs: age, videoQueueDepth: depth)
+    }
+}
+
+private struct AnyQueueFinish: Sendable {
+    let action: @Sendable () -> Void
+    init<T: Sendable>(_ queue: BoundedSampleQueue<T>?) { action = { queue?.finish() } }
+    func finish() { action() }
 }
 
 extension NodeRuntime where Transport == HTTP2ClientTransport.Posix {
@@ -1195,7 +1442,11 @@ extension NodeRuntime where Transport == HTTP2ClientTransport.Posix {
             videoCapacity: videoCapacity,
             poseCapacity: poseCapacity,
             epochStore: epochStore,
-            callbacks: callbacks
+            callbacks: callbacks,
+            recordingStorageRoot: FileManager.default.urls(
+                for: .applicationSupportDirectory, in: .userDomainMask
+            )[0].appendingPathComponent("recordings", isDirectory: true),
+            recordingDefaults: .standard
         ) {
             try HTTP2ClientTransport.Posix(
                 target: .dns(host: target.host, port: target.port),

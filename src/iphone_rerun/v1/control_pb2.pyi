@@ -14,6 +14,7 @@ class ProtocolVersion(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PROTOCOL_VERSION_1: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_2: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_3: _ClassVar[ProtocolVersion]
+    PROTOCOL_VERSION_4: _ClassVar[ProtocolVersion]
 
 class NodeState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -31,6 +32,7 @@ PROTOCOL_VERSION_UNSPECIFIED: ProtocolVersion
 PROTOCOL_VERSION_1: ProtocolVersion
 PROTOCOL_VERSION_2: ProtocolVersion
 PROTOCOL_VERSION_3: ProtocolVersion
+PROTOCOL_VERSION_4: ProtocolVersion
 NODE_STATE_UNSPECIFIED: NodeState
 NODE_STATE_READY: NodeState
 NODE_STATE_STREAMING: NodeState
@@ -40,18 +42,34 @@ COMMAND_TYPE_START: CommandType
 COMMAND_TYPE_STOP: CommandType
 
 class NodeHello(_message.Message):
-    __slots__ = ("protocol_version", "node_id", "model", "camera", "capabilities")
+    __slots__ = ("protocol_version", "node_id", "model", "camera", "capabilities", "recording")
     PROTOCOL_VERSION_FIELD_NUMBER: _ClassVar[int]
     NODE_ID_FIELD_NUMBER: _ClassVar[int]
     MODEL_FIELD_NUMBER: _ClassVar[int]
     CAMERA_FIELD_NUMBER: _ClassVar[int]
     CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
+    RECORDING_FIELD_NUMBER: _ClassVar[int]
     protocol_version: ProtocolVersion
     node_id: str
     model: str
     camera: str
     capabilities: _capability_pb2.NodeCapabilities
-    def __init__(self, protocol_version: _Optional[_Union[ProtocolVersion, str]] = ..., node_id: _Optional[str] = ..., model: _Optional[str] = ..., camera: _Optional[str] = ..., capabilities: _Optional[_Union[_capability_pb2.NodeCapabilities, _Mapping]] = ...) -> None: ...
+    recording: RecordingState
+    def __init__(self, protocol_version: _Optional[_Union[ProtocolVersion, str]] = ..., node_id: _Optional[str] = ..., model: _Optional[str] = ..., camera: _Optional[str] = ..., capabilities: _Optional[_Union[_capability_pb2.NodeCapabilities, _Mapping]] = ..., recording: _Optional[_Union[RecordingState, _Mapping]] = ...) -> None: ...
+
+class RecordingState(_message.Message):
+    __slots__ = ("recording_id", "active", "segment_index", "incomplete", "detail")
+    RECORDING_ID_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_FIELD_NUMBER: _ClassVar[int]
+    SEGMENT_INDEX_FIELD_NUMBER: _ClassVar[int]
+    INCOMPLETE_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_FIELD_NUMBER: _ClassVar[int]
+    recording_id: str
+    active: bool
+    segment_index: int
+    incomplete: bool
+    detail: str
+    def __init__(self, recording_id: _Optional[str] = ..., active: _Optional[bool] = ..., segment_index: _Optional[int] = ..., incomplete: _Optional[bool] = ..., detail: _Optional[str] = ...) -> None: ...
 
 class Welcome(_message.Message):
     __slots__ = ("protocol_version", "session_id")
@@ -80,7 +98,7 @@ class CommandAck(_message.Message):
     def __init__(self, command_id: _Optional[str] = ..., applied_state: _Optional[_Union[NodeState, str]] = ..., error: _Optional[str] = ...) -> None: ...
 
 class NodeStatus(_message.Message):
-    __slots__ = ("state", "stream_epoch", "last_sequence", "local_drops", "last_capture_to_send_ns", "last_error", "streams", "thermal_state", "battery_level", "applied_configuration")
+    __slots__ = ("state", "stream_epoch", "last_sequence", "local_drops", "last_capture_to_send_ns", "last_error", "streams", "thermal_state", "battery_level", "applied_configuration", "recording")
     STATE_FIELD_NUMBER: _ClassVar[int]
     STREAM_EPOCH_FIELD_NUMBER: _ClassVar[int]
     LAST_SEQUENCE_FIELD_NUMBER: _ClassVar[int]
@@ -91,6 +109,7 @@ class NodeStatus(_message.Message):
     THERMAL_STATE_FIELD_NUMBER: _ClassVar[int]
     BATTERY_LEVEL_FIELD_NUMBER: _ClassVar[int]
     APPLIED_CONFIGURATION_FIELD_NUMBER: _ClassVar[int]
+    RECORDING_FIELD_NUMBER: _ClassVar[int]
     state: NodeState
     stream_epoch: int
     last_sequence: int
@@ -101,7 +120,8 @@ class NodeStatus(_message.Message):
     thermal_state: _capability_pb2.ThermalState
     battery_level: float
     applied_configuration: _capability_pb2.AppliedConfiguration
-    def __init__(self, state: _Optional[_Union[NodeState, str]] = ..., stream_epoch: _Optional[int] = ..., last_sequence: _Optional[int] = ..., local_drops: _Optional[int] = ..., last_capture_to_send_ns: _Optional[int] = ..., last_error: _Optional[str] = ..., streams: _Optional[_Iterable[_Union[_capability_pb2.StreamTelemetry, _Mapping]]] = ..., thermal_state: _Optional[_Union[_capability_pb2.ThermalState, str]] = ..., battery_level: _Optional[float] = ..., applied_configuration: _Optional[_Union[_capability_pb2.AppliedConfiguration, _Mapping]] = ...) -> None: ...
+    recording: RecordingState
+    def __init__(self, state: _Optional[_Union[NodeState, str]] = ..., stream_epoch: _Optional[int] = ..., last_sequence: _Optional[int] = ..., local_drops: _Optional[int] = ..., last_capture_to_send_ns: _Optional[int] = ..., last_error: _Optional[str] = ..., streams: _Optional[_Iterable[_Union[_capability_pb2.StreamTelemetry, _Mapping]]] = ..., thermal_state: _Optional[_Union[_capability_pb2.ThermalState, str]] = ..., battery_level: _Optional[float] = ..., applied_configuration: _Optional[_Union[_capability_pb2.AppliedConfiguration, _Mapping]] = ..., recording: _Optional[_Union[RecordingState, _Mapping]] = ...) -> None: ...
 
 class Configure(_message.Message):
     __slots__ = ("command_id", "request")

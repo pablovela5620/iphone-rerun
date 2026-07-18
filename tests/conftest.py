@@ -1,6 +1,7 @@
 """Shared fixtures for the coordinator test suite."""
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import grpc
 import pytest
@@ -10,9 +11,11 @@ from iphone_rerun.v1 import service_pb2_grpc
 
 
 @pytest.fixture
-async def coordinator() -> AsyncIterator[CoordinatorServer]:
+async def coordinator(tmp_path: Path) -> AsyncIterator[CoordinatorServer]:
     """Yield a started loopback coordinator, stopped on teardown."""
-    server: CoordinatorServer = CoordinatorServer(host="127.0.0.1", port=0)
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, transfer_root=tmp_path / "transfer",
+    )
     await server.start()
     yield server
     await server.stop()

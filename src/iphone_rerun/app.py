@@ -38,11 +38,12 @@ from iphone_rerun.status import (
     AppliedStreamStatus,
     CapabilityStatus,
     CoordinatorStatus,
+    RecordingStatus,
     StreamStatus,
 )
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 3
+STATUS_SCHEMA_VERSION: Final[int] = 4
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 # Cross-language capture-mode contract with Swift CaptureMode.cameraName.
@@ -81,7 +82,7 @@ def build_status(
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-three status snapshot.
+        Typed schema-version-four status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -146,6 +147,13 @@ def build_status(
         },
         thermal_state=health.thermal_state,
         battery_level=health.battery_level,
+        recording=RecordingStatus(
+            recording_id=health.recording.recording_id,
+            active=health.recording.active,
+            segment_index=health.recording.segment_index,
+            incomplete=health.recording.incomplete,
+            detail=health.recording.detail,
+        ),
         association_matches=health.association_matches,
         association_video_orphans=health.association_video_orphans,
         association_pose_orphans=health.association_pose_orphans,
@@ -206,7 +214,7 @@ class CoordinatorRuntime:
             f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}",
             flush=True,
         )
-        self.logger.log_status("Waiting for a V3 sensor node")
+        self.logger.log_status("Waiting for a V4 sensor node")
         self.fanout: ChunkFanout = ChunkFanout()
         drain_thread: threading.Thread = threading.Thread(
             target=self._drain_forever,
@@ -424,19 +432,27 @@ class CoordinatorRuntime:
         health: NodeHealth = self.server.health
         age_seconds: float | None = health.last_frame_age_seconds(time.monotonic())
         age_text: str = "—" if age_seconds is None else f"{age_seconds:.1f} s"
+        recording_text: str = "inactive"
+        if health.recording.active:
+            recording_text = (
+                f"{health.recording.recording_id or '—'} · segment "
+                f"{health.recording.segment_index}"
+                f"{' · incomplete' if health.recording.incomplete else ''}"
+            )
         return (
             f"**State:** {health.state} · **Session:** {health.session_id or '—'} · "
             f"**Node:** {health.node_id or '—'} ({health.model or '—'}, {health.camera or '—'})  \n"
             f"**Epoch:** {health.stream_epoch} · **Sequence:** {health.last_sequence} · "
             f"**Rate:** {health.approx_rate_hz:.1f} Hz · **Samples/keyframes:** "
             f"{health.sample_count}/{health.keyframe_count} · **Age:** {age_text}  \n"
+            f"**Recording:** {recording_text}  \n"
             f"**Drops local/observed:** {health.local_drops}/{health.observed_drops} · "
             f"**Capture→send mean/max:** {health.capture_to_send_ms_mean:.2f}/"
             f"{health.capture_to_send_ms_max:.2f} ms · **Last error:** {health.last_error or '—'}"
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-three status snapshot."""
+        """Return the latest schema-version-four status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(
@@ -476,20 +492,20 @@ class CoordinatorRuntime:
                     worker_thread.join(timeout=2.0)
 
 
-def _set_watching(active: bool) -> "tuple[gr.Button, gr.Button]":
-    """Return watch-button interactivity for the given viewer state.
+def _set_capturing(active: bool) -> "tuple[gr.Button, gr.Button]":
+    """Return capture-button interactivity for the given capture state.
 
     Args:
-        active: Whether a viewer stream is running.
+        active: Whether capture (and its live view) is running.
 
     Returns:
-        Updated (watch_start, watch_stop) button states.
+        Updated (capture_start, capture_stop) button states.
     """
     return gr.Button(interactive=not active), gr.Button(interactive=active)
 
 
 def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
-    """Build capture controls and independently cancellable viewer controls."""
+    """Build one capture control whose live view starts and stops with it."""
     blocks: gr.Blocks
     with gr.Blocks(title="iPhone Rerun") as blocks:
         gr.Markdown("# iPhone Rerun")
@@ -497,9 +513,7 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
         gr.Markdown("## Device capture")
         with gr.Row():
             capture_start: gr.Button = gr.Button("Start capture", variant="primary")
-            capture_stop: gr.Button = gr.Button("Stop capture")
-        capture_start.click(fn=runtime.start_capture, show_progress="hidden")
-        capture_stop.click(fn=runtime.stop_capture, show_progress="hidden")
+            capture_stop: gr.Button = gr.Button("Stop capture", interactive=False)
         gr.Markdown("## Optional streams")
         with gr.Row():
             imu_enabled: gr.Checkbox = gr.Checkbox(True, label="IMU")
@@ -512,15 +526,14 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             show_progress="hidden",
             api_name="apply_configuration",
         )
-        gr.Markdown("## Viewer")
-        with gr.Row():
-            watch_start: gr.Button = gr.Button("Watch live", variant="primary")
-            watch_stop: gr.Button = gr.Button("Stop watching", interactive=False)
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
-        start_event = watch_start.click(
-            fn=lambda: _set_watching(True),
-            outputs=[watch_start, watch_stop],
+        start_event = capture_start.click(
+            fn=runtime.start_capture,
+            show_progress="hidden",
+        ).then(
+            fn=lambda: _set_capturing(True),
+            outputs=[capture_start, capture_stop],
             show_progress="hidden",
         ).then(
             fn=runtime.stream_chunks,
@@ -528,13 +541,25 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             show_progress="hidden",
             concurrency_limit=None,
         )
-        watch_stop.click(
-            fn=lambda: _set_watching(False),
-            outputs=[watch_start, watch_stop],
+        capture_stop.click(
+            fn=runtime.stop_capture,
             show_progress="hidden",
             cancels=[start_event],
+        ).then(
+            fn=lambda: _set_capturing(False),
+            outputs=[capture_start, capture_stop],
+            show_progress="hidden",
         )
-        timer.tick(fn=runtime.status_markdown, outputs=status, show_progress="hidden")
+        def refresh() -> "tuple[str, gr.Button, gr.Button]":
+            """Status text plus truthful button states for reloads/auto-start."""
+            capturing: bool = runtime.server.health.state == "streaming"
+            return (runtime.status_markdown(), *_set_capturing(capturing))
+
+        timer.tick(
+            fn=refresh,
+            outputs=[status, capture_start, capture_stop],
+            show_progress="hidden",
+        )
     return blocks
 
 

@@ -1,4 +1,4 @@
-"""Async gRPC coordinator for the V3 sensor protocol."""
+"""Async gRPC coordinator for the V4 sensor protocol."""
 
 import asyncio
 import time
@@ -6,6 +6,7 @@ from _thread import LockType
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from threading import Lock
 from typing import Any, Final, Literal, TypeAlias
 from uuid import uuid4
@@ -13,6 +14,12 @@ from uuid import uuid4
 import grpc
 
 from iphone_rerun.association import AssociationStats
+from iphone_rerun.observations import (
+    LiveObservationSidecar,
+    ObservedIdentity,
+    read_live_observations,
+    write_live_observations,
+)
 from iphone_rerun.samples import (
     ConfidenceSampleEvent,
     DepthSampleEvent,
@@ -28,6 +35,7 @@ from iphone_rerun.streams import (
     POSE_ARKIT,
     VIDEO_ULTRAWIDE,
 )
+from iphone_rerun.transfer_server import TransferServicer
 from iphone_rerun.v1 import (
     capability_pb2,
     common_pb2,
@@ -36,6 +44,7 @@ from iphone_rerun.v1 import (
     imu_pb2,
     pose_pb2,
     service_pb2_grpc,
+    transfer_pb2_grpc,
     video_pb2,
 )
 
@@ -128,6 +137,33 @@ class AppliedStreamHealth:
     """Human-readable application detail."""
 
 
+@dataclass(frozen=True, slots=True)
+class RecordingHealth:
+    """Node-owned local recording state surfaced by the coordinator."""
+
+    recording_id: str = ""
+    """Stable node-generated recording identifier."""
+    active: bool = False
+    """Whether device-local recording is active."""
+    segment_index: int = 0
+    """Currently open or most recent segment index."""
+    incomplete: bool = False
+    """Whether the recording has a known authoritative gap or partial."""
+    detail: str = ""
+    """Machine-readable incomplete-state detail."""
+
+
+def _recording_from_proto(recording: control_pb2.RecordingState) -> RecordingHealth:
+    """Map a protobuf recording state into the domain health boundary."""
+    return RecordingHealth(
+        recording_id=recording.recording_id,
+        active=recording.active,
+        segment_index=recording.segment_index,
+        incomplete=recording.incomplete,
+        detail=recording.detail,
+    )
+
+
 def _applied_from_proto(
     streams: Iterable[capability_pb2.AppliedStreamConfig],
 ) -> dict[str, AppliedStreamHealth]:
@@ -208,6 +244,8 @@ class NodeHealth:
     """Pose orphans evicted from bounded verification state."""
     logging_dropped_events: int = 0
     """Disposable live-logging events dropped by the coordinator worker."""
+    recording: RecordingHealth = field(default_factory=RecordingHealth)
+    """Latest node-owned device-local recording state."""
 
     def last_frame_age_seconds(self, now: float) -> float | None:
         """Return elapsed time since the latest accepted sample.
@@ -224,7 +262,7 @@ class NodeHealth:
 
 
 class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
-    """V3 coordinator service and its process-lifetime session state."""
+    """V4 coordinator service and its process-lifetime session state."""
 
     def __init__(
         self,
@@ -236,6 +274,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         on_depth: Callable[[DepthSampleEvent], None] | None = None,
         on_confidence: Callable[[ConfidenceSampleEvent], None] | None = None,
         auto_start: bool = True,
+        transfer_root: Path = Path("coordinator-recordings"),
     ) -> None:
         """Configure an unstarted coordinator.
 
@@ -248,6 +287,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             on_depth: Synchronous callback for each accepted depth event.
             on_confidence: Synchronous callback for each accepted confidence event.
             auto_start: Whether a valid hello is immediately followed by START.
+            transfer_root: Durable staging and accepted-segment root.
         """
         self._host: str = host
         self._requested_port: int = port
@@ -258,6 +298,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._on_depth: Callable[[DepthSampleEvent], None] = on_depth or (lambda _event: None)
         self._on_confidence: Callable[[ConfidenceSampleEvent], None] = on_confidence or (lambda _event: None)
         self.auto_start: bool = auto_start
+        self.transfer: TransferServicer = TransferServicer(transfer_root)
+        self._observation_root: Path = transfer_root / "observations"
+        self._observed_identities_by_recording: dict[str, set[ObservedIdentity]] = {}
         self.session_id: str = uuid4().hex
         self._server: grpc.aio.Server | None = None
         self._health: NodeHealth = NodeHealth(session_id=self.session_id)
@@ -353,6 +396,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             raise RuntimeError("coordinator server is already started")
         server: grpc.aio.Server = grpc.aio.server()
         service_pb2_grpc.add_CoordinatorServiceServicer_to_server(self, server)
+        transfer_pb2_grpc.add_TransferServiceServicer_to_server(self.transfer, server)
         bound_port: int = server.add_insecure_port(f"{self._host}:{self._requested_port}")
         if bound_port == 0:
             raise RuntimeError("failed to bind coordinator server")
@@ -477,10 +521,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
             return
         hello: control_pb2.NodeHello = first_message.hello
-        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_3:
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_4:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_3}",
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_4}",
             )
             return
 
@@ -517,6 +561,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 for stream in hello.capabilities.streams
             }
             self._health.last_error = ""
+            self._health.recording = _recording_from_proto(hello.recording)
 
         consumer_task: asyncio.Task[None] = asyncio.create_task(
             self._consume_control(
@@ -529,7 +574,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_4,
                     session_id=self.session_id,
                 )
             )
@@ -561,6 +606,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._command_queue = None
                 with self._health_lock:
                     self._health.state = "disconnected"
+                self._persist_live_observations(hello.recording.recording_id)
 
     async def _consume_control(
         self,
@@ -628,8 +674,20 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             control_pb2.NODE_STATE_STREAMING: "streaming",
             control_pb2.NODE_STATE_ERROR: "error",
         }
+        recording_to_persist: str = ""
         with self._health_lock:
             previous_state: HealthState = self._health.state
+            previous_recording: RecordingHealth = self._health.recording
+            updated_recording: RecordingHealth = _recording_from_proto(status.recording)
+            if (
+                previous_recording.active
+                and previous_recording.recording_id
+                and (
+                    not updated_recording.active
+                    or updated_recording.recording_id != previous_recording.recording_id
+                )
+            ):
+                recording_to_persist = previous_recording.recording_id
             self._health.state = state_names.get(status.state, "connected")
             self._health.stream_epoch = status.stream_epoch
             self._health.last_sequence = status.last_sequence
@@ -641,6 +699,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 "unspecified",
             )
             self._health.battery_level = status.battery_level
+            self._health.recording = updated_recording
             self._health.applied_configuration = self._validated_applied_configuration(
                 status.applied_configuration.streams
             )
@@ -666,6 +725,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._streaming_since_monotonic = time.monotonic()
             elif self._health.state != "streaming":
                 self._streaming_since_monotonic = None
+        if recording_to_persist:
+            self._persist_live_observations(recording_to_persist)
 
     async def StreamVideo(
         self,
@@ -913,7 +974,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             or abs(sample.unit_scale - 0.001) > 1e-9
             or sample.invalid_value != 0
         ):
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid V3 depth image")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid V4 depth image")
 
     async def _require_active_peer(self, context: Any, stream_name: str) -> None:
         """Require a data RPC to share the current Control transport peer."""
@@ -945,6 +1006,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         with self._health_lock:
             active_node_id: str = self._health.node_id
             admission_camera: str = self._health.camera
+            recording_id: str = self._health.recording.recording_id
             control_generation: int = self._control_generation
             if expected_stream_id is None:
                 expected_stream_id = next(
@@ -1014,7 +1076,42 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._stream_health(identity).observed_drops += 1
             return None
         self._last_capture_ids[sequence_key] = identity.capture_id
+        if recording_id:
+            self._observed_identities_by_recording.setdefault(recording_id, set()).add(
+                ObservedIdentity(
+                    node_id=identity.node_id,
+                    stream_id=identity.stream_id,
+                    epoch=identity.stream_epoch,
+                    sequence=identity.sequence,
+                    capture_id=identity.capture_id,
+                    source_timestamp_ns=identity.source_timestamp_ns,
+                )
+            )
         return gap, time.monotonic(), admission_camera, control_generation
+
+    def _persist_live_observations(self, recording_id: str = "") -> None:
+        """Persist this coordinator session's accepted live identities."""
+        if not recording_id:
+            with self._health_lock:
+                recording_id = self._health.recording.recording_id
+        if not recording_id:
+            return
+        sidecar_path: Path = self._observation_root / f"{self.session_id}-{recording_id}.json"
+        identities: set[ObservedIdentity] = set(
+            self._observed_identities_by_recording.get(recording_id, set())
+        )
+        existing: LiveObservationSidecar | None = read_live_observations(sidecar_path)
+        if existing is not None and existing.recording_id == recording_id:
+            identities.update(existing.identities)
+        sidecar: LiveObservationSidecar = LiveObservationSidecar(
+            session_id=self.session_id,
+            recording_id=recording_id,
+            identities=sorted(identities),
+        )
+        write_live_observations(sidecar_path, sidecar)
+        # Persisted identities are never re-read in this process; dropping
+        # them bounds memory across long-lived multi-recording coordinators.
+        self._observed_identities_by_recording.pop(recording_id, None)
 
     def _record_accepted_sample(
         self,

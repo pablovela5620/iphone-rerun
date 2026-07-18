@@ -1,4 +1,4 @@
-"""Synthetic V3 gRPC sensor node for lifecycle and soak testing."""
+"""Synthetic V4 gRPC sensor node for lifecycle and soak testing."""
 
 import asyncio
 import time
@@ -143,7 +143,7 @@ class SyntheticNode:
         await request_queue.put(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_3,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_4,
                     node_id=NODE_ID,
                     model="synthetic",
                     camera="pattern",

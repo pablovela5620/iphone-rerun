@@ -474,14 +474,14 @@ async def test_unknown_camera_auto_start_admits_and_logs_advertised_video(
             super().__init__()
             self.rotation_cameras: list[CameraMode | str] = []
 
-        def rotate_recording(self, camera: CameraMode | str) -> str:
-            self.rotation_cameras.append(camera)
+        def rotate_recording(self, cameras: list[CameraMode | str]) -> str:
+            self.rotation_cameras.extend(cameras)
             self.recording_id = "legacy-recording"
             return self.recording_id
 
     logger: LegacyCameraLogger = LegacyCameraLogger()
     runtime: CoordinatorRuntime = make_runtime(logger=logger, server=coordinator)
-    coordinator._on_capture_start = runtime._rotate_recording
+    coordinator._on_capture_start = lambda camera: runtime._rotate_recording([camera])
     coordinator._on_sample = runtime._on_video
 
     async with live_control(

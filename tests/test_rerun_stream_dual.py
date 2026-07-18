@@ -102,7 +102,9 @@ def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layo
     assert "video/synthetic-cam/wide/pinhole_lowres" not in paths
     assert paths.count("video/synthetic-cam/wide/pinhole_lowres/depth") == 1
     assert len(recording.blueprints) == 1
-    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(CameraMode.DUAL, True)
+    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(
+        "synthetic-cam", CameraMode.DUAL, True
+    )
     assert logger._dual.last_depth_by_node["synthetic-cam"] == DepthMapSnapshot(
         width=256,
         height=192,
@@ -180,7 +182,9 @@ def test_interleaved_dual_video_preserves_depth_blueprint_upgrade() -> None:
     logger.log_video(replace(video, sequence=3, capture_id=3), camera=CameraMode.DUAL)
 
     assert len(recording.blueprints) == 2
-    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(CameraMode.DUAL, True)
+    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(
+        "synthetic-cam", CameraMode.DUAL, True
+    )
 
 
 def test_dual_lidar_replay_resends_lowres_pinhole_and_depth_layout() -> None:

@@ -203,7 +203,7 @@ def test_rotation_discards_queued_and_in_flight_events_from_previous_recording()
         old, CameraMode.ARKIT, 1, recording_generation=0
     )
 
-    runtime._rotate_recording("arkit-rgb")
+    runtime._rotate_recording(["arkit-rgb"])
     runtime._log_event(in_flight)
     assert runtime._logging_queue.get(timeout=0.0) is None
 
@@ -240,7 +240,7 @@ def test_rotation_is_skipped_when_previous_generation_logging_is_stuck(
     )
 
     started_at: float = time.monotonic()
-    rotated: bool = runtime._rotate_recording("rear-dual")
+    rotated: bool = runtime._rotate_recording(["rear-dual"])
     elapsed: float = time.monotonic() - started_at
 
     assert elapsed < 2.5
@@ -266,7 +266,7 @@ def test_rotation_failure_keeps_current_recording(
         queue_capacity=2,
     )
 
-    rotated: bool = runtime._rotate_recording("arkit-rgb")
+    rotated: bool = runtime._rotate_recording(["arkit-rgb"])
 
     assert rotated is False
     assert runtime._logging_generation == 1

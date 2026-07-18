@@ -1,6 +1,8 @@
 """Thread-safe bridge from ingest samples to a Rerun binary stream."""
 
+import time
 from _thread import LockType
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Final, Protocol, Self, assert_never, runtime_checkable
@@ -11,8 +13,9 @@ import rerun as rr
 from rerun.recording_stream import BinaryStream
 
 from iphone_rerun.arkit_logging import ArkitNodeLogger
-from iphone_rerun.blueprint import make_node_blueprint
+from iphone_rerun.blueprint import make_composed_blueprint
 from iphone_rerun.camera_geometry import BlueprintLayout, NodeMode
+from iphone_rerun.clock_map import ClockRegistry, ClockSync
 from iphone_rerun.dual_logging import DepthMapSnapshot, DualRigLogger
 from iphone_rerun.samples import (
     ArkitPoseEvent,
@@ -35,22 +38,40 @@ from iphone_rerun.streams import (
 )
 
 TRAJECTORY_CAPACITY: Final[int] = 2000
+NODE_PALETTE: Final[tuple[tuple[int, int, int], ...]] = (
+    (0, 114, 178),
+    (230, 159, 0),
+    (0, 158, 115),
+    (204, 121, 167),
+    (86, 180, 233),
+    (213, 94, 0),
+    (240, 228, 66),
+    (0, 0, 0),
+)
+"""Colorblind-safe node identity colors in first-seen order."""
 
 
 def _mode_application_id(
     application_id: str,
-    camera_mode: CameraMode | str | None,
+    camera_modes: Sequence[CameraMode | str],
 ) -> str:
-    """Return the stable viewer application identifier for a capture mode."""
-    match camera_mode:
-        case CameraMode.ARKIT:
-            return f"{application_id}-arkit"
-        case CameraMode.DUAL:
-            return f"{application_id}-dual"
-        case CameraMode.ULTRAWIDE | None:
-            return application_id
-        case _:
-            return application_id
+    """Return the viewer application identifier for a node-mode multiset."""
+    tokens: list[str] = []
+    camera_mode: CameraMode | str
+    for camera_mode in camera_modes:
+        match camera_mode:
+            case CameraMode.ARKIT:
+                tokens.append("arkit")
+            case CameraMode.DUAL:
+                tokens.append("dual")
+            case CameraMode.ULTRAWIDE:
+                tokens.append("ultrawide")
+            case _:
+                tokens.append("legacy")
+    if not tokens:
+        return application_id
+    token_suffix: str = "+".join(sorted(tokens))
+    return f"{application_id}-{token_suffix}"
 
 
 @runtime_checkable
@@ -77,17 +98,20 @@ class BinarySink(Protocol):
 
 @dataclass(slots=True)
 class BlueprintSender:
-    """Deduplicate and replay per-node viewer layouts."""
+    """Deduplicate and replay the current composed viewer layout."""
 
     recording: RecordingSink
     """Recording receiving viewer blueprints."""
     layouts_by_node: dict[str, BlueprintLayout] = field(default_factory=dict)
     """Latest layout sent for each node."""
+    _sent_key: frozenset[BlueprintLayout] | None = None
+    """Membership, mode, and depth set represented by the last blueprint."""
 
     def reset(self, recording: RecordingSink) -> None:
         """Reset layout state and switch the recording sink."""
         self.recording = recording
         self.layouts_by_node.clear()
+        self._sent_key = None
 
     def send(
         self,
@@ -104,15 +128,18 @@ class BlueprintSender:
             if has_depth is None and existing is not None and existing.camera == camera
             else bool(has_depth)
         )
-        layout: BlueprintLayout = BlueprintLayout(camera=camera, has_depth=resolved_depth)
-        if force or existing != layout:
-            self.recording.send_blueprint(make_node_blueprint(node_id, camera, has_depth=resolved_depth))
-            self.layouts_by_node[node_id] = layout
+        layout: BlueprintLayout = BlueprintLayout(node_id=node_id, camera=camera, has_depth=resolved_depth)
+        self.layouts_by_node[node_id] = layout
+        current_key: frozenset[BlueprintLayout] = frozenset(self.layouts_by_node.values())
+        if force or self._sent_key != current_key:
+            self.recording.send_blueprint(make_composed_blueprint(list(current_key)))
+            self._sent_key = current_key
 
     def replay(self) -> None:
-        """Resend every current layout for a late-joining viewer."""
-        for node_id, layout in sorted(self.layouts_by_node.items()):
-            self.send(node_id, layout.camera, has_depth=layout.has_depth, force=True)
+        """Resend the current composed layout once for a late-joining viewer."""
+        if self.layouts_by_node:
+            self.recording.send_blueprint(make_composed_blueprint(list(self.layouts_by_node.values())))
+            self._sent_key = frozenset(self.layouts_by_node.values())
 
 
 @dataclass(slots=True)
@@ -134,10 +161,20 @@ class VideoLogger:
     """Stable base used to derive mode-scoped application identifiers."""
     _recording_id: str
     """Identifier of the active viewer recording."""
+    clock_registry: ClockRegistry = field(default_factory=ClockRegistry)
+    """Latest node-to-coordinator clock mappings."""
     _pending_bytes: bytes = b""
     """Unread tail bytes retained across rotation."""
-    _base_timestamp_ns_by_node: dict[str, int] = field(default_factory=dict)
-    """First source timestamp per node."""
+    _base_mapped_ns: int | None = None
+    """First coordinator-mapped timestamp shared by every node."""
+    _fallback_offset_ns_by_node: dict[str, int] = field(default_factory=dict)
+    """Arrival-anchored offset retained for nodes without synchronization."""
+    _logged_sync_by_node: dict[str, ClockSync] = field(default_factory=dict)
+    """Last synchronization values emitted into this recording."""
+    _color_by_node: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    """Stable first-seen identity color for each node in this recording."""
+    _styled_imu_paths: set[str] = field(default_factory=set)
+    """IMU scalar entities whose static series style has been logged."""
     _latest_time_seconds: float = 0.0
     """Latest normalized timeline position."""
     trajectory_capacity: int = TRAJECTORY_CAPACITY
@@ -158,12 +195,13 @@ class VideoLogger:
         self._blueprints = BlueprintSender(self.recording)
 
     @classmethod
-    def create(cls, application_id: str) -> Self:
+    def create(cls, application_id: str, clock_registry: ClockRegistry | None = None) -> Self:
         """Create a recording backed by a readable binary stream."""
         recording_id: str = uuid4().hex
         recording: rr.RecordingStream = rr.RecordingStream(application_id=application_id, recording_id=recording_id)
         stream: BinaryStream = recording.binary_stream()
-        return cls(recording, stream, Lock(), application_id, recording_id)
+        registry: ClockRegistry = clock_registry if clock_registry is not None else ClockRegistry()
+        return cls(recording, stream, Lock(), application_id, recording_id, clock_registry=registry)
 
     @property
     def recording_id(self) -> str:
@@ -173,7 +211,7 @@ class VideoLogger:
 
     def rotate_recording(
         self,
-        camera_mode: CameraMode | str | None = None,
+        camera_modes: Sequence[CameraMode | str] = (),
     ) -> str:
         """Start a fresh viewer recording while preserving unread old bytes."""
         with self._lock:
@@ -182,7 +220,7 @@ class VideoLogger:
                 self._pending_bytes += old_tail
             recording_id: str = uuid4().hex
             recording: rr.RecordingStream = rr.RecordingStream(
-                application_id=_mode_application_id(self.application_id, camera_mode), recording_id=recording_id
+                application_id=_mode_application_id(self.application_id, camera_modes), recording_id=recording_id
             )
             self.recording = recording
             self.stream = recording.binary_stream()
@@ -192,7 +230,11 @@ class VideoLogger:
 
     def _reset_recording_state(self) -> None:
         """Reset facade and collaborator state for a new recording."""
-        self._base_timestamp_ns_by_node.clear()
+        self._base_mapped_ns = None
+        self._fallback_offset_ns_by_node.clear()
+        self._logged_sync_by_node.clear()
+        self._color_by_node.clear()
+        self._styled_imu_paths.clear()
         self._latest_time_seconds = 0.0
         self._mode_by_node.clear()
         self._arkit.reset(self.recording)
@@ -265,12 +307,43 @@ class VideoLogger:
         """Log raw acceleration and angular velocity as scalar components."""
         with self._lock:
             self._set_time(sample)
+            color_rgb: tuple[int, int, int] = self._node_color(sample.node_id)
             axis: str
             value: float
             for axis, value in zip("xyz", sample.acceleration_xyz, strict=True):
-                self.recording.log(f"imu/accel/{axis}", rr.Scalars(value))
+                entity_path: str = f"imu/{sample.node_id}/accel/{axis}"
+                self._ensure_imu_style(entity_path, sample.node_id, "accel", axis, color_rgb)
+                self.recording.log(entity_path, rr.Scalars(value))
             for axis, value in zip("xyz", sample.angular_velocity_xyz, strict=True):
-                self.recording.log(f"imu/gyro/{axis}", rr.Scalars(value))
+                entity_path = f"imu/{sample.node_id}/gyro/{axis}"
+                self._ensure_imu_style(entity_path, sample.node_id, "gyro", axis, color_rgb)
+                self.recording.log(entity_path, rr.Scalars(value))
+
+    def _node_color(self, node_id: str) -> tuple[int, int, int]:
+        """Return the recording-stable palette color assigned to one node."""
+        color_rgb: tuple[int, int, int] | None = self._color_by_node.get(node_id)
+        if color_rgb is None:
+            color_rgb = NODE_PALETTE[len(self._color_by_node) % len(NODE_PALETTE)]
+            self._color_by_node[node_id] = color_rgb
+            self._arkit.set_node_color(node_id, color_rgb)
+        return color_rgb
+
+    def _ensure_imu_style(
+        self,
+        entity_path: str,
+        node_id: str,
+        measurement: str,
+        axis: str,
+        color_rgb: tuple[int, int, int],
+    ) -> None:
+        """Log one static series style for an IMU scalar entity."""
+        if entity_path not in self._styled_imu_paths:
+            self.recording.log(
+                entity_path,
+                rr.SeriesLines(colors=[color_rgb], names=[f"{node_id} {measurement} {axis}"]),
+                static=True,
+            )
+            self._styled_imu_paths.add(entity_path)
 
     def log_arkit_depth(self, sample: DepthSampleEvent, pose: ArkitPoseEvent | None) -> None:
         """Log ARKit depth at its posed or standalone entity path."""
@@ -327,15 +400,32 @@ class VideoLogger:
     def _set_time(
         self, sample: VideoSampleEvent | PoseSampleEvent | ImuSampleEvent | DepthSampleEvent | ConfidenceSampleEvent
     ) -> float:
-        """Set the normalized per-node source-timestamp timeline."""
-        return self._set_node_time(sample.node_id, sample.source_timestamp_ns)
+        """Set the normalized shared timeline using sample receive metadata."""
+        arrival_ns: int = round(sample.receive_monotonic * 1_000_000_000.0)
+        return self._set_node_time(sample.node_id, sample.source_timestamp_ns, arrival_ns=arrival_ns)
 
-    def _set_node_time(self, node_id: str, source_timestamp_ns: int) -> float:
-        """Set normalized time from payload-free node timestamp metadata."""
-        base_timestamp_ns: int = self._base_timestamp_ns_by_node.setdefault(node_id, source_timestamp_ns)
-        relative_seconds: float = (source_timestamp_ns - base_timestamp_ns) / 1_000_000_000.0
+    def _set_node_time(self, node_id: str, source_timestamp_ns: int, *, arrival_ns: int | None = None) -> float:
+        """Map one node timestamp onto the recording's shared timeline."""
+        sync: ClockSync | None = self.clock_registry.sync(node_id)
+        if sync is None:
+            received_ns: int = time.monotonic_ns() if arrival_ns is None else arrival_ns
+            fallback_offset_ns: int = self._fallback_offset_ns_by_node.setdefault(
+                node_id, received_ns - source_timestamp_ns
+            )
+            mapped_ns: int = source_timestamp_ns + fallback_offset_ns
+        else:
+            mapped_ns = source_timestamp_ns + sync.offset_ns
+        if self._base_mapped_ns is None:
+            self._base_mapped_ns = mapped_ns
+        relative_seconds: float = (mapped_ns - self._base_mapped_ns) / 1_000_000_000.0
         self._latest_time_seconds = relative_seconds
         self.recording.set_time("video", duration=relative_seconds)
+        if sync is not None and self._logged_sync_by_node.get(node_id) != sync:
+            self.recording.log(f"sync/{node_id}/offset_ms", rr.Scalars(sync.offset_ns / 1_000_000.0))
+            self.recording.log(
+                f"sync/{node_id}/uncertainty_ms", rr.Scalars(sync.uncertainty_ns / 1_000_000.0)
+            )
+            self._logged_sync_by_node[node_id] = sync
         return relative_seconds
 
     def _record_mode(
@@ -344,6 +434,7 @@ class VideoLogger:
         camera: CameraMode | str,
     ) -> None:
         """Track node mode and discard snapshots invalidated by transitions."""
+        self._node_color(sample.node_id)
         previous: NodeMode | None = self._mode_by_node.get(sample.node_id)
         match camera:
             case CameraMode.DUAL:

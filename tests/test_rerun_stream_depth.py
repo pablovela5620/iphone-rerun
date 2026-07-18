@@ -69,11 +69,22 @@ def test_imu_depth_and_confidence_map_to_v45_entity_paths() -> None:
         associated_with_depth=True,
     )
 
-    paths: list[str] = [path for path, _archetype, _static in recording.logs]
-    assert paths[:6] == [
-        "imu/accel/x", "imu/accel/y", "imu/accel/z",
-        "imu/gyro/x", "imu/gyro/y", "imu/gyro/z",
+    scalar_paths: list[str] = [
+        path for path, archetype, _static in recording.logs if isinstance(archetype, rr.Scalars)
     ]
+    assert scalar_paths[:6] == [
+        "imu/phone/accel/x", "imu/phone/accel/y", "imu/phone/accel/z",
+        "imu/phone/gyro/x", "imu/phone/gyro/y", "imu/phone/gyro/z",
+    ]
+    series_styles: list[tuple[str, rr.SeriesLines, bool]] = [
+        (path, archetype, static)
+        for path, archetype, static in recording.logs
+        if isinstance(archetype, rr.SeriesLines)
+    ]
+    assert len(series_styles) == 6
+    assert all(static for _path, _archetype, static in series_styles)
+    assert len({style.colors.as_arrow_array().to_pylist()[0] for _path, style, _static in series_styles}) == 1
+    paths: list[str] = [path for path, _archetype, _static in recording.logs]
     assert "phone/world/camera/pinhole_lowres/depth" in paths
     assert "phone/world/camera/pinhole_lowres/confidence" in paths
 

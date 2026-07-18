@@ -4,11 +4,13 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import rerun as rr
 
 from iphone_rerun.camera_geometry import BlueprintLayout
+from iphone_rerun.clock_map import ClockRegistry
 from iphone_rerun.dual_logging import DepthMapSnapshot
 from iphone_rerun.logging_queue import DisposableEventQueue, LoggingEnvelope
 from iphone_rerun.rerun_stream import VideoLogger, _mode_application_id
@@ -195,7 +197,7 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
     )
     original_recording_id: str = logger.recording_id
     assert logger._blueprints.layouts_by_node == {
-        "synthetic-cam": BlueprintLayout(CameraMode.ULTRAWIDE, False)
+        "synthetic-cam": BlueprintLayout("synthetic-cam", CameraMode.ULTRAWIDE, False)
     }
 
     rotated_recording_id: str = logger.rotate_recording()
@@ -210,22 +212,25 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
         camera=CameraMode.ULTRAWIDE,
     )
     assert logger._blueprints.layouts_by_node == {
-        "synthetic-cam": BlueprintLayout(CameraMode.ULTRAWIDE, False)
+        "synthetic-cam": BlueprintLayout("synthetic-cam", CameraMode.ULTRAWIDE, False)
     }
     assert logger.drain()
 
 
 def test_mode_application_id_maps_every_capture_mode() -> None:
-    """Application layouts are stable for every admitted capture mode."""
-    assert _mode_application_id("iphone-rerun", CameraMode.ARKIT) == "iphone-rerun-arkit"
-    assert _mode_application_id("iphone-rerun", CameraMode.DUAL) == "iphone-rerun-dual"
-    assert _mode_application_id("iphone-rerun", CameraMode.ULTRAWIDE) == "iphone-rerun"
-    assert _mode_application_id("iphone-rerun", None) == "iphone-rerun"
+    """Application layouts encode the sorted multiset of admitted node modes."""
+    assert _mode_application_id("iphone-rerun", []) == "iphone-rerun"
+    assert _mode_application_id("iphone-rerun", [CameraMode.ARKIT]) == "iphone-rerun-arkit"
+    assert _mode_application_id("iphone-rerun", [CameraMode.DUAL, CameraMode.ARKIT]) == "iphone-rerun-arkit+dual"
+    assert _mode_application_id(
+        "iphone-rerun", [CameraMode.DUAL, CameraMode.ARKIT, CameraMode.DUAL]
+    ) == "iphone-rerun-arkit+dual+dual"
+    assert _mode_application_id("iphone-rerun", [CameraMode.ULTRAWIDE]) == "iphone-rerun-ultrawide"
 
 
 def test_mode_application_id_preserves_legacy_unknown_mode() -> None:
-    """An unknown legacy mode retains the pre-refactor base application id."""
-    assert _mode_application_id("iphone-rerun", "vendor-camera") == "iphone-rerun"
+    """An unknown legacy mode receives an explicit multiset token."""
+    assert _mode_application_id("iphone-rerun", ["vendor-camera"]) == "iphone-rerun-legacy"
 
 
 def test_unknown_mode_uses_legacy_video_entity_and_fallback_blueprint() -> None:
@@ -241,7 +246,7 @@ def test_unknown_mode_uses_legacy_video_entity_and_fallback_blueprint() -> None:
     )
 
     assert logger._blueprints.layouts_by_node == {
-        "synthetic-cam": BlueprintLayout("vendor-camera", False)
+        "synthetic-cam": BlueprintLayout("synthetic-cam", "vendor-camera", False)
     }
     assert len(recording.blueprints) == 1
     assert recording.logs[-1][0] == "video/synthetic-cam/ultrawide/pinhole/video"
@@ -250,9 +255,9 @@ def test_unknown_mode_uses_legacy_video_entity_and_fallback_blueprint() -> None:
 def test_rotations_in_same_mode_share_application_id_with_fresh_recording_ids() -> None:
     """Same-mode captures reuse layout scope while retaining recording identity."""
     logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun-test")
-    first_recording_id: str = logger.rotate_recording(CameraMode.DUAL)
+    first_recording_id: str = logger.rotate_recording([CameraMode.DUAL])
     first_application_id: str = logger.recording.get_application_id()
-    second_recording_id: str = logger.rotate_recording(CameraMode.DUAL)
+    second_recording_id: str = logger.rotate_recording([CameraMode.DUAL])
 
     assert first_application_id == "iphone-rerun-test-dual"
     assert logger.recording.get_application_id() == first_application_id
@@ -273,6 +278,92 @@ def test_epoch_change_keeps_original_node_time_base_and_recording() -> None:
     assert logger.drain()
 
 
+def test_clock_offsets_map_two_nodes_onto_one_shared_timeline() -> None:
+    """Synchronized node clocks share the first mapped sample as time zero."""
+    recording: FakeRecording = FakeRecording()
+    registry: ClockRegistry = ClockRegistry()
+    registry.set_sync("phone-a", offset_ns=5_000_000_000, uncertainty_ns=1_000_000)
+    registry.set_sync("phone-b", offset_ns=-2_000_000_000, uncertainty_ns=2_000_000)
+    logger: VideoLogger = VideoLogger(
+        recording=recording,
+        stream=FakeBinaryStream(),
+        _lock=Lock(),
+        application_id="iphone-rerun-test",
+        _recording_id="fake-recording",
+        clock_registry=registry,
+    )
+    samples: list[SyntheticSample] = generate_test_h264_samples()
+
+    logger.log_video(
+        replace(event(samples[0], epoch=1, timestamp_ns=10_000_000_000), node_id="phone-a"),
+        camera=CameraMode.ARKIT,
+    )
+    logger.log_video(
+        replace(event(samples[0], epoch=1, timestamp_ns=17_250_000_000), node_id="phone-b"),
+        camera=CameraMode.DUAL,
+    )
+
+    assert recording.times == [("video", 0.0), ("video", 0.25)]
+
+
+def test_unsynchronized_nodes_use_stable_arrival_anchoring() -> None:
+    """Fallback mappings retain each node's first receive-to-source offset."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    common: dict[str, Any] = {
+        "stream_id": IMU_MOTION,
+        "session_id": "session",
+        "stream_epoch": 1,
+        "sequence": 1,
+        "capture_id": 1,
+        "clock_domain_id": "clock",
+        "acceleration_xyz": (0.0, 0.0, 1.0),
+        "angular_velocity_xyz": (0.0, 0.0, 0.0),
+    }
+
+    logger.log_imu(
+        ImuSampleEvent(**common, node_id="phone-a", source_timestamp_ns=10, receive_monotonic=100.0)
+    )
+    logger.log_imu(
+        ImuSampleEvent(**common, node_id="phone-b", source_timestamp_ns=900, receive_monotonic=100.25)
+    )
+    logger.log_imu(
+        ImuSampleEvent(**common, node_id="phone-a", source_timestamp_ns=500_000_010, receive_monotonic=999.0)
+    )
+
+    assert recording.times == [("video", 0.0), ("video", 0.25), ("video", 0.5)]
+
+
+def test_sync_scalars_log_once_per_mapping_update() -> None:
+    """Repeated samples do not duplicate unchanged synchronization diagnostics."""
+    recording: FakeRecording = FakeRecording()
+    registry: ClockRegistry = ClockRegistry()
+    registry.set_sync("phone", offset_ns=1_000_000, uncertainty_ns=2_000_000)
+    logger: VideoLogger = VideoLogger(
+        recording=recording,
+        stream=FakeBinaryStream(),
+        _lock=Lock(),
+        application_id="iphone-rerun-test",
+        _recording_id="fake-recording",
+        clock_registry=registry,
+    )
+    sample: PoseSampleEvent = replace(pose_event(), node_id="phone")
+
+    logger.log_pose(sample)
+    logger.log_pose(replace(sample, sequence=2, capture_id=2))
+    registry.set_sync("phone", offset_ns=3_000_000, uncertainty_ns=4_000_000)
+    logger.log_pose(replace(sample, sequence=3, capture_id=3))
+
+    sync_paths: list[str] = [path for path, _archetype, _static in recording.logs if path.startswith("sync/")]
+    assert sync_paths == [
+        "sync/phone/offset_ms",
+        "sync/phone/uncertainty_ms",
+        "sync/phone/offset_ms",
+        "sync/phone/uncertainty_ms",
+    ]
+
+
 def test_node_blueprint_sent_once_per_camera_mode_not_per_epoch() -> None:
     """One layout per node/camera pair; epoch changes never resend it."""
     logger, recording = fake_logger()
@@ -287,3 +378,30 @@ def test_node_blueprint_sent_once_per_camera_mode_not_per_epoch() -> None:
     # A late-joining viewer replays static state and must get the layout too.
     logger.replay_static_state()
     assert len(recording.blueprints) == 3
+
+
+def test_composed_blueprint_deduplicates_node_set_and_replays_once() -> None:
+    """Membership and mode changes resend; samples and replay never fan out per node."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=2, duration_seconds=1.0
+    )
+    phone_a: VideoSampleEvent = replace(
+        event(samples[0], epoch=1, timestamp_ns=1_000_000_000), node_id="phone-a"
+    )
+    phone_b: VideoSampleEvent = replace(
+        event(samples[1], epoch=1, timestamp_ns=2_000_000_000), node_id="phone-b"
+    )
+
+    logger.log_video(phone_a, camera=CameraMode.ARKIT)
+    logger.log_video(phone_b, camera=CameraMode.DUAL)
+    logger.log_video(replace(phone_a, sequence=2, capture_id=2), camera=CameraMode.ARKIT)
+    assert len(recording.blueprints) == 2
+
+    logger.log_video(replace(phone_b, sequence=2, capture_id=2), camera=CameraMode.ULTRAWIDE)
+    assert len(recording.blueprints) == 3
+
+    logger.replay_static_state()
+    assert len(recording.blueprints) == 4

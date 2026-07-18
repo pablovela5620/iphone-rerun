@@ -7,7 +7,7 @@ import threading
 import time
 from _thread import LockType
 from collections import OrderedDict, deque
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
@@ -314,7 +314,7 @@ class CoordinatorRuntime:
             on_depth=self._on_depth,
             on_confidence=self._on_confidence,
             on_calibration=self._on_calibration,
-            on_capture_start=self._rotate_recording,
+            on_capture_start=lambda camera_mode: self._rotate_recording([camera_mode]),
             auto_start=auto_start,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -361,7 +361,7 @@ class CoordinatorRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def _rotate_recording(self, camera_mode: CameraMode | str) -> bool:
+    def _rotate_recording(self, camera_modes: Sequence[CameraMode | str]) -> bool:
         """Open a fresh viewer recording for the next capture."""
         with self._logging_boundary:
             stuck_generation: int = self._logging_generation
@@ -380,7 +380,7 @@ class CoordinatorRuntime:
                 return False
             try:
                 try:
-                    recording_id: str = self.logger.rotate_recording(camera_mode)
+                    recording_id: str = self.logger.rotate_recording(camera_modes)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
                     return False

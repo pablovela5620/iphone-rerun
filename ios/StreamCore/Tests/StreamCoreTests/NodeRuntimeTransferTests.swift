@@ -1,35 +1,60 @@
 import Foundation
 import GRPCCore
 import GRPCInProcessTransport
-import LocalRecorder
 import SensorProto
 import simd
 import Synchronization
 import Testing
 @testable import StreamCore
 
+private func verifiedPlan(
+    for request: IphoneRerun_V1_TransferInventory
+) -> IphoneRerun_V1_TransferPlan {
+    var plan = IphoneRerun_V1_TransferPlan()
+    plan.recordingID = request.recordingID
+    plan.segments = request.segments.map { descriptor in
+        var item = IphoneRerun_V1_SegmentPlan()
+        item.segmentID = descriptor.segmentID
+        item.verified = true
+        item.nextOffset = descriptor.byteSize
+        return item
+    }
+    return plan
+}
+
+private func fileListing(at directory: URL) throws -> [String: Int] {
+    let files = try FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: [.fileSizeKey]
+    )
+    return try Dictionary(uniqueKeysWithValues: files.map { file in
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        return (file.lastPathComponent, size)
+    })
+}
+
 private actor MockTransferService: IphoneRerun_V1_TransferService.SimpleServiceProtocol {
+    private let failuresBeforeSuccess: Int
+    private var calls = 0
     private var inventories: [IphoneRerun_V1_TransferInventory] = []
 
+    init(failuresBeforeSuccess: Int = 0) {
+        self.failuresBeforeSuccess = failuresBeforeSuccess
+    }
+
+    func callCount() -> Int { calls }
     func inventoryCount() -> Int { inventories.count }
     func lastInventory() -> IphoneRerun_V1_TransferInventory? { inventories.last }
+    func lastSuccessfulInventory() -> IphoneRerun_V1_TransferInventory? { inventories.last }
     func recordingIDs() -> [String] { inventories.map(\.recordingID) }
 
     func reportInventory(
         request: IphoneRerun_V1_TransferInventory,
         context: ServerContext
     ) async throws -> IphoneRerun_V1_TransferPlan {
+        calls += 1
+        if calls <= failuresBeforeSuccess { throw RetryTransferError.firstInventory }
         inventories.append(request)
-        var plan = IphoneRerun_V1_TransferPlan()
-        plan.recordingID = request.recordingID
-        plan.segments = request.segments.map { descriptor in
-            var item = IphoneRerun_V1_SegmentPlan()
-            item.segmentID = descriptor.segmentID
-            item.verified = true
-            item.nextOffset = descriptor.byteSize
-            return item
-        }
-        return plan
+        return verifiedPlan(for: request)
     }
 
     func uploadSegment(
@@ -63,16 +88,7 @@ private actor CancellationTrackingTransferService:
                 throw error
             }
         }
-        var plan = IphoneRerun_V1_TransferPlan()
-        plan.recordingID = request.recordingID
-        plan.segments = request.segments.map { descriptor in
-            var item = IphoneRerun_V1_SegmentPlan()
-            item.segmentID = descriptor.segmentID
-            item.verified = true
-            item.nextOffset = descriptor.byteSize
-            return item
-        }
-        return plan
+        return verifiedPlan(for: request)
     }
 
     func uploadSegment(
@@ -80,6 +96,36 @@ private actor CancellationTrackingTransferService:
         response: RPCWriter<IphoneRerun_V1_SegmentAck>,
         context: ServerContext
     ) async throws {}
+}
+
+@Test func publicStopClearsBackgroundTransfer() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("public-stop-transfer-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try await makeSealedRecording(root: root, recordingID: "public-stop-recording")
+    let service = MockCoordinator()
+    let transferService = CancellationTrackingTransferService()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(),
+        recordingStorageRoot: root,
+        service: service,
+        additionalServices: [transferService]
+    ) { _, runtime in
+        await runtime.start()
+        try await eventually("background transfer begins") {
+            await transferService.callCount() == 1
+        }
+
+        await runtime.stop()
+
+        #expect(await runtime.transferTask == nil)
+        #expect(await transferService.callCount() == 1)
+    }
+}
+
+private enum RetryTransferError: Error {
+    case firstInventory
 }
 
 @Test func failedRecorderStartRejectsCaptureAndAcknowledgesReady() async throws {
@@ -112,25 +158,14 @@ private actor CancellationTrackingTransferService:
     }
 }
 
-// Regression: a relaunched node has no recorder at welcome time, so the
-// welcome-time transfer kick is a no-op; the start command must kick the
-// transfer once the resumed recorder exists, or pending sealed segments
-// from the previous run never upload until Stop.
-@Test func startCommandAfterRelaunchReportsPendingSealedSegments() async throws {
+// Regression: a relaunched node must drain sealed segments on Welcome without
+// manufacturing a capture merely to create a recorder.
+@Test func welcomeAfterRelaunchReportsPendingSealedSegmentsWhileIdle() async throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("relaunch-transfer-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let recordingID = "resumed-recording"
-    let prior = try RecorderActor(
-        storageRoot: root, recordingID: recordingID, nodeID: "node-1", clockID: "clock"
-    )
-    try await prior.start()
-    await prior.record(RecordedSample(
-        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
-        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
-        data: Data(repeating: 0x42, count: 512), ingestTimeNs: 10
-    ))
-    await prior.finish()
+    try await makeSealedRecording(root: root, recordingID: recordingID)
 
     let suite = "relaunch-transfer-tests-\(UUID().uuidString)"
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
@@ -139,25 +174,43 @@ private actor CancellationTrackingTransferService:
 
     let service = MockCoordinator()
     let transferService = MockTransferService()
+    let counts = CallbackCounts()
     try await withRuntimeHarness(
         identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
         epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(onStartCapture: { counts.started() }),
         recordingStorageRoot: root,
         recordingDefaults: defaults,
         service: service,
         additionalServices: [transferService]
     ) { service, runtime in
+        let recordingDirectory = root.appendingPathComponent(recordingID, isDirectory: true)
+        let listingBeforeConnect = try fileListing(at: recordingDirectory)
         await runtime.start()
         try await eventually("ready") { await runtime.snapshot().state == .ready }
-        #expect(await transferService.inventoryCount() == 0)
-
-        service.send(.start, id: "start")
-        try await eventually("inventory reported after start") {
+        try await eventually("inventory reported while idle") {
             await transferService.inventoryCount() > 0
         }
         let inventory = try #require(await transferService.lastInventory())
         #expect(inventory.recordingID == recordingID)
         #expect(inventory.segments.contains { $0.segmentID == "segment-000000" })
+        try await eventually("inactive recording status") {
+            await service.messages().contains { message in
+                if case .status(let status)? = message.msg { return !status.recording.active }
+                return false
+            }
+        }
+        let reportedRecordingStates = await service.messages().compactMap { message in
+            switch message.msg {
+            case .hello(let hello)?: hello.recording
+            case .status(let status)?: status.recording
+            default: nil
+            }
+        }
+        #expect(reportedRecordingStates.allSatisfy { !$0.active })
+        #expect(try fileListing(at: recordingDirectory) == listingBeforeConnect)
+        #expect(await runtime.snapshot().state == .ready)
+        #expect(counts.starts == 0)
     }
 }
 
@@ -165,16 +218,7 @@ private actor CancellationTrackingTransferService:
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("stranded-transfer-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    let prior = try RecorderActor(
-        storageRoot: root, recordingID: "stranded-recording", nodeID: "node-1", clockID: "clock"
-    )
-    try await prior.start()
-    await prior.record(RecordedSample(
-        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
-        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
-        data: Data([1]), ingestTimeNs: 1
-    ))
-    await prior.finish()
+    try await makeSealedRecording(root: root, recordingID: "stranded-recording")
     let suite = "stranded-transfer-tests-\(UUID().uuidString)"
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     let service = MockCoordinator()
@@ -194,6 +238,43 @@ private actor CancellationTrackingTransferService:
         try await eventually("stranded recording inventory") {
             await transferService.recordingIDs().contains("stranded-recording")
         }
+    }
+}
+
+@Test func welcomeTransferRetriesFailedInventory() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("retry-transfer-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try await makeSealedRecording(root: root, recordingID: "retry-recording")
+
+    let service = MockCoordinator()
+    let transferService = MockTransferService(failuresBeforeSuccess: 1)
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        statusInterval: .milliseconds(10),
+        transferBackoff: BackoffSchedule(base: 0.05, cap: 0.05, jitterFraction: 0),
+        transferAttemptLimit: 2,
+        epochStore: InMemoryEpochStore(), recordingStorageRoot: root,
+        service: service,
+        additionalServices: [transferService]
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("transfer error reported") {
+            await service.messages().contains { !$0.status.lastError.isEmpty }
+        }
+        try await eventually("inventory retried", timeout: .seconds(3)) {
+            await transferService.callCount() >= 2
+        }
+        try await eventually("transfer error cleared") {
+            let statuses = await service.messages().compactMap { message in
+                if case .status(let status)? = message.msg { status } else { nil }
+            }
+            return statuses.last?.lastError.isEmpty == true
+        }
+        let inventory = try #require(await transferService.lastSuccessfulInventory())
+        #expect(inventory.recordingID == "retry-recording")
+        #expect(inventory.segments.contains { $0.segmentID == "segment-000000" })
+        #expect(await runtime.snapshot().state == .ready)
     }
 }
 
@@ -243,16 +324,7 @@ private actor CancellationTrackingTransferService:
         .appendingPathComponent("serialized-transfer-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let recordingID = "serialized-recording"
-    let prior = try RecorderActor(
-        storageRoot: root, recordingID: recordingID, nodeID: "node-1", clockID: "clock"
-    )
-    try await prior.start()
-    await prior.record(RecordedSample(
-        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
-        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
-        data: Data([1]), ingestTimeNs: 1
-    ))
-    await prior.finish()
+    try await makeSealedRecording(root: root, recordingID: recordingID)
     let suite = "serialized-transfer-tests-\(UUID().uuidString)"
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     let defaults = try #require(UserDefaults(suiteName: suite))

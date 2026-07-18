@@ -1,6 +1,7 @@
 import Foundation
 import GRPCCore
 import GRPCInProcessTransport
+import LocalRecorder
 import SensorProto
 import Synchronization
 @testable import StreamCore
@@ -11,6 +12,25 @@ enum TestTimeout: Error {
 
 enum TestCaptureError: Error {
     case startFailed
+}
+
+func makeSealedRecording(root: URL, recordingID: String) async throws {
+    let recorder = try RecorderActor(
+        storageRoot: root, recordingID: recordingID, nodeID: "node-1", clockID: "clock"
+    )
+    try await recorder.start()
+    await recorder.record(RecordedSample(
+        streamID: "video/ultrawide",
+        protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+        sessionID: "session-0",
+        epoch: 1,
+        sequence: 1,
+        isVideo: true,
+        keyframe: true,
+        data: Data([1]),
+        ingestTimeNs: 1
+    ))
+    await recorder.finish()
 }
 
 // The timeout only bounds the worst case — the loop returns as soon as the
@@ -318,6 +338,8 @@ func withRuntimeHarness(
     statusInterval: Duration = .seconds(1),
     slowRetryDelay: Double = 30,
     backoff: sending BackoffSchedule = BackoffSchedule(),
+    transferBackoff: sending BackoffSchedule = BackoffSchedule(base: 1, cap: 8),
+    transferAttemptLimit: Int = 5,
     epochStore: any EpochStore = InMemoryEpochStore(),
     callbacks: NodeRuntimeCallbacks = NodeRuntimeCallbacks(),
     recordingStorageRoot: URL? = nil,
@@ -341,6 +363,8 @@ func withRuntimeHarness(
         statusInterval: statusInterval,
         slowRetryDelay: slowRetryDelay,
         backoff: backoff,
+        transferBackoff: transferBackoff,
+        transferAttemptLimit: transferAttemptLimit,
         epochStore: epochStore,
         callbacks: callbacks,
         recordingStorageRoot: recordingStorageRoot,

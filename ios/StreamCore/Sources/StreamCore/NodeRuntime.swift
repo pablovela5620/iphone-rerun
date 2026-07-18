@@ -183,6 +183,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
     var welcomed = false
     var appliedConfiguration: IphoneRerun_V1_AppliedConfiguration
     private var backoff: BackoffSchedule
+    let transferBackoff: BackoffSchedule
+    let transferAttemptLimit: Int
     private var client: GRPCClient<Transport>?
     private var lifecycleTask: Task<Void, Never>?
     private var connectionRunner: Task<Void, Error>?
@@ -200,12 +202,15 @@ public actor NodeRuntime<Transport: ClientTransport> {
         statusInterval: Duration = .seconds(1),
         slowRetryDelay: Double = 30,
         backoff: BackoffSchedule = BackoffSchedule(),
+        transferBackoff: BackoffSchedule = BackoffSchedule(base: 1, cap: 8),
+        transferAttemptLimit: Int = 5,
         epochStore: (any EpochStore)? = nil,
         callbacks: NodeRuntimeCallbacks = NodeRuntimeCallbacks(),
         recordingStorageRoot: URL? = nil,
         recordingDefaults: UserDefaults? = nil,
         transportFactory: @escaping @Sendable () async throws -> Transport
     ) {
+        precondition(transferAttemptLimit > 0, "transferAttemptLimit must be positive")
         self.identity = identity
         let defaultCapabilities = NodeCapabilities(streams: [
             NodeStreamCapability(streamID: NodeRuntimeStream.videoUltraWide, supported: true),
@@ -248,6 +253,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
         self.statusInterval = statusInterval
         self.slowRetryDelay = slowRetryDelay
         self.backoff = backoff
+        self.transferBackoff = transferBackoff
+        self.transferAttemptLimit = transferAttemptLimit
         self.epochStore = epochStore ?? UserDefaultsEpochStore(
             key: "StreamCore.lastUsedEpoch.\(identity.nodeID)",
             migratingLegacyKeys: [
@@ -322,6 +329,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
     public func stop() async {
         guard !stopping else {
             _ = await lifecycleTask?.result
+            transferTask?.cancel()
+            _ = await transferTask?.result
+            transferTask = nil
             return
         }
         stopping = true
@@ -333,6 +343,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         await stopStreamingIfNeeded(countDiscardedAsDrops: true)
         _ = await lifecycleTask?.result
         self.lifecycleTask = nil
+        transferTask?.cancel()
+        _ = await transferTask?.result
+        transferTask = nil
         connectionRunner = nil
         client = nil
     }
@@ -562,9 +575,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 )
                 return
             }
-            // The welcome-time transfer kick is a no-op on a fresh launch
-            // (no recorder yet), so segments pending from a previous run
-            // start uploading here, once the resumed recorder exists.
+            // The welcome-time transfer scans stored recordings without opening
+            // a recorder. Kick again after recorder creation so its live
+            // manifest is included in transfer synchronization.
             if !hadRecorder, recorder != nil { startTransfer(client: client) }
             if !streaming {
                 let captureAlreadyActive = captureState.withLock { $0.active }
@@ -611,6 +624,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     metrics.withLock { $0.lastError = message }
                     await recorderIngress?.close()
                     await recorder?.finish()
+                    transferTask?.cancel()
+                    _ = await transferTask?.result
+                    transferTask = nil
                     recorder = nil
                     recorderIngress = nil
                     recordingDefaults?.removeObject(forKey: recordingDefaultsKey)

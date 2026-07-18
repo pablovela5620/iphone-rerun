@@ -82,6 +82,43 @@ private actor CancellationTrackingTransferService:
     ) async throws {}
 }
 
+private enum RetryTransferError: Error {
+    case firstInventory
+}
+
+private actor FailOnceTransferService: IphoneRerun_V1_TransferService.SimpleServiceProtocol {
+    private var calls = 0
+    private var successfulInventory: IphoneRerun_V1_TransferInventory?
+
+    func callCount() -> Int { calls }
+    func lastSuccessfulInventory() -> IphoneRerun_V1_TransferInventory? { successfulInventory }
+
+    func reportInventory(
+        request: IphoneRerun_V1_TransferInventory,
+        context: ServerContext
+    ) async throws -> IphoneRerun_V1_TransferPlan {
+        calls += 1
+        if calls == 1 { throw RetryTransferError.firstInventory }
+        successfulInventory = request
+        var plan = IphoneRerun_V1_TransferPlan()
+        plan.recordingID = request.recordingID
+        plan.segments = request.segments.map { descriptor in
+            var item = IphoneRerun_V1_SegmentPlan()
+            item.segmentID = descriptor.segmentID
+            item.verified = true
+            item.nextOffset = descriptor.byteSize
+            return item
+        }
+        return plan
+    }
+
+    func uploadSegment(
+        request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
+        response: RPCWriter<IphoneRerun_V1_SegmentAck>,
+        context: ServerContext
+    ) async throws {}
+}
+
 @Test func failedRecorderStartRejectsCaptureAndAcknowledgesReady() async throws {
     let service = MockCoordinator()
     let root = FileManager.default.temporaryDirectory
@@ -112,11 +149,9 @@ private actor CancellationTrackingTransferService:
     }
 }
 
-// Regression: a relaunched node has no recorder at welcome time, so the
-// welcome-time transfer kick is a no-op; the start command must kick the
-// transfer once the resumed recorder exists, or pending sealed segments
-// from the previous run never upload until Stop.
-@Test func startCommandAfterRelaunchReportsPendingSealedSegments() async throws {
+// Regression: a relaunched node must drain sealed segments on Welcome without
+// manufacturing a capture merely to create a recorder.
+@Test func welcomeAfterRelaunchReportsPendingSealedSegmentsWhileIdle() async throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("relaunch-transfer-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -139,9 +174,11 @@ private actor CancellationTrackingTransferService:
 
     let service = MockCoordinator()
     let transferService = MockTransferService()
+    let counts = CallbackCounts()
     try await withRuntimeHarness(
         identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
         epochStore: InMemoryEpochStore(),
+        callbacks: NodeRuntimeCallbacks(onStartCapture: { counts.started() }),
         recordingStorageRoot: root,
         recordingDefaults: defaults,
         service: service,
@@ -149,15 +186,14 @@ private actor CancellationTrackingTransferService:
     ) { service, runtime in
         await runtime.start()
         try await eventually("ready") { await runtime.snapshot().state == .ready }
-        #expect(await transferService.inventoryCount() == 0)
-
-        service.send(.start, id: "start")
-        try await eventually("inventory reported after start") {
+        try await eventually("inventory reported while idle") {
             await transferService.inventoryCount() > 0
         }
         let inventory = try #require(await transferService.lastInventory())
         #expect(inventory.recordingID == recordingID)
         #expect(inventory.segments.contains { $0.segmentID == "segment-000000" })
+        #expect(await runtime.snapshot().state == .ready)
+        #expect(counts.starts == 0)
     }
 }
 
@@ -194,6 +230,43 @@ private actor CancellationTrackingTransferService:
         try await eventually("stranded recording inventory") {
             await transferService.recordingIDs().contains("stranded-recording")
         }
+    }
+}
+
+@Test func welcomeTransferRetriesFailedInventory() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("retry-transfer-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let prior = try RecorderActor(
+        storageRoot: root, recordingID: "retry-recording", nodeID: "node-1", clockID: "clock"
+    )
+    try await prior.start()
+    await prior.record(RecordedSample(
+        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
+        data: Data([1]), ingestTimeNs: 1
+    ))
+    await prior.finish()
+
+    let service = MockCoordinator()
+    let transferService = FailOnceTransferService()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(), recordingStorageRoot: root,
+        service: service,
+        additionalServices: [transferService]
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("transfer error reported") {
+            await service.messages().contains { !$0.status.lastError.isEmpty }
+        }
+        try await eventually("inventory retried", timeout: .seconds(3)) {
+            await transferService.callCount() >= 2
+        }
+        let inventory = try #require(await transferService.lastSuccessfulInventory())
+        #expect(inventory.recordingID == "retry-recording")
+        #expect(inventory.segments.contains { $0.segmentID == "segment-000000" })
+        #expect(await runtime.snapshot().state == .ready)
     }
 }
 

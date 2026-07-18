@@ -13,6 +13,14 @@ package iphone_rerun.v1;
 
 import "iphone_rerun/v1/pose.proto";
 
+// Explicitly present 4x4 matrix payload.
+message Mat4 {
+  // Exactly 16 column-major values. For parent_from_camera, this is a rigid
+  // transform mapping camera coordinates into the parent camera frame, with
+  // translation in meters.
+  repeated float values = 1;
+}
+
 // Calibration for one camera-bearing stream, valid for one stream epoch.
 message CameraCalibration {
   // The stream this calibration describes, e.g. "video/wide" or "depth/lidar".
@@ -24,10 +32,11 @@ message CameraCalibration {
   // Stream id of the reference camera the extrinsic is relative to;
   // empty for the reference camera itself.
   string parent_stream_id = 3;
-  // Column-major 4x4 rigid transform mapping this camera's coordinates
-  // into the parent camera's frame, translation in meters. Empty when
-  // parent_stream_id is empty or the device does not vouch for one.
-  repeated float parent_from_camera = 4;
+  // Column-major 4x4 rigid transform mapping this camera's coordinates into
+  // the parent camera's frame, translation in meters. Absent when
+  // parent_stream_id is empty or the device does not vouch for one. When
+  // present, values must contain exactly 16 floats.
+  Mat4 parent_from_camera = 4;
   // Bumps when calibration is re-derived within a session.
   uint32 calibration_id = 5;
 }

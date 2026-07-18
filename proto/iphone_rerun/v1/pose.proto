@@ -1,22 +1,10 @@
-// Per-stream pose semantics:
-// - "pose/arkit" is the full world_from_camera transform, with intrinsics
-//   from the same ARFrame. Association with video is exclusively by
-//   (node_id, stream_epoch, capture_id); never by arrival order or wall time.
-// - "pose/motion" is ORIENTATION-ONLY CoreMotion device attitude using
-//   xArbitraryZVertical: reference Z is up opposite gravity while yaw is
-//   arbitrary and may drift. Translation is identically zero and meaningless,
-//   and intrinsics are absent. It has its own capture ids and no video
-//   association.
-
 syntax = "proto3";
 
 package iphone_rerun.v1;
 
 import "iphone_rerun/v1/common.proto";
 
-// Full ARKit camera pose or orientation-only CoreMotion attitude. Interpret
-// every field according to PoseSample.identity.stream_id as defined above.
-//
+// Full ARKit camera pose from the "pose/arkit" stream.
 // Conventions (see docs/arkit-conventions.md):
 // - Source: ARCamera.transform (simd_float4x4, column-major memory order).
 // - Direction: camera-to-world (world_from_camera).
@@ -27,7 +15,7 @@ import "iphone_rerun/v1/common.proto";
 //   viewer (camera looks along -Z), i.e. Rerun's RUB.
 // - Units: meters. Translation is column 3 of the transform; the rotation
 //   quaternion is extracted from its upper-left 3x3.
-message CameraPose {
+message WorldPose {
   // world_from_camera translation in meters.
   double translation_x = 1;
   double translation_y = 2;
@@ -37,6 +25,8 @@ message CameraPose {
   double quaternion_y = 5;
   double quaternion_z = 6;
   double quaternion_w = 7;
+  // Pinhole intrinsics for the exact capture resolution of the same ARFrame.
+  CameraIntrinsics intrinsics = 8;
 }
 
 // Pinhole intrinsics for the exact capture resolution of the same ARFrame.
@@ -55,13 +45,27 @@ message CameraIntrinsics {
   uint32 height = 6;
 }
 
-// One stream-specific pose sample. "pose/arkit" includes intrinsics and shares
-// its capture id with video from the same ARFrame. "pose/motion" has no
-// intrinsics and uses a pose-stream-local capture id.
+// Orientation-only CoreMotion device attitude from the "pose/motion" stream.
+// Uses xArbitraryZVertical: reference Z is up opposite gravity while yaw is
+// arbitrary and may drift. It has its own capture ids and no video association.
+message DeviceAttitude {
+  // Device attitude quaternion, xyzw order, unit norm.
+  double quaternion_x = 1;
+  double quaternion_y = 2;
+  double quaternion_z = 3;
+  double quaternion_w = 4;
+}
+
+// One explicitly typed pose sample. "pose/arkit" carries `world` and shares
+// its capture id with video from the same ARFrame; association is exclusively
+// by (node_id, stream_epoch, capture_id), never arrival order or wall time.
+// "pose/motion" carries `attitude` with a pose-stream-local capture id.
 message PoseSample {
   SampleIdentity identity = 1;
-  CameraPose pose = 2;
-  CameraIntrinsics intrinsics = 3;
+  oneof pose {
+    WorldPose world = 2;
+    DeviceAttitude attitude = 3;
+  }
 }
 
 // Server's reply when the node finishes (or aborts) a pose stream.

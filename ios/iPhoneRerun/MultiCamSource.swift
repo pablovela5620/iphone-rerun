@@ -353,7 +353,10 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         ultraWideCalibration.streamID = NodeRuntimeStream.videoUltraWide
         ultraWideCalibration.intrinsics = ultraWide.proto
         ultraWideCalibration.parentStreamID = NodeRuntimeStream.videoWide
-        ultraWideCalibration.parentFromCamera = extrinsic
+        precondition(extrinsic.count == 16, "factory extrinsic must be a complete Mat4")
+        var parentFromCamera = IphoneRerun_V1_Mat4()
+        parentFromCamera.values = extrinsic
+        ultraWideCalibration.parentFromCamera = parentFromCamera
         ultraWideCalibration.calibrationID = revision
         var calibrations = [wideCalibration, ultraWideCalibration]
         if let depth {

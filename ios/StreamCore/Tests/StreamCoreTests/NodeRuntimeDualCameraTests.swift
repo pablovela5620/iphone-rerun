@@ -111,7 +111,7 @@ import Testing
         service.send(.start, id: "start")
         try await eventually("streaming") { await runtime.snapshot().state == .streaming }
 
-        var attitude = IphoneRerun_V1_CameraPose()
+        var attitude = IphoneRerun_V1_DeviceAttitude()
         attitude.quaternionW = 1
         runtime.submitMotionPose(sourceTimestampNs: 100, attitude: attitude)
         runtime.submitMotionPose(sourceTimestampNs: 200, attitude: attitude)
@@ -122,7 +122,10 @@ import Testing
         #expect(poses.map(\.identity.sequence) == [1, 2])
         #expect(poses.map(\.identity.captureID) == [1, 2])
         #expect(poses.allSatisfy { $0.identity.streamEpoch == 1 })
-        #expect(poses.allSatisfy { !$0.hasIntrinsics })
+        #expect(poses.allSatisfy {
+            if case .attitude? = $0.pose { return true }
+            return false
+        })
     }
 }
 
@@ -158,8 +161,7 @@ import Testing
             keyframe: true,
             codecConfigId: 1,
             payload: Data([1]),
-            pose: testPose(),
-            intrinsics: testIntrinsics(),
+            world: testWorldPose(),
             depth: ArkitDepthFrame(
                 width: 2,
                 height: 1,

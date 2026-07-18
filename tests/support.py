@@ -27,6 +27,7 @@ from iphone_rerun.streams import (
     DEPTH_ARKIT,
     IMU_MOTION,
     POSE_ARKIT,
+    POSE_MOTION,
     VIDEO_ULTRAWIDE,
 )
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
@@ -280,10 +281,12 @@ def calibration_report(**overrides: Any) -> calibration_pb2.CalibrationReport:
             height=720,
         ),
         "parent_stream_id": "video/wide",
-        "parent_from_camera": RIG_TRANSFORM,
+        "parent_from_camera": calibration_pb2.Mat4(values=RIG_TRANSFORM),
         "calibration_id": 7,
     }
     for name, value in overrides.items():
+        if name == "parent_from_camera" and not isinstance(value, calibration_pb2.Mat4):
+            value = calibration_pb2.Mat4(values=value) if value else None
         (report_values if name in report_keys else camera_values)[name] = value
     if "cameras" not in report_values:
         report_values["cameras"] = [calibration_pb2.CameraCalibration(**camera_values)]
@@ -421,23 +424,33 @@ def pose_sample(
     stream_id: str = POSE_ARKIT,
 ) -> pose_pb2.PoseSample:
     """Build one complete pose sample for transport tests."""
-    is_motion: bool = stream_id == "pose/motion"
+    identity: common_pb2.SampleIdentity = sample_identity(
+        session_id, stream_id, sequence, epoch, capture_id
+    )
+    if stream_id == POSE_MOTION:
+        return pose_pb2.PoseSample(
+            identity=identity,
+            attitude=pose_pb2.DeviceAttitude(
+                quaternion_y=2**-0.5,
+                quaternion_w=2**-0.5,
+            ),
+        )
     return pose_pb2.PoseSample(
-        identity=sample_identity(session_id, stream_id, sequence, epoch, capture_id),
-        pose=pose_pb2.CameraPose(
-            translation_x=0.0 if is_motion else 1.0,
-            translation_y=0.0 if is_motion else 2.0,
-            translation_z=0.0 if is_motion else 3.0,
+        identity=identity,
+        world=pose_pb2.WorldPose(
+            translation_x=1.0,
+            translation_y=2.0,
+            translation_z=3.0,
             quaternion_y=2**-0.5,
             quaternion_w=2**-0.5,
-        ),
-        intrinsics=pose_pb2.CameraIntrinsics(
-            fx=1500.0,
-            fy=1500.0,
-            cx=960.0,
-            cy=540.0,
-            width=1920,
-            height=1080,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=1500.0,
+                fy=1500.0,
+                cx=960.0,
+                cy=540.0,
+                width=1920,
+                height=1080,
+            ),
         ),
     )
 

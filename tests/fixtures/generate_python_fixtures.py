@@ -12,8 +12,16 @@ StreamCoreTests/CrossLanguageTests.swift.
 
 from pathlib import Path
 
-from iphone_rerun.streams import DEPTH_ARKIT, IMU_MOTION, POSE_ARKIT, VIDEO_ULTRAWIDE
+from iphone_rerun.streams import (
+    DEPTH_ARKIT,
+    IMU_MOTION,
+    POSE_ARKIT,
+    POSE_MOTION,
+    VIDEO_ULTRAWIDE,
+    VIDEO_WIDE,
+)
 from iphone_rerun.v1 import (
+    calibration_pb2,
     capability_pb2,
     common_pb2,
     control_pb2,
@@ -101,7 +109,7 @@ def canonical_pose_sample() -> pose_pb2.PoseSample:
             source_timestamp_ns=-123_456_789,
             clock_domain_id="mach_absolute",
         ),
-        pose=pose_pb2.CameraPose(
+        world=pose_pb2.WorldPose(
             translation_x=1.0,
             translation_y=2.0,
             translation_z=3.0,
@@ -109,14 +117,14 @@ def canonical_pose_sample() -> pose_pb2.PoseSample:
             quaternion_y=half_sqrt_two,
             quaternion_z=0.0,
             quaternion_w=half_sqrt_two,
-        ),
-        intrinsics=pose_pb2.CameraIntrinsics(
-            fx=1500.0,
-            fy=1500.0,
-            cx=960.0,
-            cy=540.0,
-            width=1920,
-            height=1080,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=1500.0,
+                fy=1500.0,
+                cx=960.0,
+                cy=540.0,
+                width=1920,
+                height=1080,
+            ),
         ),
     )
 
@@ -132,6 +140,48 @@ def canonical_imu_sample() -> imu_pb2.ImuSample:
         ),
         accel_x=1.25, accel_y=-2.5, accel_z=9.75,
         gyro_x=0.125, gyro_y=-0.25, gyro_z=0.5,
+    )
+
+
+def canonical_attitude_sample() -> pose_pb2.PoseSample:
+    """Build the shared canonical orientation-only attitude sample."""
+    return pose_pb2.PoseSample(
+        identity=common_pb2.SampleIdentity(
+            node_id="node-α", stream_id=POSE_MOTION,
+            session_id="sess-0123456789abcdef", stream_epoch=3,
+            sequence=UINT64_MAX - 1, capture_id=43,
+            source_timestamp_ns=-123_456_788, clock_domain_id="mach_absolute",
+        ),
+        attitude=pose_pb2.DeviceAttitude(
+            quaternion_x=0.125,
+            quaternion_y=-0.25,
+            quaternion_z=0.5,
+            quaternion_w=0.75,
+        ),
+    )
+
+
+def canonical_calibration_report() -> calibration_pb2.CalibrationReport:
+    """Build the shared canonical calibration with one present Mat4."""
+    return calibration_pb2.CalibrationReport(
+        node_id="node-α",
+        session_id="sess-0123456789abcdef",
+        stream_epoch=3,
+        cameras=[calibration_pb2.CameraCalibration(
+            stream_id=VIDEO_ULTRAWIDE,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=494.3, fy=494.0, cx=640.0, cy=360.0,
+                width=1280, height=720,
+            ),
+            parent_stream_id=VIDEO_WIDE,
+            parent_from_camera=calibration_pb2.Mat4(values=[
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                -0.014, 0.0, 0.0, 1.0,
+            ]),
+            calibration_id=7,
+        )],
     )
 
 
@@ -165,6 +215,12 @@ def main() -> None:
     )
     (FIXTURE_DIR / "pose_sample.python.binpb").write_bytes(
         canonical_pose_sample().SerializeToString()
+    )
+    (FIXTURE_DIR / "attitude_sample.python.binpb").write_bytes(
+        canonical_attitude_sample().SerializeToString()
+    )
+    (FIXTURE_DIR / "calibration_report.python.binpb").write_bytes(
+        canonical_calibration_report().SerializeToString()
     )
     (FIXTURE_DIR / "imu_sample.python.binpb").write_bytes(
         canonical_imu_sample().SerializeToString()

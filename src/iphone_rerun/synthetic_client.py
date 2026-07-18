@@ -417,13 +417,13 @@ class SyntheticNode:
                     await self._pace(started_at, sequence, self.fps)
                     yield pose_pb2.PoseSample(
                         identity=self._identity(POSE_ARKIT, epoch, sequence),
-                        pose=pose_pb2.CameraPose(
+                        world=pose_pb2.WorldPose(
                             translation_x=sequence * 0.01,
                             quaternion_w=1.0,
-                        ),
-                        intrinsics=pose_pb2.CameraIntrinsics(
-                            fx=150.0, fy=150.0, cx=80.0, cy=48.0,
-                            width=160, height=96,
+                            intrinsics=pose_pb2.CameraIntrinsics(
+                                fx=150.0, fy=150.0, cx=80.0, cy=48.0,
+                                width=160, height=96,
+                            ),
                         ),
                     )
 

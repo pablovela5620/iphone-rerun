@@ -29,25 +29,26 @@ def test_pose_factory_selects_honest_stream_variant() -> None:
     )
     arkit_proto: pose_pb2.PoseSample = pose_pb2.PoseSample(
         identity=identity,
-        pose=pose_pb2.CameraPose(
+        world=pose_pb2.WorldPose(
             translation_x=1.0,
             translation_y=2.0,
             translation_z=3.0,
             quaternion_w=1.0,
-        ),
-        intrinsics=pose_pb2.CameraIntrinsics(
-            fx=100.0,
-            fy=101.0,
-            cx=50.0,
-            cy=51.0,
-            width=192,
-            height=108,
+            intrinsics=pose_pb2.CameraIntrinsics(
+                fx=100.0,
+                fy=101.0,
+                cx=50.0,
+                cy=51.0,
+                width=192,
+                height=108,
+            ),
         ),
     )
-    motion_proto: pose_pb2.PoseSample = pose_pb2.PoseSample()
-    motion_proto.CopyFrom(arkit_proto)
+    motion_proto: pose_pb2.PoseSample = pose_pb2.PoseSample(
+        identity=identity,
+        attitude=pose_pb2.DeviceAttitude(quaternion_w=1.0),
+    )
     motion_proto.identity.stream_id = "pose/motion"
-    motion_proto.ClearField("intrinsics")
 
     arkit: ArkitPoseEvent | MotionAttitudeEvent = pose_event_from_proto(
         arkit_proto,
@@ -78,7 +79,9 @@ def test_calibration_event_factory_preserves_camera_and_report_identity() -> Non
             fx=494.3, fy=494.0, cx=640.0, cy=360.0, width=1280, height=720,
         ),
         parent_stream_id="video/wide",
-        parent_from_camera=[float(index) for index in range(16)],
+        parent_from_camera=calibration_pb2.Mat4(
+            values=[float(index) for index in range(16)]
+        ),
         calibration_id=7,
     )
 

@@ -226,15 +226,6 @@ actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
     }
 }
 
-func testPose() -> IphoneRerun_V1_CameraPose {
-    var pose = IphoneRerun_V1_CameraPose()
-    pose.translationX = 1
-    pose.translationY = 2
-    pose.translationZ = 3
-    pose.quaternionW = 1
-    return pose
-}
-
 func testIntrinsics() -> IphoneRerun_V1_CameraIntrinsics {
     var intrinsics = IphoneRerun_V1_CameraIntrinsics()
     intrinsics.fx = 1_500
@@ -246,6 +237,16 @@ func testIntrinsics() -> IphoneRerun_V1_CameraIntrinsics {
     return intrinsics
 }
 
+func testWorldPose() -> IphoneRerun_V1_WorldPose {
+    var world = IphoneRerun_V1_WorldPose()
+    world.translationX = 1
+    world.translationY = 2
+    world.translationZ = 3
+    world.quaternionW = 1
+    world.intrinsics = testIntrinsics()
+    return world
+}
+
 func testCalibration(
     streamID: String,
     parentStreamID: String = ""
@@ -254,9 +255,11 @@ func testCalibration(
     calibration.streamID = streamID
     calibration.intrinsics = testIntrinsics()
     calibration.parentStreamID = parentStreamID
-    calibration.parentFromCamera = parentStreamID.isEmpty
-        ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-        : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.014, 0, 0, 1]
+    if !parentStreamID.isEmpty {
+        var parentFromCamera = IphoneRerun_V1_Mat4()
+        parentFromCamera.values = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.014, 0, 0, 1]
+        calibration.parentFromCamera = parentFromCamera
+    }
     calibration.calibrationID = 1
     return calibration
 }

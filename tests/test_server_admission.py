@@ -100,7 +100,6 @@ async def test_dual_motion_pose_is_admitted_without_intrinsics(
             coordinator.session_id,
             stream_id=POSE_MOTION,
         )
-        sample.ClearField("intrinsics")
         yield sample
 
     async with live_control(
@@ -120,10 +119,11 @@ async def test_dual_motion_pose_is_admitted_without_intrinsics(
 @pytest.mark.parametrize(
     "invalid_case",
     [
-        "motion_translation",
+        "oneof_unset",
+        "motion_wrong_variant",
         "motion_zero_quaternion",
         "motion_nonfinite_quaternion",
-        "motion_intrinsics",
+        "arkit_wrong_variant",
         "arkit_missing_intrinsics",
         "arkit_invalid_intrinsics",
         "arkit_invalid_resolution",
@@ -135,27 +135,27 @@ async def test_pose_validation_rejects_before_identity_state_is_committed(
     invalid_case: str,
 ) -> None:
     """Malformed per-stream pose measurements abort without consuming sequence."""
-    is_motion: bool = invalid_case.startswith("motion_")
+    is_motion: bool = invalid_case.startswith("motion_") or invalid_case == "oneof_unset"
     stream_id: str = POSE_MOTION if is_motion else POSE_ARKIT
     camera: str = "rear-dual" if is_motion else "arkit-rgb"
     sample: pose_pb2.PoseSample = pose_sample(coordinator.session_id, stream_id=stream_id)
-    if is_motion:
-        sample.ClearField("intrinsics")
-    if invalid_case == "motion_translation":
-        sample.pose.translation_x = 1.0
+    if invalid_case == "oneof_unset":
+        sample.ClearField("pose")
+    elif invalid_case == "motion_wrong_variant":
+        sample.world.CopyFrom(pose_pb2.WorldPose(quaternion_w=1.0))
     elif invalid_case == "motion_zero_quaternion":
-        sample.pose.ClearField("quaternion_y")
-        sample.pose.ClearField("quaternion_w")
+        sample.attitude.ClearField("quaternion_y")
+        sample.attitude.ClearField("quaternion_w")
     elif invalid_case == "motion_nonfinite_quaternion":
-        sample.pose.quaternion_x = math.nan
-    elif invalid_case == "motion_intrinsics":
-        sample.intrinsics.CopyFrom(pose_pb2.CameraIntrinsics(fx=1.0, fy=1.0, width=1, height=1))
+        sample.attitude.quaternion_x = math.nan
+    elif invalid_case == "arkit_wrong_variant":
+        sample.attitude.CopyFrom(pose_pb2.DeviceAttitude(quaternion_w=1.0))
     elif invalid_case == "arkit_missing_intrinsics":
-        sample.ClearField("intrinsics")
+        sample.world.ClearField("intrinsics")
     elif invalid_case == "arkit_invalid_intrinsics":
-        sample.intrinsics.fx = math.inf
+        sample.world.intrinsics.fx = math.inf
     elif invalid_case == "arkit_invalid_resolution":
-        sample.intrinsics.width = 0
+        sample.world.intrinsics.width = 0
 
     async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
         yield sample
@@ -172,9 +172,6 @@ async def test_pose_validation_rejects_before_identity_state_is_committed(
         assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
         healthy: pose_pb2.PoseSample = pose_sample(coordinator.session_id, stream_id=stream_id)
-        if is_motion:
-            healthy.ClearField("intrinsics")
-
         async def healthy_samples() -> AsyncIterator[pose_pb2.PoseSample]:
             yield healthy
 
@@ -203,8 +200,6 @@ async def test_pose_admission_rejects_camera_stream_mismatches(
 
     async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
         sample: pose_pb2.PoseSample = pose_sample(coordinator.session_id, stream_id=stream_id)
-        if stream_id == POSE_MOTION:
-            sample.ClearField("intrinsics")
         yield sample
 
     async with live_control(

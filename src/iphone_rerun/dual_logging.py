@@ -216,7 +216,8 @@ class DualRigLogger:
         camera_path: str = dual_camera_entity(calibration.node_id, camera)
         pinhole_path: str = dual_pinhole_entity(calibration.node_id, camera)
         self.recording.log(pinhole_path, pinhole_archetype(*calibration.intrinsics_fx_fy_cx_cy, *calibration.resolution_wh))
-        if calibration.parent_stream_id and len(calibration.parent_from_camera) == 16:
+        if calibration.parent_stream_id and calibration.parent_from_camera:
+            assert len(calibration.parent_from_camera) == 16, "validated Mat4 invariant"
             parent_camera: str = calibration.parent_stream_id.removeprefix("video/")
             parent_path: str = dual_camera_entity(calibration.node_id, parent_camera)
             matrix_4x4: np.ndarray = np.asarray(calibration.parent_from_camera, dtype=np.float32).reshape((4, 4), order="F")

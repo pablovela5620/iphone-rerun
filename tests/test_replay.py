@@ -119,6 +119,29 @@ def test_mcap_calibration_channel_decodes_and_replays_rig(tmp_path: Path) -> Non
     assert logger.events[1][1] == "rear-ultra-wide"
 
 
+def test_mcap_replay_skips_semantically_invalid_v5_contracts(tmp_path: Path) -> None:
+    """Replay applies the same oneof and Mat4 shape boundary as live ingest."""
+    segment: Path = tmp_path / "invalid-contracts.mcap"
+    with segment.open("wb") as output:
+        writer: Writer = Writer(output, compression=None)
+        writer.write_message(
+            "pose/arkit",
+            pose_pb2.PoseSample(identity=_identity("pose/arkit", 1)),
+            log_time=1,
+        )
+        writer.write_message(
+            "calibration/ultrawide",
+            calibration_report(
+                node_id="phone",
+                parent_from_camera=calibration_pb2.Mat4(values=[0.0] * 15),
+            ),
+            log_time=2,
+        )
+        writer.finish()
+
+    assert list(iter_segment_events(segment)) == []
+
+
 def test_replay_writes_master_data_to_the_output_rrd(tmp_path: Path) -> None:
     """The derived RRD holds the replayed payloads, not just stream headers."""
     accepted: Path = tmp_path / "accepted" / "recording"
@@ -173,9 +196,11 @@ def test_replay_classifies_camera_mode_per_session_epoch(tmp_path: Path) -> None
         ), log_time=1)
         writer.write_message("pose/arkit", pose_pb2.PoseSample(
             identity=_identity("pose/arkit", 1, epoch=1),
-            pose=pose_pb2.CameraPose(quaternion_w=1.0),
-            intrinsics=pose_pb2.CameraIntrinsics(
-                fx=1.0, fy=1.0, width=1, height=1,
+            world=pose_pb2.WorldPose(
+                quaternion_w=1.0,
+                intrinsics=pose_pb2.CameraIntrinsics(
+                    fx=1.0, fy=1.0, width=1, height=1
+                ),
             ),
         ), log_time=2)
         writer.write_message("video/ultrawide", video_pb2.VideoSample(

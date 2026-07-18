@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 from iphone_rerun.samples import CalibrationEvent
+from iphone_rerun.sample_validation import validate_camera_calibration
 from iphone_rerun.status import (
     AppliedStreamStatus,
     CalibrationStatus,
@@ -177,6 +178,8 @@ class CalibrationAdmission:
     """Validated calibration events in report order."""
     rejected_count: int
     """Number of rejected camera entries."""
+    rejection_reasons: tuple[str, ...] = ()
+    """Human-readable reasons for rejected report entries."""
 
 
 @dataclass(slots=True)
@@ -223,12 +226,25 @@ class CalibrationLedger:
             or report.session_id != self.session_id
             or report.stream_epoch < self.stream_epoch
         ):
-            return CalibrationAdmission(events=(), rejected_count=len(report.cameras))
+            return CalibrationAdmission(
+                events=(),
+                rejected_count=len(report.cameras),
+                rejection_reasons=("calibration report identity or epoch is invalid",),
+            )
         events: list[CalibrationEvent] = []
         rejected_count: int = 0
+        rejection_reasons: list[str] = []
         for camera in report.cameras:
             if camera.stream_id not in allowed_streams:
                 rejected_count += 1
+                rejection_reasons.append(
+                    f"calibration {camera.stream_id} is not an allowed stream"
+                )
+                continue
+            validation_reason: str | None = validate_camera_calibration(camera)
+            if validation_reason is not None:
+                rejected_count += 1
+                rejection_reasons.append(validation_reason)
                 continue
             event: CalibrationEvent = CalibrationEvent.from_camera_proto(
                 camera,
@@ -252,4 +268,8 @@ class CalibrationLedger:
                 calibration_id=event.calibration_id,
             )
             events.append(event)
-        return CalibrationAdmission(events=tuple(events), rejected_count=rejected_count)
+        return CalibrationAdmission(
+            events=tuple(events),
+            rejected_count=rejected_count,
+            rejection_reasons=tuple(rejection_reasons),
+        )

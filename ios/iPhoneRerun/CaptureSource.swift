@@ -47,8 +47,7 @@ struct CaptureRuntimeSubmissions: Sendable {
                 keyframe: keyframe,
                 codecConfigId: config,
                 payload: data,
-                pose: metadata.pose,
-                intrinsics: metadata.intrinsics,
+                world: metadata.world,
                 depth: metadata.depth
             )
         }

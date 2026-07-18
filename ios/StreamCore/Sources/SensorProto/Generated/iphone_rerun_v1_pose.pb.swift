@@ -8,16 +8,6 @@
 // For information on using the generated types, please see the documentation:
 //   https://github.com/apple/swift-protobuf/
 
-// Per-stream pose semantics:
-// - "pose/arkit" is the full world_from_camera transform, with intrinsics
-//   from the same ARFrame. Association with video is exclusively by
-//   (node_id, stream_epoch, capture_id); never by arrival order or wall time.
-// - "pose/motion" is ORIENTATION-ONLY CoreMotion device attitude using
-//   xArbitraryZVertical: reference Z is up opposite gravity while yaw is
-//   arbitrary and may drift. Translation is identically zero and meaningless,
-//   and intrinsics are absent. It has its own capture ids and no video
-//   association.
-
 import SwiftProtobuf
 
 // If the compiler emits an error on this type, it is because this file
@@ -30,9 +20,7 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
   typealias Version = _2
 }
 
-/// Full ARKit camera pose or orientation-only CoreMotion attitude. Interpret
-/// every field according to PoseSample.identity.stream_id as defined above.
-///
+/// Full ARKit camera pose from the "pose/arkit" stream.
 /// Conventions (see docs/arkit-conventions.md):
 /// - Source: ARCamera.transform (simd_float4x4, column-major memory order).
 /// - Direction: camera-to-world (world_from_camera).
@@ -43,7 +31,7 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
 ///   viewer (camera looks along -Z), i.e. Rerun's RUB.
 /// - Units: meters. Translation is column 3 of the transform; the rotation
 ///   quaternion is extracted from its upper-left 3x3.
-public nonisolated struct IphoneRerun_V1_CameraPose: Sendable {
+public nonisolated struct IphoneRerun_V1_WorldPose: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
@@ -64,9 +52,21 @@ public nonisolated struct IphoneRerun_V1_CameraPose: Sendable {
 
   public var quaternionW: Double = 0
 
+  /// Pinhole intrinsics for the exact capture resolution of the same ARFrame.
+  public var intrinsics: IphoneRerun_V1_CameraIntrinsics {
+    get {_intrinsics ?? IphoneRerun_V1_CameraIntrinsics()}
+    set {_intrinsics = newValue}
+  }
+  /// Returns true if `intrinsics` has been explicitly set.
+  public var hasIntrinsics: Bool {self._intrinsics != nil}
+  /// Clears the value of `intrinsics`. Subsequent reads from it will return its default value.
+  public mutating func clearIntrinsics() {self._intrinsics = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _intrinsics: IphoneRerun_V1_CameraIntrinsics? = nil
 }
 
 /// Pinhole intrinsics for the exact capture resolution of the same ARFrame.
@@ -98,9 +98,32 @@ public nonisolated struct IphoneRerun_V1_CameraIntrinsics: Sendable {
   public init() {}
 }
 
-/// One stream-specific pose sample. "pose/arkit" includes intrinsics and shares
-/// its capture id with video from the same ARFrame. "pose/motion" has no
-/// intrinsics and uses a pose-stream-local capture id.
+/// Orientation-only CoreMotion device attitude from the "pose/motion" stream.
+/// Uses xArbitraryZVertical: reference Z is up opposite gravity while yaw is
+/// arbitrary and may drift. It has its own capture ids and no video association.
+public nonisolated struct IphoneRerun_V1_DeviceAttitude: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Device attitude quaternion, xyzw order, unit norm.
+  public var quaternionX: Double = 0
+
+  public var quaternionY: Double = 0
+
+  public var quaternionZ: Double = 0
+
+  public var quaternionW: Double = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One explicitly typed pose sample. "pose/arkit" carries `world` and shares
+/// its capture id with video from the same ARFrame; association is exclusively
+/// by (node_id, stream_epoch, capture_id), never arrival order or wall time.
+/// "pose/motion" carries `attitude` with a pose-stream-local capture id.
 public nonisolated struct IphoneRerun_V1_PoseSample: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -115,25 +138,34 @@ public nonisolated struct IphoneRerun_V1_PoseSample: @unchecked Sendable {
   /// Clears the value of `identity`. Subsequent reads from it will return its default value.
   public mutating func clearIdentity() {_uniqueStorage()._identity = nil}
 
-  public var pose: IphoneRerun_V1_CameraPose {
-    get {_storage._pose ?? IphoneRerun_V1_CameraPose()}
+  public var pose: OneOf_Pose? {
+    get {return _storage._pose}
     set {_uniqueStorage()._pose = newValue}
   }
-  /// Returns true if `pose` has been explicitly set.
-  public var hasPose: Bool {_storage._pose != nil}
-  /// Clears the value of `pose`. Subsequent reads from it will return its default value.
-  public mutating func clearPose() {_uniqueStorage()._pose = nil}
 
-  public var intrinsics: IphoneRerun_V1_CameraIntrinsics {
-    get {_storage._intrinsics ?? IphoneRerun_V1_CameraIntrinsics()}
-    set {_uniqueStorage()._intrinsics = newValue}
+  public var world: IphoneRerun_V1_WorldPose {
+    get {
+      if case .world(let v)? = _storage._pose {return v}
+      return IphoneRerun_V1_WorldPose()
+    }
+    set {_uniqueStorage()._pose = .world(newValue)}
   }
-  /// Returns true if `intrinsics` has been explicitly set.
-  public var hasIntrinsics: Bool {_storage._intrinsics != nil}
-  /// Clears the value of `intrinsics`. Subsequent reads from it will return its default value.
-  public mutating func clearIntrinsics() {_uniqueStorage()._intrinsics = nil}
+
+  public var attitude: IphoneRerun_V1_DeviceAttitude {
+    get {
+      if case .attitude(let v)? = _storage._pose {return v}
+      return IphoneRerun_V1_DeviceAttitude()
+    }
+    set {_uniqueStorage()._pose = .attitude(newValue)}
+  }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum OneOf_Pose: Equatable, Sendable {
+    case world(IphoneRerun_V1_WorldPose)
+    case attitude(IphoneRerun_V1_DeviceAttitude)
+
+  }
 
   public init() {}
 
@@ -158,9 +190,9 @@ public nonisolated struct IphoneRerun_V1_PoseStreamSummary: Sendable {
 
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
-nonisolated extension IphoneRerun_V1_CameraPose: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".CameraPose"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}translation_x\0\u{3}translation_y\0\u{3}translation_z\0\u{3}quaternion_x\0\u{3}quaternion_y\0\u{3}quaternion_z\0\u{3}quaternion_w\0")
+nonisolated extension IphoneRerun_V1_WorldPose: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorldPose"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}translation_x\0\u{3}translation_y\0\u{3}translation_z\0\u{3}quaternion_x\0\u{3}quaternion_y\0\u{3}quaternion_z\0\u{3}quaternion_w\0\u{1}intrinsics\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -175,12 +207,17 @@ nonisolated extension IphoneRerun_V1_CameraPose: SwiftProtobuf.Message, SwiftPro
       case 5: try { try decoder.decodeSingularDoubleField(value: &self.quaternionY) }()
       case 6: try { try decoder.decodeSingularDoubleField(value: &self.quaternionZ) }()
       case 7: try { try decoder.decodeSingularDoubleField(value: &self.quaternionW) }()
+      case 8: try { try decoder.decodeSingularMessageField(value: &self._intrinsics) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.translationX.bitPattern != 0 {
       try visitor.visitSingularDoubleField(value: self.translationX, fieldNumber: 1)
     }
@@ -202,10 +239,13 @@ nonisolated extension IphoneRerun_V1_CameraPose: SwiftProtobuf.Message, SwiftPro
     if self.quaternionW.bitPattern != 0 {
       try visitor.visitSingularDoubleField(value: self.quaternionW, fieldNumber: 7)
     }
+    try { if let v = self._intrinsics {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: IphoneRerun_V1_CameraPose, rhs: IphoneRerun_V1_CameraPose) -> Bool {
+  public static func ==(lhs: IphoneRerun_V1_WorldPose, rhs: IphoneRerun_V1_WorldPose) -> Bool {
     if lhs.translationX != rhs.translationX {return false}
     if lhs.translationY != rhs.translationY {return false}
     if lhs.translationZ != rhs.translationZ {return false}
@@ -213,6 +253,7 @@ nonisolated extension IphoneRerun_V1_CameraPose: SwiftProtobuf.Message, SwiftPro
     if lhs.quaternionY != rhs.quaternionY {return false}
     if lhs.quaternionZ != rhs.quaternionZ {return false}
     if lhs.quaternionW != rhs.quaternionW {return false}
+    if lhs._intrinsics != rhs._intrinsics {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -273,14 +314,58 @@ nonisolated extension IphoneRerun_V1_CameraIntrinsics: SwiftProtobuf.Message, Sw
   }
 }
 
+nonisolated extension IphoneRerun_V1_DeviceAttitude: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DeviceAttitude"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}quaternion_x\0\u{3}quaternion_y\0\u{3}quaternion_z\0\u{3}quaternion_w\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularDoubleField(value: &self.quaternionX) }()
+      case 2: try { try decoder.decodeSingularDoubleField(value: &self.quaternionY) }()
+      case 3: try { try decoder.decodeSingularDoubleField(value: &self.quaternionZ) }()
+      case 4: try { try decoder.decodeSingularDoubleField(value: &self.quaternionW) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.quaternionX.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.quaternionX, fieldNumber: 1)
+    }
+    if self.quaternionY.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.quaternionY, fieldNumber: 2)
+    }
+    if self.quaternionZ.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.quaternionZ, fieldNumber: 3)
+    }
+    if self.quaternionW.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.quaternionW, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: IphoneRerun_V1_DeviceAttitude, rhs: IphoneRerun_V1_DeviceAttitude) -> Bool {
+    if lhs.quaternionX != rhs.quaternionX {return false}
+    if lhs.quaternionY != rhs.quaternionY {return false}
+    if lhs.quaternionZ != rhs.quaternionZ {return false}
+    if lhs.quaternionW != rhs.quaternionW {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".PoseSample"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}identity\0\u{1}pose\0\u{1}intrinsics\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}identity\0\u{1}world\0\u{1}attitude\0")
 
   fileprivate class _StorageClass {
     var _identity: IphoneRerun_V1_SampleIdentity? = nil
-    var _pose: IphoneRerun_V1_CameraPose? = nil
-    var _intrinsics: IphoneRerun_V1_CameraIntrinsics? = nil
+    var _pose: IphoneRerun_V1_PoseSample.OneOf_Pose?
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -293,7 +378,6 @@ nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftPro
     init(copying source: _StorageClass) {
       _identity = source._identity
       _pose = source._pose
-      _intrinsics = source._intrinsics
     }
   }
 
@@ -313,8 +397,32 @@ nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftPro
         // enabled. https://github.com/apple/swift-protobuf/issues/1034
         switch fieldNumber {
         case 1: try { try decoder.decodeSingularMessageField(value: &_storage._identity) }()
-        case 2: try { try decoder.decodeSingularMessageField(value: &_storage._pose) }()
-        case 3: try { try decoder.decodeSingularMessageField(value: &_storage._intrinsics) }()
+        case 2: try {
+          var v: IphoneRerun_V1_WorldPose?
+          var hadOneofValue = false
+          if let current = _storage._pose {
+            hadOneofValue = true
+            if case .world(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._pose = .world(v)
+          }
+        }()
+        case 3: try {
+          var v: IphoneRerun_V1_DeviceAttitude?
+          var hadOneofValue = false
+          if let current = _storage._pose {
+            hadOneofValue = true
+            if case .attitude(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._pose = .attitude(v)
+          }
+        }()
         default: break
         }
       }
@@ -330,12 +438,17 @@ nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftPro
       try { if let v = _storage._identity {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
       } }()
-      try { if let v = _storage._pose {
+      switch _storage._pose {
+      case .world?: try {
+        guard case .world(let v)? = _storage._pose else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
-      } }()
-      try { if let v = _storage._intrinsics {
+      }()
+      case .attitude?: try {
+        guard case .attitude(let v)? = _storage._pose else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
-      } }()
+      }()
+      case nil: break
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -347,7 +460,6 @@ nonisolated extension IphoneRerun_V1_PoseSample: SwiftProtobuf.Message, SwiftPro
         let rhs_storage = _args.1
         if _storage._identity != rhs_storage._identity {return false}
         if _storage._pose != rhs_storage._pose {return false}
-        if _storage._intrinsics != rhs_storage._intrinsics {return false}
         return true
       }
       if !storagesAreEqual {return false}

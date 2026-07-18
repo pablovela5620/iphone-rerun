@@ -290,7 +290,7 @@ final class StreamModel {
             )
         }
         imuSource.onAttitude = { [weak runtime] timestampNs, quaternion in
-            var attitude = IphoneRerun_V1_CameraPose()
+            var attitude = IphoneRerun_V1_DeviceAttitude()
             attitude.quaternionX = quaternion.x
             attitude.quaternionY = quaternion.y
             attitude.quaternionZ = quaternion.z

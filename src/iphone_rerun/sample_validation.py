@@ -3,7 +3,7 @@
 import math
 
 from iphone_rerun.streams import POSE_ARKIT, POSE_MOTION
-from iphone_rerun.v1 import depth_pb2, pose_pb2
+from iphone_rerun.v1 import calibration_pb2, depth_pb2, pose_pb2
 
 
 def _validate_image_layout(
@@ -41,31 +41,40 @@ def _validate_depth_sample(sample: depth_pb2.DepthSample) -> str | None:
 
 
 def _validate_pose_sample(sample: pose_pb2.PoseSample) -> str | None:
-    """Return the rejection reason for an invalid stream-specific pose."""
-    quaternion_xyzw: tuple[float, float, float, float] = (
-        sample.pose.quaternion_x,
-        sample.pose.quaternion_y,
-        sample.pose.quaternion_z,
-        sample.pose.quaternion_w,
-    )
+    """Return the rejection reason for an invalid explicitly typed pose."""
+    pose_variant: str | None = sample.WhichOneof("pose")
+    if pose_variant is None:
+        return "pose sample must set world or attitude"
+    if sample.identity.stream_id == POSE_MOTION:
+        if pose_variant != "attitude":
+            return "pose/motion requires device attitude"
+        attitude: pose_pb2.DeviceAttitude = sample.attitude
+        quaternion_xyzw: tuple[float, float, float, float] = (
+            attitude.quaternion_x,
+            attitude.quaternion_y,
+            attitude.quaternion_z,
+            attitude.quaternion_w,
+        )
+    elif sample.identity.stream_id == POSE_ARKIT:
+        if pose_variant != "world":
+            return "pose/arkit requires world pose"
+        world: pose_pb2.WorldPose = sample.world
+        quaternion_xyzw = (
+            world.quaternion_x,
+            world.quaternion_y,
+            world.quaternion_z,
+            world.quaternion_w,
+        )
+    else:
+        return None
     if not all(math.isfinite(value) for value in quaternion_xyzw) or sum(
         value * value for value in quaternion_xyzw
     ) == 0.0:
         return "pose quaternion must be finite and nonzero"
-    if sample.identity.stream_id == POSE_MOTION:
-        translation_xyz: tuple[float, float, float] = (
-            sample.pose.translation_x,
-            sample.pose.translation_y,
-            sample.pose.translation_z,
-        )
-        if any(value != 0.0 for value in translation_xyz):
-            return "motion pose translation must be zero"
-        if sample.HasField("intrinsics"):
-            return "motion pose must not include intrinsics"
-    elif sample.identity.stream_id == POSE_ARKIT:
-        if not sample.HasField("intrinsics"):
+    if pose_variant == "world":
+        if not world.HasField("intrinsics"):
             return "ARKit pose requires intrinsics"
-        intrinsics: pose_pb2.CameraIntrinsics = sample.intrinsics
+        intrinsics: pose_pb2.CameraIntrinsics = world.intrinsics
         values: tuple[float, float, float, float] = (
             intrinsics.fx,
             intrinsics.fy,
@@ -80,4 +89,16 @@ def _validate_pose_sample(sample: pose_pb2.PoseSample) -> str | None:
             or intrinsics.height == 0
         ):
             return "ARKit pose intrinsics and resolution must be valid"
+    return None
+
+
+def validate_camera_calibration(
+    camera: calibration_pb2.CameraCalibration,
+) -> str | None:
+    """Return the rejection reason for an invalid camera calibration."""
+    if camera.HasField("parent_from_camera") and len(camera.parent_from_camera.values) != 16:
+        return (
+            f"calibration {camera.stream_id} parent_from_camera must contain "
+            "exactly 16 values"
+        )
     return None

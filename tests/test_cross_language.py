@@ -10,13 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from iphone_rerun.streams import POSE_ARKIT, VIDEO_ULTRAWIDE
-from iphone_rerun.v1 import control_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
+from iphone_rerun.streams import POSE_ARKIT, POSE_MOTION, VIDEO_ULTRAWIDE
+from iphone_rerun.v1 import calibration_pb2, control_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from generate_python_fixtures import (  # noqa: E402
     INT64_MAX,
     UINT64_MAX,
+    canonical_attitude_sample,
+    canonical_calibration_report,
     canonical_node_hello,
     canonical_depth_sample,
     canonical_imu_sample,
@@ -53,6 +55,16 @@ def test_python_pose_fixture_round_trips() -> None:
     sample: pose_pb2.PoseSample = pose_pb2.PoseSample()
     sample.ParseFromString(load_fixture("pose_sample.python.binpb"))
     assert sample == canonical_pose_sample()
+
+
+def test_python_attitude_and_calibration_fixtures_round_trip() -> None:
+    """Committed Python fixtures preserve the new attitude and Mat4 shapes."""
+    attitude: pose_pb2.PoseSample = pose_pb2.PoseSample()
+    attitude.ParseFromString(load_fixture("attitude_sample.python.binpb"))
+    calibration: calibration_pb2.CalibrationReport = calibration_pb2.CalibrationReport()
+    calibration.ParseFromString(load_fixture("calibration_report.python.binpb"))
+    assert attitude == canonical_attitude_sample()
+    assert calibration == canonical_calibration_report()
 
 
 def test_python_imu_and_depth_fixtures_round_trip() -> None:
@@ -114,20 +126,35 @@ def test_swift_encoded_pose_sample_decodes_to_canonical_values() -> None:
     assert sample.identity.capture_id == 42
     assert sample.identity.source_timestamp_ns == -123_456_789
     assert sample.identity.clock_domain_id == "mach_absolute"
-    assert sample.pose.translation_x == 1.0
-    assert sample.pose.translation_y == 2.0
-    assert sample.pose.translation_z == 3.0
-    assert sample.pose.quaternion_x == 0.0
-    assert sample.pose.quaternion_y == 2**-0.5
-    assert sample.pose.quaternion_z == 0.0
-    assert sample.pose.quaternion_w == 2**-0.5
-    assert sample.intrinsics.fx == 1500.0
-    assert sample.intrinsics.fy == 1500.0
-    assert sample.intrinsics.cx == 960.0
-    assert sample.intrinsics.cy == 540.0
-    assert sample.intrinsics.width == 1920
-    assert sample.intrinsics.height == 1080
+    assert sample.WhichOneof("pose") == "world"
+    assert sample.world.translation_x == 1.0
+    assert sample.world.translation_y == 2.0
+    assert sample.world.translation_z == 3.0
+    assert sample.world.quaternion_x == 0.0
+    assert sample.world.quaternion_y == 2**-0.5
+    assert sample.world.quaternion_z == 0.0
+    assert sample.world.quaternion_w == 2**-0.5
+    assert sample.world.intrinsics.fx == 1500.0
+    assert sample.world.intrinsics.fy == 1500.0
+    assert sample.world.intrinsics.cx == 960.0
+    assert sample.world.intrinsics.cy == 540.0
+    assert sample.world.intrinsics.width == 1920
+    assert sample.world.intrinsics.height == 1080
     assert sample == canonical_pose_sample()
+
+
+def test_swift_encoded_attitude_and_calibration_decode_to_canonical_values() -> None:
+    """Swift encodes the explicit attitude case and present Mat4 identically."""
+    attitude: pose_pb2.PoseSample = pose_pb2.PoseSample()
+    attitude.ParseFromString(load_fixture("attitude_sample.swift.binpb"))
+    calibration: calibration_pb2.CalibrationReport = calibration_pb2.CalibrationReport()
+    calibration.ParseFromString(load_fixture("calibration_report.swift.binpb"))
+    assert attitude.identity.stream_id == POSE_MOTION
+    assert attitude.WhichOneof("pose") == "attitude"
+    assert attitude == canonical_attitude_sample()
+    assert calibration.cameras[0].HasField("parent_from_camera")
+    assert len(calibration.cameras[0].parent_from_camera.values) == 16
+    assert calibration == canonical_calibration_report()
 
 
 @pytest.mark.parametrize(

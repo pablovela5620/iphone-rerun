@@ -161,8 +161,7 @@ import Testing
             keyframe: true,
             codecConfigId: 1,
             payload: Data([1]),
-            pose: testPose(),
-            intrinsics: testIntrinsics()
+            world: testWorldPose()
         )
         try await eventually("required senders remain active") {
             let videoCount = await service.videos().count
@@ -195,8 +194,7 @@ import Testing
                     keyframe: value == 1,
                     codecConfigId: 1,
                     payload: Data([UInt8(value)]),
-                    pose: testPose(),
-                    intrinsics: testIntrinsics(),
+                    world: testWorldPose(),
                     depth: ArkitDepthFrame(
                         width: 1,
                         height: 1,
@@ -317,8 +315,7 @@ import Testing
             keyframe: true,
             codecConfigId: 9,
             payload: Data([1, 2, 3]),
-            pose: testPose(),
-            intrinsics: testIntrinsics()
+            world: testWorldPose()
         )
         try await eventually("video and pose delivered") {
             let videoCount = await service.videos().count
@@ -334,8 +331,7 @@ import Testing
         #expect(pose.identity.sequence == 1)
         #expect(pose.identity.streamID == "pose/arkit")
         #expect(video.identity.streamID == "video/wide")
-        #expect(pose.pose == testPose())
-        #expect(pose.intrinsics == testIntrinsics())
+        #expect(pose.world == testWorldPose())
 
         service.send(.stop, id: "stop")
         try await eventually("ready after stop") { await runtime.snapshot().state == .ready }
@@ -346,8 +342,7 @@ import Testing
             keyframe: true,
             codecConfigId: 10,
             payload: Data([4, 5, 6]),
-            pose: testPose(),
-            intrinsics: testIntrinsics()
+            world: testWorldPose()
         )
         try await eventually("restarted video and pose delivered") {
             let videoCount = await service.videos().count
@@ -383,8 +378,7 @@ import Testing
                     keyframe: value == 1,
                     codecConfigId: 1,
                     payload: Data([UInt8(value)]),
-                    pose: testPose(),
-                    intrinsics: testIntrinsics()
+                    world: testWorldPose()
                 )
             }
         }
@@ -434,8 +428,7 @@ import Testing
                     keyframe: value == 1,
                     codecConfigId: 1,
                     payload: Data([UInt8(value)]),
-                    pose: testPose(),
-                    intrinsics: testIntrinsics()
+                    world: testWorldPose()
                 )
             }
         }
@@ -476,19 +469,19 @@ import Testing
         height: 1_080
     )
 
-    #expect(metadata.pose.translationX == 1)
-    #expect(metadata.pose.translationY == 2)
-    #expect(metadata.pose.translationZ == 3)
-    #expect(abs(metadata.pose.quaternionX) < 0.000_001)
-    #expect(abs(metadata.pose.quaternionY - Double(halfSqrt2)) < 0.000_001)
-    #expect(abs(metadata.pose.quaternionZ) < 0.000_001)
-    #expect(abs(metadata.pose.quaternionW - Double(halfSqrt2)) < 0.000_001)
-    #expect(metadata.intrinsics.fx == 1_500)
-    #expect(metadata.intrinsics.fy == 1_501)
-    #expect(metadata.intrinsics.cx == 960)
-    #expect(metadata.intrinsics.cy == 540)
-    #expect(metadata.intrinsics.width == 1_920)
-    #expect(metadata.intrinsics.height == 1_080)
+    #expect(metadata.world.translationX == 1)
+    #expect(metadata.world.translationY == 2)
+    #expect(metadata.world.translationZ == 3)
+    #expect(abs(metadata.world.quaternionX) < 0.000_001)
+    #expect(abs(metadata.world.quaternionY - Double(halfSqrt2)) < 0.000_001)
+    #expect(abs(metadata.world.quaternionZ) < 0.000_001)
+    #expect(abs(metadata.world.quaternionW - Double(halfSqrt2)) < 0.000_001)
+    #expect(metadata.world.intrinsics.fx == 1_500)
+    #expect(metadata.world.intrinsics.fy == 1_501)
+    #expect(metadata.world.intrinsics.cx == 960)
+    #expect(metadata.world.intrinsics.cy == 540)
+    #expect(metadata.world.intrinsics.width == 1_920)
+    #expect(metadata.world.intrinsics.height == 1_080)
 }
 
 @Test func videoSequenceEpochStatusAndCaptureToSendAreTruthful() async throws {
@@ -797,8 +790,7 @@ import Testing
         keyframe: true,
         codecConfigId: 1,
         payload: Data([1]),
-        pose: testPose(),
-        intrinsics: testIntrinsics()
+        world: testWorldPose()
     )
     try await eventually("failed pose RPC starts") {
         await firstService.poseRPCCounts().starts == 1

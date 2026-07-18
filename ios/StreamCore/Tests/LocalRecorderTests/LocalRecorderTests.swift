@@ -34,7 +34,7 @@ private func sample(
     var pose = IphoneRerun_V1_PoseSample()
     pose.identity.streamID = "pose/motion"
     pose.identity.sequence = 1
-    pose.pose.quaternionW = 1
+    pose.attitude.quaternionW = 1
     await recorder.record(RecordedSample(
         streamID: "pose/motion",
         protoName: IphoneRerun_V1_PoseSample.protoMessageName,

@@ -120,6 +120,35 @@ async def test_calibration_control_message_updates_health_and_sink(
 
 
 @pytest.mark.anyio
+async def test_present_malformed_calibration_matrix_is_rejected_with_reason(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A present extrinsic must contain exactly one complete 4x4 matrix."""
+    events: list[CalibrationEvent] = []
+    coordinator._on_calibration = events.append
+    async with live_control(
+        coordinator_stub,
+        camera="rear-dual",
+        stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE),
+        writable=True,
+    ) as call:
+        assert (await call.read()).WhichOneof("msg") == "command"
+        await call.write(control_pb2.NodeMessage(calibration=calibration_report(
+            session_id=coordinator.session_id,
+            parent_from_camera=calibration_pb2.Mat4(values=[0.0] * 15),
+        )))
+        await asyncio.sleep(0.01)
+
+    assert events == []
+    assert VIDEO_ULTRAWIDE not in coordinator.health.calibrations
+    assert coordinator.health.observed_drops == 1
+    assert coordinator.health.last_error == (
+        "calibration video/ultrawide parent_from_camera must contain exactly 16 values"
+    )
+
+
+@pytest.mark.anyio
 async def test_dual_lidar_calibration_entry_reaches_health_and_sink(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,

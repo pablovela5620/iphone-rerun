@@ -93,7 +93,7 @@ extension NodeRuntime {
     /// Enqueues one orientation-only CoreMotion attitude on the pose RPC.
     public nonisolated func submitMotionPose(
         sourceTimestampNs: Int64,
-        attitude: IphoneRerun_V1_CameraPose
+        attitude: IphoneRerun_V1_DeviceAttitude
     ) {
         captureState.withLock { state in
             guard state.active, state.poseEnabled,
@@ -111,7 +111,7 @@ extension NodeRuntime {
                 captureID: captureID,
                 sourceTimestampNs: sourceTimestampNs
             )
-            sample.pose = attitude
+            sample.attitude = attitude
             if let data = try? sample.serializedData() {
                 self.submitRecorded(
                     sample.identity,
@@ -167,8 +167,7 @@ extension NodeRuntime {
         keyframe: Bool,
         codecConfigId: UInt32,
         payload: Data,
-        pose: IphoneRerun_V1_CameraPose,
-        intrinsics: IphoneRerun_V1_CameraIntrinsics,
+        world: IphoneRerun_V1_WorldPose,
         depth: ArkitDepthFrame? = nil
     ) {
         captureState.withLock { state in
@@ -197,8 +196,7 @@ extension NodeRuntime {
             poseIdentity.sequence = poseSequence
             var poseSample = IphoneRerun_V1_PoseSample()
             poseSample.identity = poseIdentity
-            poseSample.pose = pose
-            poseSample.intrinsics = intrinsics
+            poseSample.world = world
 
             if state.depthEnabled, let depth, let depthQueue = state.depthChannel.queue {
                 let depthSample = Self.makeDepthSample(
@@ -361,4 +359,3 @@ extension NodeRuntime {
         return identity
     }
 }
-

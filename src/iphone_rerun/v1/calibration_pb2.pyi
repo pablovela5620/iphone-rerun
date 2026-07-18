@@ -7,6 +7,12 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
+class Mat4(_message.Message):
+    __slots__ = ("values",)
+    VALUES_FIELD_NUMBER: _ClassVar[int]
+    values: _containers.RepeatedScalarFieldContainer[float]
+    def __init__(self, values: _Optional[_Iterable[float]] = ...) -> None: ...
+
 class CameraCalibration(_message.Message):
     __slots__ = ("stream_id", "intrinsics", "parent_stream_id", "parent_from_camera", "calibration_id")
     STREAM_ID_FIELD_NUMBER: _ClassVar[int]
@@ -17,9 +23,9 @@ class CameraCalibration(_message.Message):
     stream_id: str
     intrinsics: _pose_pb2.CameraIntrinsics
     parent_stream_id: str
-    parent_from_camera: _containers.RepeatedScalarFieldContainer[float]
+    parent_from_camera: Mat4
     calibration_id: int
-    def __init__(self, stream_id: _Optional[str] = ..., intrinsics: _Optional[_Union[_pose_pb2.CameraIntrinsics, _Mapping]] = ..., parent_stream_id: _Optional[str] = ..., parent_from_camera: _Optional[_Iterable[float]] = ..., calibration_id: _Optional[int] = ...) -> None: ...
+    def __init__(self, stream_id: _Optional[str] = ..., intrinsics: _Optional[_Union[_pose_pb2.CameraIntrinsics, _Mapping]] = ..., parent_stream_id: _Optional[str] = ..., parent_from_camera: _Optional[_Union[Mat4, _Mapping]] = ..., calibration_id: _Optional[int] = ...) -> None: ...
 
 class CalibrationReport(_message.Message):
     __slots__ = ("node_id", "session_id", "stream_epoch", "cameras")

@@ -555,6 +555,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 allowed_streams,
             )
             self._health.observed_drops += admission.rejected_count
+            if admission.rejection_reasons:
+                self._health.last_error = admission.rejection_reasons[-1]
         for event in admission.events:
             self._on_calibration(event)
 

@@ -29,6 +29,22 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
   typealias Version = _2
 }
 
+/// Explicitly present 4x4 matrix payload.
+public nonisolated struct IphoneRerun_V1_Mat4: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Exactly 16 column-major values. For parent_from_camera, this is a rigid
+  /// transform mapping camera coordinates into the parent camera frame, with
+  /// translation in meters.
+  public var values: [Float] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// Calibration for one camera-bearing stream, valid for one stream epoch.
 public nonisolated struct IphoneRerun_V1_CameraCalibration: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -54,10 +70,18 @@ public nonisolated struct IphoneRerun_V1_CameraCalibration: Sendable {
   /// empty for the reference camera itself.
   public var parentStreamID: String = String()
 
-  /// Column-major 4x4 rigid transform mapping this camera's coordinates
-  /// into the parent camera's frame, translation in meters. Empty when
-  /// parent_stream_id is empty or the device does not vouch for one.
-  public var parentFromCamera: [Float] = []
+  /// Column-major 4x4 rigid transform mapping this camera's coordinates into
+  /// the parent camera's frame, translation in meters. Absent when
+  /// parent_stream_id is empty or the device does not vouch for one. When
+  /// present, values must contain exactly 16 floats.
+  public var parentFromCamera: IphoneRerun_V1_Mat4 {
+    get {_parentFromCamera ?? IphoneRerun_V1_Mat4()}
+    set {_parentFromCamera = newValue}
+  }
+  /// Returns true if `parentFromCamera` has been explicitly set.
+  public var hasParentFromCamera: Bool {self._parentFromCamera != nil}
+  /// Clears the value of `parentFromCamera`. Subsequent reads from it will return its default value.
+  public mutating func clearParentFromCamera() {self._parentFromCamera = nil}
 
   /// Bumps when calibration is re-derived within a session.
   public var calibrationID: UInt32 = 0
@@ -67,6 +91,7 @@ public nonisolated struct IphoneRerun_V1_CameraCalibration: Sendable {
   public init() {}
 
   fileprivate var _intrinsics: IphoneRerun_V1_CameraIntrinsics? = nil
+  fileprivate var _parentFromCamera: IphoneRerun_V1_Mat4? = nil
 }
 
 /// Node -> coordinator: the full rig for one stream epoch, sent after the
@@ -95,6 +120,36 @@ public nonisolated struct IphoneRerun_V1_CalibrationReport: Sendable {
 
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
+nonisolated extension IphoneRerun_V1_Mat4: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".Mat4"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}values\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedFloatField(value: &self.values) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.values.isEmpty {
+      try visitor.visitPackedFloatField(value: self.values, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: IphoneRerun_V1_Mat4, rhs: IphoneRerun_V1_Mat4) -> Bool {
+    if lhs.values != rhs.values {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension IphoneRerun_V1_CameraCalibration: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CameraCalibration"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}stream_id\0\u{1}intrinsics\0\u{3}parent_stream_id\0\u{3}parent_from_camera\0\u{3}calibration_id\0")
@@ -108,7 +163,7 @@ nonisolated extension IphoneRerun_V1_CameraCalibration: SwiftProtobuf.Message, S
       case 1: try { try decoder.decodeSingularStringField(value: &self.streamID) }()
       case 2: try { try decoder.decodeSingularMessageField(value: &self._intrinsics) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.parentStreamID) }()
-      case 4: try { try decoder.decodeRepeatedFloatField(value: &self.parentFromCamera) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._parentFromCamera) }()
       case 5: try { try decoder.decodeSingularUInt32Field(value: &self.calibrationID) }()
       default: break
       }
@@ -129,9 +184,9 @@ nonisolated extension IphoneRerun_V1_CameraCalibration: SwiftProtobuf.Message, S
     if !self.parentStreamID.isEmpty {
       try visitor.visitSingularStringField(value: self.parentStreamID, fieldNumber: 3)
     }
-    if !self.parentFromCamera.isEmpty {
-      try visitor.visitPackedFloatField(value: self.parentFromCamera, fieldNumber: 4)
-    }
+    try { if let v = self._parentFromCamera {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    } }()
     if self.calibrationID != 0 {
       try visitor.visitSingularUInt32Field(value: self.calibrationID, fieldNumber: 5)
     }
@@ -142,7 +197,7 @@ nonisolated extension IphoneRerun_V1_CameraCalibration: SwiftProtobuf.Message, S
     if lhs.streamID != rhs.streamID {return false}
     if lhs._intrinsics != rhs._intrinsics {return false}
     if lhs.parentStreamID != rhs.parentStreamID {return false}
-    if lhs.parentFromCamera != rhs.parentFromCamera {return false}
+    if lhs._parentFromCamera != rhs._parentFromCamera {return false}
     if lhs.calibrationID != rhs.calibrationID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true

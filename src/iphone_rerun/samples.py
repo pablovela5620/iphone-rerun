@@ -3,7 +3,6 @@
 from dataclasses import dataclass, field
 from typing import TypeAlias
 
-from iphone_rerun.streams import POSE_MOTION
 from iphone_rerun.v1 import calibration_pb2, common_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 
@@ -53,7 +52,11 @@ class CalibrationEvent:
             ),
             resolution_wh=(camera.intrinsics.width, camera.intrinsics.height),
             parent_stream_id=camera.parent_stream_id,
-            parent_from_camera=tuple(camera.parent_from_camera),
+            parent_from_camera=(
+                tuple(camera.parent_from_camera.values)
+                if camera.HasField("parent_from_camera")
+                else ()
+            ),
             calibration_id=camera.calibration_id,
         )
 
@@ -152,9 +155,10 @@ class ArkitPoseEvent(SampleEventBase):
         control_generation: int = 0,
     ) -> "ArkitPoseEvent":
         """Build one full ARKit pose from its validated wire sample."""
-        if not sample.HasField("intrinsics"):
+        if sample.WhichOneof("pose") != "world" or not sample.world.HasField("intrinsics"):
             raise ValueError("pose/arkit requires translation and camera intrinsics")
         identity: common_pb2.SampleIdentity = sample.identity
+        world: pose_pb2.WorldPose = sample.world
         return cls(
             node_id=identity.node_id,
             stream_id=identity.stream_id,
@@ -168,23 +172,23 @@ class ArkitPoseEvent(SampleEventBase):
             admission_camera=admission_camera,
             control_generation=control_generation,
             translation=(
-                sample.pose.translation_x,
-                sample.pose.translation_y,
-                sample.pose.translation_z,
+                world.translation_x,
+                world.translation_y,
+                world.translation_z,
             ),
             quaternion_xyzw=(
-                sample.pose.quaternion_x,
-                sample.pose.quaternion_y,
-                sample.pose.quaternion_z,
-                sample.pose.quaternion_w,
+                world.quaternion_x,
+                world.quaternion_y,
+                world.quaternion_z,
+                world.quaternion_w,
             ),
             intrinsics_fx_fy_cx_cy=(
-                sample.intrinsics.fx,
-                sample.intrinsics.fy,
-                sample.intrinsics.cx,
-                sample.intrinsics.cy,
+                world.intrinsics.fx,
+                world.intrinsics.fy,
+                world.intrinsics.cx,
+                world.intrinsics.cy,
             ),
-            resolution_wh=(sample.intrinsics.width, sample.intrinsics.height),
+            resolution_wh=(world.intrinsics.width, world.intrinsics.height),
         )
 
 
@@ -205,7 +209,10 @@ class MotionAttitudeEvent(SampleEventBase):
         control_generation: int = 0,
     ) -> "MotionAttitudeEvent":
         """Build one orientation-only attitude from its validated wire sample."""
+        if sample.WhichOneof("pose") != "attitude":
+            raise ValueError("pose/motion requires device attitude")
         identity: common_pb2.SampleIdentity = sample.identity
+        attitude: pose_pb2.DeviceAttitude = sample.attitude
         return cls(
             node_id=identity.node_id,
             stream_id=identity.stream_id,
@@ -219,10 +226,10 @@ class MotionAttitudeEvent(SampleEventBase):
             admission_camera=admission_camera,
             control_generation=control_generation,
             quaternion_xyzw=(
-                sample.pose.quaternion_x,
-                sample.pose.quaternion_y,
-                sample.pose.quaternion_z,
-                sample.pose.quaternion_w,
+                attitude.quaternion_x,
+                attitude.quaternion_y,
+                attitude.quaternion_z,
+                attitude.quaternion_w,
             ),
         )
 
@@ -237,10 +244,14 @@ def pose_event_from_proto(
     admission_camera: str = "",
     control_generation: int = 0,
 ) -> PoseSampleEvent:
-    """Build the pose variant identified by the sample's wire stream."""
-    event_type: type[ArkitPoseEvent] | type[MotionAttitudeEvent] = (
-        MotionAttitudeEvent if sample.identity.stream_id == POSE_MOTION else ArkitPoseEvent
-    )
+    """Build the pose variant selected by the wire oneof."""
+    pose_variant: str | None = sample.WhichOneof("pose")
+    if pose_variant == "world":
+        event_type: type[ArkitPoseEvent] | type[MotionAttitudeEvent] = ArkitPoseEvent
+    elif pose_variant == "attitude":
+        event_type = MotionAttitudeEvent
+    else:
+        raise ValueError("pose sample must set world or attitude")
     return event_type.from_proto(
         sample,
         receive_monotonic=receive_monotonic,

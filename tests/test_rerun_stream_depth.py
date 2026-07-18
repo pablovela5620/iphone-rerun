@@ -1,49 +1,27 @@
 """Depth, confidence, and low-resolution pinhole Rerun mapping tests."""
 
 from dataclasses import replace
-import json
-import math
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from beartype.roar import BeartypeCallHintParamViolation
 import pytest
 import rerun as rr
 
-from iphone_rerun.rerun_stream import (
-    C_DEVICE_FROM_RIG_XYZW,
-    DisposableEventQueue,
-    LoggingEnvelope,
-    VideoLogger,
-    _mode_application_id,
-    _motion_rig_quaternion,
-)
-from iphone_rerun.camera_geometry import BlueprintLayout
-from iphone_rerun.dual_logging import DepthMapSnapshot
+from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
-    ArkitPoseEvent,
     AssociatedFrame,
-    CalibrationEvent,
     ConfidenceSampleEvent,
     DepthSampleEvent,
     ImuSampleEvent,
-    MotionAttitudeEvent,
     PoseSampleEvent,
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
-    CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
-    DEPTH_LIDAR,
-    DUAL_CAMERA,
     IMU_MOTION,
-    POSE_ARKIT,
-    POSE_MOTION,
-    VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
-from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
+from iphone_rerun.synthetic import SyntheticSample
 from support import (
     FakeBinaryStream,
     FakeRecording,
@@ -215,8 +193,7 @@ def test_rotate_recording_clears_lowres_pinhole_dedupe_state() -> None:
     logger.log_arkit_depth(depth_event(), pose_event())
     logger.rotate_recording()
     rotated_recording: FakeRecording = FakeRecording()
-    logger.recording = rotated_recording
-    logger.stream = FakeBinaryStream()
+    logger.replace_recording(rotated_recording, FakeBinaryStream())
     logger.log_pose(pose_event())
     logger.log_arkit_depth(depth_event(), pose_event())
 

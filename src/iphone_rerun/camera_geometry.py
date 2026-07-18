@@ -1,9 +1,8 @@
 """Pure camera geometry and typed logging keys."""
 
-from collections.abc import MutableMapping
 from dataclasses import dataclass
 import math
-from typing import Any, Final, TypeAlias, TypeVar
+from typing import Final, TypeAlias
 
 import rerun as rr
 
@@ -12,6 +11,7 @@ from iphone_rerun.streams import CameraMode
 CalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int]]
 LowresCalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int], tuple[int, int]]
 Pinhole: TypeAlias = tuple[float, float, float, float, int, int]
+WorldKey: TypeAlias = tuple[str, int]
 
 C_DEVICE_FROM_RIG_XYZW: Final[tuple[float, float, float, float]] = (0.0, 0.0, -(2**-0.5), 2**-0.5)
 """Sensor-native rig axes expressed in the CoreMotion device frame."""
@@ -126,24 +126,3 @@ def scaled_pinhole(
     scale_x: float = dst_w / src_w
     scale_y: float = dst_h / src_h
     return (fx * scale_x, fy * scale_y, cx * scale_x, cy * scale_y, dst_w, dst_h)
-
-
-KeyT = TypeVar("KeyT")
-DedupeT = TypeVar("DedupeT")
-
-
-def ensure_lowres_pinhole(
-    recording: Any,
-    entity_path: str,
-    dedupe_store: MutableMapping[KeyT, DedupeT],
-    store_key: KeyT,
-    dedupe_value: DedupeT,
-    source_pinhole: Pinhole,
-    destination_wh: tuple[int, int],
-) -> Pinhole:
-    """Scale and conditionally log one low-resolution pinhole."""
-    lowres_pinhole: Pinhole = scaled_pinhole(*source_pinhole, *destination_wh)
-    if dedupe_store.get(store_key) != dedupe_value:
-        recording.log(entity_path, pinhole_archetype(*lowres_pinhole))
-        dedupe_store[store_key] = dedupe_value
-    return lowres_pinhole

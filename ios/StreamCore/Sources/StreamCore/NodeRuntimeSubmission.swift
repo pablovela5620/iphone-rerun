@@ -14,8 +14,8 @@ extension NodeRuntime {
         guard captureSubmissionBarrier.begin() else { return }
         defer { captureSubmissionBarrier.end() }
         let accepted = captureState.withLock { state -> (
-            IphoneRerun_V1_VideoSample,
-            BoundedSampleQueue<IphoneRerun_V1_VideoSample>
+            nodeID: String, sessionID: String, epoch: UInt64, sequence: UInt64,
+            captureID: UInt64, queue: BoundedSampleQueue<IphoneRerun_V1_VideoSample>
         )? in
             guard state.active, let channel = state.videoChannels[streamID],
                   let queue = channel.queue else { return nil }
@@ -23,32 +23,28 @@ extension NodeRuntime {
             let captureID = state.nextCaptureID
             channel.nextSequence += 1
             state.nextCaptureID += 1
-            return (
-                Self.makeVideoSample(
-                    state: state,
-                    streamID: streamID,
-                    sequence: sequence,
-                    captureID: captureID,
-                    sourceTimestampNs: sourceTimestampNs,
-                    keyframe: keyframe,
-                    codecConfigID: codecConfigId,
-                    payload: payload
-                ),
-                queue
-            )
+            return (state.nodeID, state.sessionID, state.epoch, sequence, captureID, queue)
         }
         guard let accepted else { return }
-        let sample = accepted.0
+        let sample = Self.makeVideoSample(
+            nodeID: accepted.nodeID,
+            sessionID: accepted.sessionID,
+            epoch: accepted.epoch,
+            streamID: streamID,
+            sequence: accepted.sequence,
+            captureID: accepted.captureID,
+            sourceTimestampNs: sourceTimestampNs,
+            keyframe: keyframe,
+            codecConfigID: codecConfigId,
+            payload: payload
+        )
         if let data = try? sample.serializedData() {
-            recorderIngress?.submit(RecordedSample(
-                streamID: streamID, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
-                sessionID: sample.identity.sessionID, epoch: sample.identity.streamEpoch,
-                sequence: sample.identity.sequence,
-                isVideo: true, keyframe: keyframe, data: data,
-                ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
-            ))
+            submitRecorded(
+                sample.identity, protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+                data: data, isVideo: true, keyframe: keyframe
+            )
         }
-        accepted.1.enqueue(sample)
+        accepted.queue.enqueue(sample)
         metrics.withLock { $0.lastLiveSubmitNs = NodeClock.nowNanoseconds() }
     }
 
@@ -79,11 +75,9 @@ extension NodeRuntime {
             sample.gyroY = gyro.y
             sample.gyroZ = gyro.z
             if let data = try? sample.serializedData() {
-                self.recorderIngress?.submit(RecordedSample(
-                    streamID: Self.imuStreamID, protoName: IphoneRerun_V1_ImuSample.protoMessageName,
-                    sessionID: state.sessionID, epoch: state.epoch, sequence: sequence,
-                    data: data, ingestTimeNs: UInt64(max(0, NodeClock.nowNanoseconds()))
-                ))
+                self.submitRecorded(
+                    sample.identity, protoName: IphoneRerun_V1_ImuSample.protoMessageName, data: data
+                )
             }
             state.imuChannel.queue?.enqueue(sample)
         }
@@ -273,14 +267,43 @@ extension NodeRuntime {
         codecConfigID: UInt32,
         payload: Data
     ) -> IphoneRerun_V1_VideoSample {
-        var sample = IphoneRerun_V1_VideoSample()
-        sample.identity = sampleIdentity(
-            state: state,
+        makeVideoSample(
+            nodeID: state.nodeID,
+            sessionID: state.sessionID,
+            epoch: state.epoch,
             streamID: streamID,
             sequence: sequence,
             captureID: captureID,
-            sourceTimestampNs: sourceTimestampNs
+            sourceTimestampNs: sourceTimestampNs,
+            keyframe: keyframe,
+            codecConfigID: codecConfigID,
+            payload: payload
         )
+    }
+
+    private nonisolated static func makeVideoSample(
+        nodeID: String,
+        sessionID: String,
+        epoch: UInt64,
+        streamID: String,
+        sequence: UInt64,
+        captureID: UInt64,
+        sourceTimestampNs: Int64,
+        keyframe: Bool,
+        codecConfigID: UInt32,
+        payload: Data
+    ) -> IphoneRerun_V1_VideoSample {
+        var sample = IphoneRerun_V1_VideoSample()
+        var identity = IphoneRerun_V1_SampleIdentity()
+        identity.nodeID = nodeID
+        identity.streamID = streamID
+        identity.sessionID = sessionID
+        identity.streamEpoch = epoch
+        identity.sequence = sequence
+        identity.captureID = captureID
+        identity.sourceTimestampNs = sourceTimestampNs
+        identity.clockDomainID = NodeClock.clockDomainID
+        sample.identity = identity
         sample.keyframe = keyframe
         sample.codecConfigID = codecConfigID
         sample.payload = payload

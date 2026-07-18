@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import TypeAlias
 
+from iphone_rerun.streams import CameraMode
 from iphone_rerun.v1 import calibration_pb2, common_pb2, depth_pb2, imu_pb2, pose_pb2, video_pb2
 
 
@@ -83,7 +84,7 @@ class SampleEventBase:
     """Identifier of the node clock domain."""
     receive_monotonic: float
     """Coordinator monotonic time when the sample was received."""
-    admission_camera: str = field(default="", kw_only=True)
+    admission_camera: CameraMode | str = field(default="", kw_only=True)
     """Camera mode captured atomically when the coordinator admitted the sample."""
     control_generation: int = field(default=0, kw_only=True)
     """Control connection generation that admitted the sample."""
@@ -108,7 +109,7 @@ class VideoSampleEvent(SampleEventBase):
         sample: video_pb2.VideoSample,
         *,
         receive_monotonic: float = 0.0,
-        admission_camera: str = "",
+        admission_camera: CameraMode | str = "",
         control_generation: int = 0,
     ) -> "VideoSampleEvent":
         """Build one accepted video event from its wire sample."""
@@ -151,7 +152,7 @@ class ArkitPoseEvent(SampleEventBase):
         sample: pose_pb2.PoseSample,
         *,
         receive_monotonic: float = 0.0,
-        admission_camera: str = "",
+        admission_camera: CameraMode | str = "",
         control_generation: int = 0,
     ) -> "ArkitPoseEvent":
         """Build one full ARKit pose from its validated wire sample."""
@@ -205,7 +206,7 @@ class MotionAttitudeEvent(SampleEventBase):
         sample: pose_pb2.PoseSample,
         *,
         receive_monotonic: float = 0.0,
-        admission_camera: str = "",
+        admission_camera: CameraMode | str = "",
         control_generation: int = 0,
     ) -> "MotionAttitudeEvent":
         """Build one orientation-only attitude from its validated wire sample."""
@@ -241,7 +242,7 @@ def pose_event_from_proto(
     sample: pose_pb2.PoseSample,
     *,
     receive_monotonic: float = 0.0,
-    admission_camera: str = "",
+    admission_camera: CameraMode | str = "",
     control_generation: int = 0,
 ) -> PoseSampleEvent:
     """Build the pose variant selected by the wire oneof."""
@@ -275,7 +276,7 @@ class ImuSampleEvent(SampleEventBase):
         sample: imu_pb2.ImuSample,
         *,
         receive_monotonic: float = 0.0,
-        admission_camera: str = "",
+        admission_camera: CameraMode | str = "",
         control_generation: int = 0,
     ) -> "ImuSampleEvent":
         """Build one accepted IMU event from its wire sample."""
@@ -316,7 +317,7 @@ class DepthSampleEvent(SampleEventBase):
         sample: depth_pb2.DepthSample,
         *,
         receive_monotonic: float = 0.0,
-        admission_camera: str = "",
+        admission_camera: CameraMode | str = "",
         control_generation: int = 0,
     ) -> "DepthSampleEvent":
         """Build one accepted depth event from its wire sample."""
@@ -354,7 +355,7 @@ class ConfidenceSampleEvent(SampleEventBase):
         sample: depth_pb2.ConfidenceSample,
         *,
         receive_monotonic: float = 0.0,
-        admission_camera: str = "",
+        admission_camera: CameraMode | str = "",
         control_generation: int = 0,
     ) -> "ConfidenceSampleEvent":
         """Build one accepted confidence event from its wire sample."""

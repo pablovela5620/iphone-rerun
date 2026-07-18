@@ -10,25 +10,10 @@ import numpy as np
 import rerun as rr
 from rerun.recording_stream import BinaryStream
 
-from iphone_rerun.arkit_logging import ArkitNodeLogger, ReplaySnapshot as ReplaySnapshot
+from iphone_rerun.arkit_logging import ArkitNodeLogger
 from iphone_rerun.blueprint import make_node_blueprint
-from iphone_rerun.camera_geometry import (
-    B_YUP_FROM_ZUP_XYZW,
-    C_DEVICE_FROM_RIG_XYZW,
-    BlueprintLayout,
-    NodeMode,
-    calibration_key as _calibration_key,
-    motion_rig_quaternion as _motion_rig_quaternion,
-    pinhole_archetype as _pinhole_archetype,
-    quaternion_multiply as _quaternion_multiply,
-    scaled_pinhole as _scaled_pinhole,
-)
-from iphone_rerun.dual_logging import DepthMapSnapshot, DualRigLogger, MotionReplaySnapshot as MotionReplaySnapshot
-from iphone_rerun.logging_queue import (
-    DisposableEventQueue as DisposableEventQueue,
-    LoggingEnvelope as LoggingEnvelope,
-    RerunLogEvent as RerunLogEvent,
-)
+from iphone_rerun.camera_geometry import BlueprintLayout, NodeMode
+from iphone_rerun.dual_logging import DepthMapSnapshot, DualRigLogger
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     AssociatedFrame,
@@ -154,8 +139,6 @@ class VideoLogger:
     """Latest normalized timeline position."""
     trajectory_capacity: int = TRAJECTORY_CAPACITY
     """Maximum positions retained in each trajectory."""
-    _latest_time_seconds_by_node: dict[str, float] = field(default_factory=dict)
-    """Latest normalized logged time per node."""
     _mode_by_node: dict[str, NodeMode] = field(default_factory=dict)
     """Latest run and camera mode per node."""
     _arkit: ArkitNodeLogger = field(init=False)
@@ -205,17 +188,19 @@ class VideoLogger:
         """Reset facade and collaborator state for a new recording."""
         self._base_timestamp_ns_by_node.clear()
         self._latest_time_seconds = 0.0
-        self._latest_time_seconds_by_node.clear()
         self._mode_by_node.clear()
         self._arkit.reset(self.recording)
         self._dual.reset(self.recording)
         self._blueprints.reset(self.recording)
 
-    def _sync_recording_sinks(self) -> None:
-        """Honor public recording replacement without changing owned state."""
-        self._arkit.recording = self.recording
-        self._dual.recording = self.recording
-        self._blueprints.recording = self.recording
+    def replace_recording(self, recording: RecordingSink, stream: BinarySink) -> None:
+        """Replace the recording and stream sinks without resetting owned state."""
+        with self._lock:
+            self.recording = recording
+            self.stream = stream
+            self._arkit.recording = recording
+            self._dual.recording = recording
+            self._blueprints.recording = recording
 
     def log_sample(self, sample: VideoSampleEvent) -> None:
         """Log one H.264 access unit in fallback ultrawide mode."""
@@ -232,7 +217,6 @@ class VideoLogger:
             case _ as unreachable:
                 assert_never(unreachable)
         with self._lock:
-            self._sync_recording_sinks()
             relative_seconds: float = self._set_time(sample)
             self._dual.log_video_calibration(sample)
             self._record_mode(sample, camera)
@@ -245,7 +229,6 @@ class VideoLogger:
     def on_calibration(self, calibration: CalibrationEvent) -> None:
         """Cache one epoch calibration and log it only in its active epoch."""
         with self._lock:
-            self._sync_recording_sinks()
             depth: DepthMapSnapshot | None = self._dual.cache_calibration(calibration)
             if calibration.stream_id == DEPTH_LIDAR:
                 if depth is not None:
@@ -259,7 +242,6 @@ class VideoLogger:
     def log_pose(self, sample: PoseSampleEvent) -> None:
         """Log one pose sample immediately at its own source timestamp."""
         with self._lock:
-            self._sync_recording_sinks()
             relative_seconds: float = self._set_time(sample)
             if isinstance(sample, MotionAttitudeEvent):
                 self._record_mode(sample, CameraMode.DUAL)
@@ -271,7 +253,6 @@ class VideoLogger:
     def log_imu(self, sample: ImuSampleEvent) -> None:
         """Log raw acceleration and angular velocity as scalar components."""
         with self._lock:
-            self._sync_recording_sinks()
             self._set_time(sample)
             axis: str
             value: float
@@ -288,7 +269,6 @@ class VideoLogger:
             else f"depth/{sample.node_id}"
         )
         with self._lock:
-            self._sync_recording_sinks()
             self._set_time(sample)
             if pose is not None:
                 self._arkit.ensure_lowres_pinhole(sample, pose)
@@ -297,7 +277,6 @@ class VideoLogger:
     def log_lidar_depth(self, sample: DepthSampleEvent) -> None:
         """Log dual-camera LiDAR depth and retain its calibration snapshot."""
         with self._lock:
-            self._sync_recording_sinks()
             self._set_time(sample)
             depth: DepthMapSnapshot = self._dual.remember_depth(sample)
             self._blueprints.send(sample.node_id, CameraMode.DUAL, has_depth=True)
@@ -316,14 +295,12 @@ class VideoLogger:
     def log_depth_pinhole(self, sample: DepthSampleEvent, associated_pose: ArkitPoseEvent) -> None:
         """Backfill exact-pose low-resolution intrinsics at the depth timestamp."""
         with self._lock:
-            self._sync_recording_sinks()
             self._set_time(sample)
             self._arkit.ensure_lowres_pinhole(sample, associated_pose)
 
     def log_confidence(self, sample: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None:
         """Log categorical ARKit confidence with low/medium/high annotations."""
         with self._lock:
-            self._sync_recording_sinks()
             self._set_time(sample)
             self._arkit.log_confidence(sample, associated_with_depth)
 
@@ -347,7 +324,6 @@ class VideoLogger:
         base_timestamp_ns: int = self._base_timestamp_ns_by_node.setdefault(node_id, source_timestamp_ns)
         relative_seconds: float = (source_timestamp_ns - base_timestamp_ns) / 1_000_000_000.0
         self._latest_time_seconds = relative_seconds
-        self._latest_time_seconds_by_node[node_id] = relative_seconds
         self.recording.set_time("video", duration=relative_seconds)
         return relative_seconds
 
@@ -371,7 +347,6 @@ class VideoLogger:
     def replay_static_state(self) -> None:
         """Re-log complete current state for every node and mode."""
         with self._lock:
-            self._sync_recording_sinks()
             self._blueprints.replay()
             self._dual.replay_depth_geometry()
             self._arkit.replay_static_state()

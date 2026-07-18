@@ -10,16 +10,10 @@ from beartype.roar import BeartypeCallHintParamViolation
 import pytest
 import rerun as rr
 
-from iphone_rerun.rerun_stream import (
-    C_DEVICE_FROM_RIG_XYZW,
-    DisposableEventQueue,
-    LoggingEnvelope,
-    VideoLogger,
-    _mode_application_id,
-    _motion_rig_quaternion,
-)
 from iphone_rerun.camera_geometry import BlueprintLayout
 from iphone_rerun.dual_logging import DepthMapSnapshot
+from iphone_rerun.logging_queue import DisposableEventQueue, LoggingEnvelope
+from iphone_rerun.rerun_stream import VideoLogger, _mode_application_id
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     AssociatedFrame,
@@ -36,7 +30,6 @@ from iphone_rerun.streams import (
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
     DEPTH_LIDAR,
-    DUAL_CAMERA,
     IMU_MOTION,
     POSE_ARKIT,
     POSE_MOTION,

@@ -10,9 +10,9 @@ from iphone_rerun.camera_geometry import (
     NodeMode,
     Pinhole,
     StreamKey,
-    ensure_lowres_pinhole,
     motion_rig_quaternion,
     pinhole_archetype,
+    scaled_pinhole,
 )
 from iphone_rerun.samples import CalibrationEvent, DepthSampleEvent, MotionAttitudeEvent, VideoSampleEvent
 from iphone_rerun.streams import (
@@ -165,29 +165,10 @@ class DualRigLogger:
         if calibration is None:
             return
         source_pinhole: Pinhole = (*calibration.intrinsics_fx_fy_cx_cy, *calibration.resolution_wh)
-        ensure_lowres_pinhole(
-            self.recording,
-            dual_pinhole_lowres_entity(node_id),
-            self.lowres_pinhole_by_node,
-            node_id,
-            # Preserve exact-pinhole dual deduplication semantics.
-            self._scaled_value(source_pinhole, depth),
-            source_pinhole,
-            (depth.width, depth.height),
-        )
-
-    @staticmethod
-    def _scaled_value(source_pinhole: Pinhole, depth: DepthMapSnapshot) -> Pinhole:
-        """Return the exact scaled pinhole used as the dual dedupe value."""
-        fx: float = source_pinhole[0]
-        fy: float = source_pinhole[1]
-        cx: float = source_pinhole[2]
-        cy: float = source_pinhole[3]
-        width: int = source_pinhole[4]
-        height: int = source_pinhole[5]
-        scale_x: float = depth.width / width
-        scale_y: float = depth.height / height
-        return (fx * scale_x, fy * scale_y, cx * scale_x, cy * scale_y, depth.width, depth.height)
+        lowres_pinhole: Pinhole = scaled_pinhole(*source_pinhole, depth.width, depth.height)
+        if self.lowres_pinhole_by_node.get(node_id) != lowres_pinhole:
+            self.recording.log(dual_pinhole_lowres_entity(node_id), pinhole_archetype(*lowres_pinhole))
+            self.lowres_pinhole_by_node[node_id] = lowres_pinhole
 
     def replay_depth_geometry(self) -> None:
         """Replay dual depth geometry before mode-specific world state."""

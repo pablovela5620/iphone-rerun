@@ -11,7 +11,7 @@ from mcap.reader import make_reader
 from mcap.summary import Summary
 
 from iphone_rerun.sample_validation import (
-    _validate_pose_sample,
+    validate_pose_sample,
     validate_camera_calibration,
 )
 from iphone_rerun.samples import (
@@ -93,7 +93,7 @@ def domain_event(message: Message) -> MasterEvent | None:
     if isinstance(generated, video_pb2.VideoSample):
         return VideoSampleEvent.from_proto(generated)
     if isinstance(generated, pose_pb2.PoseSample):
-        if _validate_pose_sample(generated) is not None:
+        if validate_pose_sample(generated) is not None:
             return None
         return pose_event_from_proto(generated)
     if isinstance(generated, imu_pb2.ImuSample):

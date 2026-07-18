@@ -6,6 +6,7 @@ from threading import Condition
 from time import monotonic
 from typing import TypeAlias
 
+from iphone_rerun.camera_geometry import WorldKey
 from iphone_rerun.samples import (
     CalibrationEvent,
     ConfidenceSampleEvent,
@@ -14,8 +15,8 @@ from iphone_rerun.samples import (
     PoseSampleEvent,
     VideoSampleEvent,
 )
+from iphone_rerun.streams import CameraMode
 
-WorldKey: TypeAlias = tuple[str, int]
 RerunLogEvent: TypeAlias = (
     CalibrationEvent
     | VideoSampleEvent
@@ -39,7 +40,7 @@ class LoggingEnvelope:
 
     event: RerunLogEvent
     """Accepted typed sample."""
-    camera: str | None
+    camera: CameraMode | str | None
     """Camera mode active at sample admission, or ``None`` for calibration."""
     control_generation: int | None
     """Control generation at sample admission, or ``None`` for calibration."""

@@ -492,7 +492,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 updated.streams[index].detail = "required capture stream; not runtime configurable"
             }
         }
-        if updated.streams.first(where: { $0.streamID == activeDepthStreamID })?.enabled != true,
+        if !updated.streamEnabled(activeDepthStreamID),
            let confidence = updated.streams.firstIndex(where: { $0.streamID == Self.confidenceStreamID }) {
             updated.streams[confidence].enabled = false
             if updated.streams[confidence].supported {
@@ -501,15 +501,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         }
         let changed = updated != appliedConfiguration
         captureState.withLock { state in
-            state.imuEnabled = updated.streams.first {
-                $0.streamID == Self.imuStreamID
-            }?.enabled == true
-            state.depthEnabled = updated.streams.first {
-                $0.streamID == activeDepthStreamID
-            }?.enabled == true
-            state.confidenceEnabled = state.depthEnabled && updated.streams.first {
-                $0.streamID == Self.confidenceStreamID
-            }?.enabled == true
+            state.imuEnabled = updated.streamEnabled(Self.imuStreamID)
+            state.depthEnabled = updated.streamEnabled(activeDepthStreamID)
+            state.confidenceEnabled = state.depthEnabled && updated.streamEnabled(Self.confidenceStreamID)
         }
         if changed { await reconfigureOptionalSenders(from: previous, to: updated) }
         appliedConfiguration = updated
@@ -528,17 +522,14 @@ public actor NodeRuntime<Transport: ClientTransport> {
         to updated: IphoneRerun_V1_AppliedConfiguration
     ) async {
         guard streaming, let client else { return }
-        func enabled(_ streamID: String, in configuration: IphoneRerun_V1_AppliedConfiguration) -> Bool {
-            configuration.streams.first { $0.streamID == streamID }?.enabled == true
-        }
         let optionalChannels: [(String, StreamChannelID)] = [
             (Self.imuStreamID, .imu),
             (activeDepthStreamID, .depth),
             (Self.confidenceStreamID, .confidence),
         ]
         for (streamID, channelID) in optionalChannels {
-            let wasEnabled = enabled(streamID, in: previous)
-            let isEnabled = enabled(streamID, in: updated)
+            let wasEnabled = previous.streamEnabled(streamID)
+            let isEnabled = updated.streamEnabled(streamID)
             if !wasEnabled, isEnabled {
                 startSender(client: client, channelID: channelID)
             } else if wasEnabled, !isEnabled,
@@ -690,9 +681,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
                     let now = NodeClock.nowNanoseconds()
                     sample.sendTimestampNs = max(now, sample.identity.sourceTimestampNs)
                     let latency = max(0, sample.sendTimestampNs - sample.identity.sourceTimestampNs)
-                    self.captureState.withLock { _ in
-                        channel.lastSequence = sample.identity.sequence
-                    }
+                    channel.recordSentSequence(sample.identity.sequence)
                     self.metrics.withLock { $0.lastCaptureToSendNs = latency }
                     return (sample, { self.metrics.withLock { $0.samplesSent += 1 } })
                 }
@@ -714,9 +703,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         identity: @escaping @Sendable (Sample) -> IphoneRerun_V1_SampleIdentity
     ) {
         startChannelSender(client: client, channel: channel) { sample in
-            self.captureState.withLock { _ in
-                channel.lastSequence = identity(sample).sequence
-            }
+            channel.recordSentSequence(identity(sample).sequence)
             return (sample, {})
         }
     }
@@ -834,7 +821,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
             // Keep per-stream sequences alive while the recorder continues
             // through a transient control disconnect. Finished live queues
             // reject new enqueues until the reconnect starts a new epoch.
-            state.stopSendersPreservingQueues()
+            state.stopSendersPreservingVideoQueues()
         }
         teardowns.forEach { $0.finish() }
         teardowns.forEach { $0.cancel() }

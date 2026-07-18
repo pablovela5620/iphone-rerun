@@ -170,25 +170,12 @@ class AdmissionLedger:
         fence: ControlFence,
         *,
         stream_name: StreamName,
-        peer: str,
-        active_peer: str | None,
-        connection_token: str | None,
-        control_generation: int,
         active_node_id: str,
         session_id: str,
         recording_id: str,
         capability_supported: bool,
     ) -> Admission | Rejection:
-        """Apply generation, mode, capability, identity, and ordering rules."""
-        if (
-            peer != active_peer
-            or connection_token != fence.connection_token
-            or control_generation != fence.generation
-        ):
-            return Rejection(
-                kind="superseded",
-                reason=f"{stream_name} RPC belongs to a superseded Control generation",
-            )
+        """Apply mode, capability, identity, and ordering rules."""
         known_camera: bool = isinstance(fence.camera, CameraMode) and fence.camera in _CAMERA_ADMISSION
         if known_camera:
             stream_matches: bool = identity.stream_id in _ALLOWED_STREAMS_BY_CAMERA[

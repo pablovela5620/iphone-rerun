@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 
 import iphone_rerun.app as app_module
-from iphone_rerun.app import ARKIT_CAMERA, MODE_POLICIES, CoordinatorRuntime
+from iphone_rerun.app import MODE_POLICIES, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.rerun_stream import LoggingEnvelope
+from iphone_rerun.logging_queue import LoggingEnvelope
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     CalibrationEvent,
@@ -39,7 +39,7 @@ class RecordingLogger(FakeVideoLogger):
 class ArkitServer:
     """Expose the capture mode and accept association snapshots."""
 
-    camera: str = ARKIT_CAMERA
+    camera: CameraMode = CameraMode.ARKIT
     errors: list[str] = []
 
     def record_association_stats(self, _stats: Any) -> None:
@@ -61,7 +61,7 @@ def multimodal_events() -> tuple[PoseSampleEvent, DepthSampleEvent, ConfidenceSa
         "source_timestamp_ns": 1,
         "clock_domain_id": "mach_absolute",
         "receive_monotonic": 1.0,
-        "admission_camera": ARKIT_CAMERA,
+        "admission_camera": CameraMode.ARKIT,
         "control_generation": 1,
     }
     return (
@@ -148,8 +148,8 @@ def test_orphaned_confidence_is_counted_and_never_logged() -> None:
     _pose, _depth, confidence = multimodal_events()
     later: ConfidenceSampleEvent = replace(confidence, sequence=2, capture_id=2)
 
-    runtime._log_event(LoggingEnvelope(confidence, ARKIT_CAMERA, 1, 0))
-    runtime._log_event(LoggingEnvelope(later, ARKIT_CAMERA, 1, 0))
+    runtime._log_event(LoggingEnvelope(confidence, CameraMode.ARKIT, 1, 0))
+    runtime._log_event(LoggingEnvelope(later, CameraMode.ARKIT, 1, 0))
 
     assert logger.confidence_calls == []
     assert runtime.associator.orphan_confidence_count == 1
@@ -163,14 +163,14 @@ def test_queued_video_uses_camera_captured_at_admission() -> None:
         node_id="phone", stream_id=VIDEO_ULTRAWIDE, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
         clock_domain_id="clock", receive_monotonic=1.0,
-        admission_camera=ARKIT_CAMERA, control_generation=1,
+        admission_camera=CameraMode.ARKIT, control_generation=1,
         keyframe=True, codec_config_id=1, payload=b"frame", send_timestamp_ns=2,
     )
     runtime.server.camera = CameraMode.ULTRAWIDE
 
     runtime._log_event(LoggingEnvelope(sample, sample.admission_camera, 1, 0))
 
-    assert logger.video_cameras == [ARKIT_CAMERA]
+    assert logger.video_cameras == [CameraMode.ARKIT]
 
 
 def test_rotation_discards_queued_and_in_flight_events_from_previous_recording() -> None:
@@ -195,12 +195,12 @@ def test_rotation_discards_queued_and_in_flight_events_from_previous_recording()
         node_id="phone", stream_id=IMU_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
         clock_domain_id="clock", receive_monotonic=1.0,
-        admission_camera=ARKIT_CAMERA, control_generation=1,
+        admission_camera=CameraMode.ARKIT, control_generation=1,
         acceleration_xyz=(0.0, 0.0, 1.0), angular_velocity_xyz=(0.0, 0.0, 0.0),
     )
     runtime._on_imu(old)
     in_flight: LoggingEnvelope = LoggingEnvelope(
-        old, ARKIT_CAMERA, 1, recording_generation=0
+        old, CameraMode.ARKIT, 1, recording_generation=0
     )
 
     runtime._rotate_recording("arkit-rgb")
@@ -283,7 +283,7 @@ def test_stale_dispatch_updates_association_through_one_generation_gate() -> Non
         logging_generation=1,
     )
     pose, _depth, _confidence = multimodal_events()
-    envelope: LoggingEnvelope = LoggingEnvelope(pose, ARKIT_CAMERA, 1, 0)
+    envelope: LoggingEnvelope = LoggingEnvelope(pose, CameraMode.ARKIT, 1, 0)
     gate_calls: list[LoggingEnvelope] = []
 
     def stale_gate(candidate: LoggingEnvelope) -> bool:
@@ -364,7 +364,7 @@ def test_logging_worker_survives_one_event_exception() -> None:
         node_id="phone", stream_id=IMU_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1,
         clock_domain_id="clock", receive_monotonic=1.0,
-        admission_camera=ARKIT_CAMERA, control_generation=1,
+        admission_camera=CameraMode.ARKIT, control_generation=1,
         acceleration_xyz=(0.0, 0.0, 1.0), angular_velocity_xyz=(0.0, 0.0, 0.0),
     )
     second: ImuSampleEvent = replace(first, sequence=2, capture_id=2)

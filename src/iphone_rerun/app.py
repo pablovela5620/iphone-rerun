@@ -45,7 +45,6 @@ from iphone_rerun.samples import (
 )
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer
 from iphone_rerun.streams import (
-    ARKIT_CAMERA,
     CameraMode,
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
@@ -465,10 +464,11 @@ class CoordinatorRuntime:
         if isinstance(event, CalibrationEvent):
             sink.on_calibration(event)
             return
-        camera_name: str | None = envelope.camera
-        if camera_name is None:
+        camera: CameraMode | str | None = envelope.camera
+        if camera is None:
             raise ValueError("sample logging envelope is missing its camera mode")
-        camera: CameraMode = CameraMode(camera_name)
+        if not isinstance(camera, CameraMode):
+            raise ValueError(f"{camera!r} is not a valid CameraMode")
         policy: ModePolicy = MODE_POLICIES[camera]
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):

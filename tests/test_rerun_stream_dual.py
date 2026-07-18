@@ -1,53 +1,28 @@
 """Dual-camera calibration and blueprint upgrade Rerun tests."""
 
 from dataclasses import replace
-import json
-import math
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from beartype.roar import BeartypeCallHintParamViolation
 import pytest
 import rerun as rr
 
-from iphone_rerun.rerun_stream import (
-    C_DEVICE_FROM_RIG_XYZW,
-    DisposableEventQueue,
-    LoggingEnvelope,
-    VideoLogger,
-    _mode_application_id,
-    _motion_rig_quaternion,
-)
 from iphone_rerun.camera_geometry import BlueprintLayout
 from iphone_rerun.dual_logging import DepthMapSnapshot
+from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
-    ArkitPoseEvent,
     AssociatedFrame,
-    CalibrationEvent,
-    ConfidenceSampleEvent,
     DepthSampleEvent,
-    ImuSampleEvent,
-    MotionAttitudeEvent,
-    PoseSampleEvent,
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
     CameraMode,
-    CONFIDENCE_ARKIT,
-    DEPTH_ARKIT,
     DEPTH_LIDAR,
-    DUAL_CAMERA,
-    IMU_MOTION,
-    POSE_ARKIT,
-    POSE_MOTION,
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
-from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
+from iphone_rerun.synthetic import SyntheticSample
 from support import (
-    FakeBinaryStream,
     FakeRecording,
-    SampleCommon,
     calibration_event,
     depth_event,
     event,
@@ -127,7 +102,7 @@ def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layo
     assert "video/synthetic-cam/wide/pinhole_lowres" not in paths
     assert paths.count("video/synthetic-cam/wide/pinhole_lowres/depth") == 1
     assert len(recording.blueprints) == 1
-    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(DUAL_CAMERA, True)
+    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(CameraMode.DUAL, True)
     assert logger._dual.last_depth_by_node["synthetic-cam"] == DepthMapSnapshot(
         width=256,
         height=192,
@@ -199,13 +174,13 @@ def test_interleaved_dual_video_preserves_depth_blueprint_upgrade() -> None:
         stream_id=VIDEO_WIDE,
     )
 
-    logger.log_video(video, camera=DUAL_CAMERA)
+    logger.log_video(video, camera=CameraMode.DUAL)
     logger.log_lidar_depth(depth_event(stream_id=DEPTH_LIDAR))
-    logger.log_video(replace(video, sequence=2, capture_id=2), camera=DUAL_CAMERA)
-    logger.log_video(replace(video, sequence=3, capture_id=3), camera=DUAL_CAMERA)
+    logger.log_video(replace(video, sequence=2, capture_id=2), camera=CameraMode.DUAL)
+    logger.log_video(replace(video, sequence=3, capture_id=3), camera=CameraMode.DUAL)
 
     assert len(recording.blueprints) == 2
-    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(DUAL_CAMERA, True)
+    assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(CameraMode.DUAL, True)
 
 
 def test_dual_lidar_replay_resends_lowres_pinhole_and_depth_layout() -> None:

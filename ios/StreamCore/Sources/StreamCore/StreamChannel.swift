@@ -1,5 +1,6 @@
 import GRPCCore
 import SensorProto
+import Synchronization
 
 typealias StreamRPC<Sample: Sendable, Transport: ClientTransport> = @Sendable (
     IphoneRerun_V1_CoordinatorService.Client<Transport>,
@@ -13,7 +14,7 @@ final class StreamChannel<Sample: Sendable, Transport: ClientTransport>: @unchec
     var queue: BoundedSampleQueue<Sample>?
     var senderTask: Task<Void, Never>?
     var nextSequence: UInt64 = 1
-    var lastSequence: UInt64 = 0
+    private let lastSentSequence = Atomic<UInt64>(0)
     var discardedDrops: UInt64 = 0
 
     init(streamID: String, capacity: Int, rpc: @escaping StreamRPC<Sample, Transport>) {
@@ -27,7 +28,7 @@ final class StreamChannel<Sample: Sendable, Transport: ClientTransport>: @unchec
         self.queue = queue
         senderTask = nil
         nextSequence = 1
-        lastSequence = 0
+        lastSentSequence.store(0, ordering: .relaxed)
         discardedDrops = 0
         return queue
     }
@@ -75,15 +76,31 @@ final class StreamChannel<Sample: Sendable, Transport: ClientTransport>: @unchec
 
     var drops: UInt64 { discardedDrops + (queue?.dropCount ?? 0) }
 
+    func recordSentSequence(_ sequence: UInt64) {
+        lastSentSequence.store(sequence, ordering: .relaxed)
+    }
+
     var snapshot: StreamChannelSnapshot {
         StreamChannelSnapshot(
             streamID: streamID,
-            lastSequence: lastSequence,
+            lastSequence: lastSentSequence.load(ordering: .relaxed),
             drops: drops,
             queueDepth: queue?.count ?? 0,
             senderActive: senderTask != nil
         )
     }
+}
+
+private protocol StreamChannelControl: AnyObject {
+    var streamID: String { get }
+    var snapshot: StreamChannelSnapshot { get }
+    func resetChannel()
+    func detach(countDiscardedAsDrops: Bool) -> SenderTeardownResult
+    func stopSenderRemovingQueue() -> SenderTeardown
+}
+
+extension StreamChannel: StreamChannelControl {
+    func resetChannel() { _ = reset() }
 }
 
 enum StreamChannelID: Hashable {
@@ -120,47 +137,31 @@ struct CaptureState<Transport: ClientTransport>: ~Copyable {
     var depthChannel: StreamChannel<IphoneRerun_V1_DepthSample, Transport>
     var confidenceChannel: StreamChannel<IphoneRerun_V1_ConfidenceSample, Transport>
 
+    private var nonVideoChannels: [any StreamChannelControl] {
+        [poseChannel, imuChannel, depthChannel, confidenceChannel]
+    }
+
     mutating func resetChannels() {
         for channel in videoChannels.values { _ = channel.reset() }
-        _ = poseChannel.reset()
-        _ = imuChannel.reset()
-        _ = depthChannel.reset()
-        _ = confidenceChannel.reset()
+        for channel in nonVideoChannels { channel.resetChannel() }
     }
 
     mutating func detachAllChannels(countDiscardedAsDrops: Bool) -> [SenderTeardownResult] {
-        videoChannels.values.map { $0.detach(countDiscardedAsDrops: countDiscardedAsDrops) } + [
-            poseChannel.detach(countDiscardedAsDrops: countDiscardedAsDrops),
-            imuChannel.detach(countDiscardedAsDrops: countDiscardedAsDrops),
-            depthChannel.detach(countDiscardedAsDrops: countDiscardedAsDrops),
-            confidenceChannel.detach(countDiscardedAsDrops: countDiscardedAsDrops),
-        ]
+        videoChannels.values.map { $0.detach(countDiscardedAsDrops: countDiscardedAsDrops) }
+            + nonVideoChannels.map { $0.detach(countDiscardedAsDrops: countDiscardedAsDrops) }
     }
 
-    mutating func stopSendersPreservingQueues() -> [SenderTeardown] {
-        videoChannels.values.map { $0.stopSenderPreservingQueue() } + [
-            poseChannel.stopSenderRemovingQueue(),
-            imuChannel.stopSenderRemovingQueue(),
-            depthChannel.stopSenderRemovingQueue(),
-            confidenceChannel.stopSenderRemovingQueue(),
-        ]
+    mutating func stopSendersPreservingVideoQueues() -> [SenderTeardown] {
+        videoChannels.values.map { $0.stopSenderPreservingQueue() }
+            + nonVideoChannels.map { $0.stopSenderRemovingQueue() }
     }
 
     func channelSnapshot(for streamID: String) -> StreamChannelSnapshot? {
         if let video = videoChannels[streamID] { return video.snapshot }
-        if poseChannel.streamID == streamID { return poseChannel.snapshot }
-        if imuChannel.streamID == streamID { return imuChannel.snapshot }
-        if depthChannel.streamID == streamID { return depthChannel.snapshot }
-        if confidenceChannel.streamID == streamID { return confidenceChannel.snapshot }
-        return nil
+        return nonVideoChannels.first { $0.streamID == streamID }?.snapshot
     }
 
     var channelSnapshots: [StreamChannelSnapshot] {
-        videoChannels.values.map(\.snapshot) + [
-            poseChannel.snapshot,
-            imuChannel.snapshot,
-            depthChannel.snapshot,
-            confidenceChannel.snapshot,
-        ]
+        videoChannels.values.map(\.snapshot) + nonVideoChannels.map(\.snapshot)
     }
 }

@@ -4,56 +4,27 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from beartype.roar import BeartypeCallHintParamViolation
 import pytest
 import rerun as rr
 
-from iphone_rerun.rerun_stream import (
-    C_DEVICE_FROM_RIG_XYZW,
-    DisposableEventQueue,
-    LoggingEnvelope,
-    VideoLogger,
-    _mode_application_id,
-    _motion_rig_quaternion,
-)
-from iphone_rerun.camera_geometry import BlueprintLayout
-from iphone_rerun.dual_logging import DepthMapSnapshot
+from iphone_rerun.camera_geometry import C_DEVICE_FROM_RIG_XYZW, motion_rig_quaternion
+from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
-    ArkitPoseEvent,
-    AssociatedFrame,
-    CalibrationEvent,
-    ConfidenceSampleEvent,
-    DepthSampleEvent,
-    ImuSampleEvent,
     MotionAttitudeEvent,
-    PoseSampleEvent,
     VideoSampleEvent,
 )
 from iphone_rerun.streams import (
     CameraMode,
-    CONFIDENCE_ARKIT,
-    DEPTH_ARKIT,
-    DEPTH_LIDAR,
-    DUAL_CAMERA,
-    IMU_MOTION,
-    POSE_ARKIT,
     POSE_MOTION,
-    VIDEO_ULTRAWIDE,
-    VIDEO_WIDE,
 )
-from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
+from iphone_rerun.synthetic import SyntheticSample
 from support import (
-    FakeBinaryStream,
     FakeRecording,
-    SampleCommon,
-    calibration_event,
-    depth_event,
     event,
     fake_logger,
     generate_test_h264_samples,
-    pose_event,
 )
 
 
@@ -105,7 +76,7 @@ def test_motion_attitude_maps_device_gravity_through_rig_to_world_down(
         rig_from_device_xyzw, gravity_device_xyz
     )
     assert gravity_rig_xyz == pytest.approx(expected_gravity_rig_xyz)
-    assert rotate_vector(_motion_rig_quaternion(attitude_xyzw), gravity_rig_xyz) == pytest.approx(
+    assert rotate_vector(motion_rig_quaternion(attitude_xyzw), gravity_rig_xyz) == pytest.approx(
         (0.0, -1.0, 0.0), abs=1e-12
     )
 
@@ -122,7 +93,7 @@ def test_motion_attitude_probe_maps_measured_gravity_to_world_down() -> None:
     c: tuple[float, float, float, float] = C_DEVICE_FROM_RIG_XYZW
     gravity_rig_xyz: tuple[float, float, float] = rotate_vector((-c[0], -c[1], -c[2], c[3]), mean_device_xyz)
     world_directions: list[tuple[float, float, float]] = [
-        rotate_vector(_motion_rig_quaternion(pose), gravity_rig_xyz) for pose in poses
+        rotate_vector(motion_rig_quaternion(pose), gravity_rig_xyz) for pose in poses
     ]
     mean_world_xyz: tuple[float, float, float] = tuple(
         sum(direction[axis] for direction in world_directions) / len(world_directions) for axis in range(3)
@@ -138,7 +109,7 @@ def test_motion_attitude_rejects_invalid_quaternion(
 ) -> None:
     """Invalid motion attitudes never reach the displayed rig."""
     with pytest.raises(ValueError):
-        _motion_rig_quaternion(attitude_xyzw)
+        motion_rig_quaternion(attitude_xyzw)
 
 
 def test_motion_pose_logs_rotation_only_coordinates_once_and_replays() -> None:
@@ -150,7 +121,7 @@ def test_motion_pose_logs_rotation_only_coordinates_once_and_replays() -> None:
         node_id="phone", stream_id=POSE_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1_000_000_000,
         clock_domain_id="mach_absolute", receive_monotonic=1.0,
-        admission_camera=DUAL_CAMERA, control_generation=1,
+        admission_camera=CameraMode.DUAL, control_generation=1,
         quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
     )
 
@@ -195,7 +166,7 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
         node_id="synthetic-cam", stream_id=POSE_MOTION, session_id="session",
         stream_epoch=1, sequence=1, capture_id=1, source_timestamp_ns=1_000_000_000,
         clock_domain_id="mach_absolute", receive_monotonic=1.0,
-        admission_camera=DUAL_CAMERA, control_generation=1,
+        admission_camera=CameraMode.DUAL, control_generation=1,
         quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
     )
     encoded: list[SyntheticSample] = generate_test_h264_samples()
@@ -216,4 +187,4 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
     rebuilt: tuple[float, float, float, float] = logger._dual.motion_replay_by_node[
         "synthetic-cam"
     ].quaternion_xyzw
-    assert rebuilt == pytest.approx(_motion_rig_quaternion((0.0, 0.0, 2**-0.5, 2**-0.5)))
+    assert rebuilt == pytest.approx(motion_rig_quaternion((0.0, 0.0, 2**-0.5, 2**-0.5)))

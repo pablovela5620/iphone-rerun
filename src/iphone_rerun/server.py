@@ -48,9 +48,9 @@ from iphone_rerun.samples import (
     pose_event_from_proto,
 )
 from iphone_rerun.sample_validation import (
-    _validate_depth_sample,
-    _validate_image_layout,
-    _validate_pose_sample,
+    validate_depth_sample,
+    validate_image_layout,
+    validate_pose_sample,
 )
 from iphone_rerun.status import AppliedStreamStatus, CapabilityStatus, RecordingStatus, ThermalStatus
 from iphone_rerun.streams import (
@@ -194,7 +194,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 for stream_id, stream_health in self._health.streams.items()
             }
             snapshot.capabilities = dict(self._health.capabilities)
-            snapshot.calibrations = dict(self._health.calibrations)
+            snapshot.calibrations = dict(self._calibrations.calibrations)
             snapshot.applied_configuration = dict(self._health.applied_configuration)
         if snapshot.state == "streaming":
             advancement_time: float | None = snapshot.last_sample_monotonic
@@ -453,7 +453,6 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._health.capabilities = capabilities_from_proto(
                 hello.capabilities.streams
             )
-            self._health.calibrations = self._calibrations.calibrations
             self._health.last_error = ""
             self._health.recording = recording_from_proto(hello.recording)
 
@@ -662,11 +661,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Accept one ordered client-streaming video RPC."""
         return await self._consume_stream(
             request_iterator, context, stream_name="video",
-            to_event=lambda sample, admission: VideoSampleEvent.from_proto(
-                sample, receive_monotonic=admission.receive_monotonic,
-                admission_camera=admission.camera,
-                control_generation=admission.control_generation,
-            ),
+            from_proto=VideoSampleEvent.from_proto,
             on_event=self._on_sample,
             summary_factory=lambda count: video_pb2.VideoStreamSummary(received_count=count),
             keyframe=lambda sample: sample.keyframe,
@@ -681,14 +676,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Accept one ordered client-streaming full-pose or attitude RPC."""
         return await self._consume_stream(
             request_iterator, context, stream_name="pose",
-            to_event=lambda sample, admission: pose_event_from_proto(
-                sample, receive_monotonic=admission.receive_monotonic,
-                admission_camera=admission.camera,
-                control_generation=admission.control_generation,
-            ),
+            from_proto=pose_event_from_proto,
             on_event=self._on_pose,
             summary_factory=lambda count: pose_pb2.PoseStreamSummary(received_count=count),
-            validate=_validate_pose_sample,
+            validate=validate_pose_sample,
         )
 
     async def StreamImu(
@@ -699,11 +690,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Accept one ordered client-streaming raw IMU RPC."""
         return await self._consume_stream(
             request_iterator, context, stream_name="imu",
-            to_event=lambda sample, admission: ImuSampleEvent.from_proto(
-                sample, receive_monotonic=admission.receive_monotonic,
-                admission_camera=admission.camera,
-                control_generation=admission.control_generation,
-            ),
+            from_proto=ImuSampleEvent.from_proto,
             on_event=self._on_imu,
             summary_factory=lambda count: imu_pb2.ImuStreamSummary(received_count=count),
         )
@@ -716,14 +703,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Accept one ordered client-streaming uint16 millimeter depth RPC."""
         return await self._consume_stream(
             request_iterator, context, stream_name="depth",
-            to_event=lambda sample, admission: DepthSampleEvent.from_proto(
-                sample, receive_monotonic=admission.receive_monotonic,
-                admission_camera=admission.camera,
-                control_generation=admission.control_generation,
-            ),
+            from_proto=DepthSampleEvent.from_proto,
             on_event=self._on_depth,
             summary_factory=lambda count: depth_pb2.DepthStreamSummary(received_count=count),
-            validate=_validate_depth_sample,
+            validate=validate_depth_sample,
             should_emit=lambda identity: self.supports_stream(identity.stream_id),
         )
 
@@ -735,16 +718,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Accept one ordered client-streaming ARKit confidence RPC."""
         return await self._consume_stream(
             request_iterator, context, stream_name="confidence",
-            to_event=lambda sample, admission: ConfidenceSampleEvent.from_proto(
-                sample, receive_monotonic=admission.receive_monotonic,
-                admission_camera=admission.camera,
-                control_generation=admission.control_generation,
-            ),
+            from_proto=ConfidenceSampleEvent.from_proto,
             on_event=self._on_confidence,
             summary_factory=lambda count: depth_pb2.ConfidenceStreamSummary(received_count=count),
             validate=lambda sample: (
                 None
-                if _validate_image_layout(
+                if validate_image_layout(
                     sample.width, sample.height, sample.row_stride_bytes, 1, sample.data
                 )
                 else "invalid confidence image layout"
@@ -758,7 +737,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
         *,
         stream_name: StreamName,
-        to_event: Callable[[SampleT, Admission], EventT],
+        from_proto: Callable[..., EventT],
         on_event: Callable[[EventT], None],
         summary_factory: Callable[[int], SummaryT],
         validate: Callable[[SampleT], str | None] | None = None,
@@ -780,7 +759,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             )
             if admission is None:
                 continue
-            event: EventT = to_event(sample, admission)
+            event: EventT = from_proto(
+                sample,
+                receive_monotonic=admission.receive_monotonic,
+                admission_camera=admission.camera,
+                control_generation=admission.control_generation,
+            )
             if should_emit is None or should_emit(identity):
                 on_event(event)
             received_count += 1
@@ -818,28 +802,34 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         fence: ControlFence,
     ) -> Admission | None:
         """Apply generation, mode, capability, identity, and ordering rules."""
-        with self._health_lock:
-            active_node_id: str = self._health.node_id
-            recording_id: str = self._health.recording.recording_id
-            capability: CapabilityStatus | None = self._health.capabilities.get(
-                identity.stream_id
+        if (
+            context.peer() != self._control_peer
+            or self._connection_token != fence.connection_token
+            or self._control_generation != fence.generation
+        ):
+            result: Admission | Rejection = Rejection(
+                kind="superseded",
+                reason=f"{stream_name} RPC belongs to a superseded Control generation",
             )
-            capability_supported: bool = (
-                capability is not None and capability.supported
+        else:
+            with self._health_lock:
+                active_node_id: str = self._health.node_id
+                recording_id: str = self._health.recording.recording_id
+                capability: CapabilityStatus | None = self._health.capabilities.get(
+                    identity.stream_id
+                )
+                capability_supported: bool = (
+                    capability is not None and capability.supported
+                )
+            result = self._admission.admit(
+                identity,
+                fence,
+                stream_name=stream_name,
+                active_node_id=active_node_id,
+                session_id=self.session_id,
+                recording_id=recording_id,
+                capability_supported=capability_supported,
             )
-        result: Admission | Rejection = self._admission.admit(
-            identity,
-            fence,
-            stream_name=stream_name,
-            peer=context.peer(),
-            active_peer=self._control_peer,
-            connection_token=self._connection_token,
-            control_generation=self._control_generation,
-            active_node_id=active_node_id,
-            session_id=self.session_id,
-            recording_id=recording_id,
-            capability_supported=capability_supported,
-        )
         if isinstance(result, Admission):
             return result
         if result.fatal:

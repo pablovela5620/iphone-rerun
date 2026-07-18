@@ -6,7 +6,7 @@ from iphone_rerun.streams import POSE_ARKIT, POSE_MOTION
 from iphone_rerun.v1 import calibration_pb2, depth_pb2, pose_pb2
 
 
-def _validate_image_layout(
+def validate_image_layout(
     width: int,
     height: int,
     row_stride: int,
@@ -22,11 +22,11 @@ def _validate_image_layout(
     )
 
 
-def _validate_depth_sample(sample: depth_pb2.DepthSample) -> str | None:
+def validate_depth_sample(sample: depth_pb2.DepthSample) -> str | None:
     """Return the rejection reason for an invalid depth sample, if any."""
     if (
         sample.encoding != depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE
-        or not _validate_image_layout(
+        or not validate_image_layout(
             sample.width,
             sample.height,
             sample.row_stride_bytes,
@@ -40,7 +40,7 @@ def _validate_depth_sample(sample: depth_pb2.DepthSample) -> str | None:
     return None
 
 
-def _validate_pose_sample(sample: pose_pb2.PoseSample) -> str | None:
+def validate_pose_sample(sample: pose_pb2.PoseSample) -> str | None:
     """Return the rejection reason for an invalid explicitly typed pose."""
     pose_variant: str | None = sample.WhichOneof("pose")
     if pose_variant is None:

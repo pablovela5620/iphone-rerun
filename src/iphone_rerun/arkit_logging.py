@@ -2,7 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Any, Final, TypeAlias
+from typing import Any, Final
 
 import numpy as np
 import rerun as rr
@@ -11,15 +11,15 @@ from iphone_rerun.camera_geometry import (
     CalibrationKey,
     LowresCalibrationKey,
     Pinhole,
+    WorldKey,
     calibration_key,
-    ensure_lowres_pinhole,
     pinhole_archetype,
+    scaled_pinhole,
 )
 from iphone_rerun.samples import ArkitPoseEvent, ConfidenceSampleEvent, DepthSampleEvent
 from iphone_rerun.streams import arkit_pinhole_entity, arkit_pinhole_lowres_entity
 
 TRAJECTORY_LOG_STRIDE: Final[int] = 6
-WorldKey: TypeAlias = tuple[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,15 +142,10 @@ class ArkitNodeLogger:
         source_pinhole: Pinhole = (*pose.intrinsics_fx_fy_cx_cy, *pose.resolution_wh)
         dedupe_value: LowresCalibrationKey = (*calibration_key(source_pinhole), (sample.width, sample.height))
         world_key: WorldKey = (sample.node_id, sample.stream_epoch)
-        lowres_pinhole: Pinhole = ensure_lowres_pinhole(
-            self.recording,
-            arkit_pinhole_lowres_entity(sample.node_id),
-            self._last_lowres_calibration_by_world,
-            world_key,
-            dedupe_value,
-            source_pinhole,
-            (sample.width, sample.height),
-        )
+        lowres_pinhole: Pinhole = scaled_pinhole(*source_pinhole, sample.width, sample.height)
+        if self._last_lowres_calibration_by_world.get(world_key) != dedupe_value:
+            self.recording.log(arkit_pinhole_lowres_entity(sample.node_id), pinhole_archetype(*lowres_pinhole))
+            self._last_lowres_calibration_by_world[world_key] = dedupe_value
         snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
         if snapshot is not None and snapshot.epoch == sample.stream_epoch:
             self.replay_by_node[sample.node_id] = replace(snapshot, lowres_pinhole=lowres_pinhole)

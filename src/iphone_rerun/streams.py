@@ -15,10 +15,6 @@ class CameraMode(StrEnum):
     ULTRAWIDE = "rear-ultra-wide"
 
 
-# Cross-language capture-mode contract with Swift CaptureMode.cameraName.
-ARKIT_CAMERA: Final[str] = CameraMode.ARKIT
-DUAL_CAMERA: Final[str] = CameraMode.DUAL
-ULTRAWIDE_CAMERA: Final[str] = CameraMode.ULTRAWIDE
 POSE_ARKIT: Final[str] = "pose/arkit"
 POSE_MOTION: Final[str] = "pose/motion"
 IMU_MOTION: Final[str] = "imu/motion"

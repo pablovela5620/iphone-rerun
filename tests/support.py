@@ -11,7 +11,8 @@ from typing import Any, TypedDict
 
 from iphone_rerun.app import CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.rerun_stream import DisposableEventQueue, VideoLogger
+from iphone_rerun.logging_queue import DisposableEventQueue
+from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     CalibrationEvent,

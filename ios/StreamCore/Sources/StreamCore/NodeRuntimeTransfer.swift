@@ -5,27 +5,38 @@ import SensorProto
 
 extension NodeRuntime {
     func startTransfer(client: GRPCClient<Transport>) {
+        guard !stopping else { return }
         let previous = transferTask
         previous?.cancel()
         let recorder = recorder
+        let configuredBackoff = transferBackoff
         transferTask = Task {
             _ = await previous?.result
-            for attempt in 0..<5 {
+            var backoff = configuredBackoff
+            for attempt in 0..<Self.maxTransferAttempts {
                 do {
                     try await self.transfer(recorder: recorder, client: client)
+                    self.metrics.withLock { $0.lastError = "" }
                     return
                 } catch {
                     guard !Task.isCancelled else { return }
                     self.metrics.withLock { $0.lastError = String(describing: error) }
-                    guard attempt < 4 else { return }
+                    guard attempt < Self.maxTransferAttempts - 1 else { return }
                     do {
-                        try await Task.sleep(for: .seconds(min(1 << attempt, 8)))
+                        try await Task.sleep(for: .seconds(backoff.nextDelay()))
                     } catch {
                         return
                     }
                 }
             }
         }
+    }
+
+    func shutdownTransfer() async {
+        let activeTransfer = transferTask
+        transferTask = nil
+        activeTransfer?.cancel()
+        _ = await activeTransfer?.result
     }
 
     func transfer(recorder: RecorderActor?, client: GRPCClient<Transport>) async throws {
@@ -37,21 +48,40 @@ extension NodeRuntime {
             recordings.append((await recorder.currentManifest(), directory))
             currentDirectory = directory
         }
-        if let root = recordingStorageRoot,
-           let directories = try? FileManager.default.contentsOfDirectory(
-               at: root, includingPropertiesForKeys: [.isDirectoryKey]
-           ) {
-            for directory in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-            where currentDirectory == nil
-                || directory.standardizedFileURL != currentDirectory?.standardizedFileURL {
-                let manifestURL = directory.appendingPathComponent("manifest.json")
-                guard let data = try? Data(contentsOf: manifestURL),
-                      let manifest = try? JSONDecoder().decode(RecordingManifest.self, from: data)
-                else { continue }
-                recordings.append((manifest, directory))
+        var firstError: (any Error)?
+        if let root = recordingStorageRoot {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                do {
+                    let directories = try FileManager.default.contentsOfDirectory(
+                        at: root, includingPropertiesForKeys: [.isDirectoryKey]
+                    )
+                    for directory in directories.sorted(by: {
+                        $0.lastPathComponent < $1.lastPathComponent
+                    }) where directory.standardizedFileURL
+                        != currentDirectory?.standardizedFileURL {
+                        let manifestURL = directory.appendingPathComponent("manifest.json")
+                        // Entries without a manifest are not recordings; only
+                        // unreadable or corrupt manifests are surfaced.
+                        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
+                            continue
+                        }
+                        do {
+                            let data = try Data(contentsOf: manifestURL)
+                            let manifest = try JSONDecoder().decode(
+                                RecordingManifest.self, from: data
+                            )
+                            recordings.append((manifest, directory))
+                        } catch {
+                            if firstError == nil { firstError = error }
+                        }
+                    }
+                } catch {
+                    firstError = error
+                }
             }
         }
-        var firstError: (any Error)?
         for (manifest, recordingDirectory) in recordings {
             do {
                 try Task.checkCancellation()

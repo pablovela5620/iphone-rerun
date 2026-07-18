@@ -145,6 +145,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
     public static var imuStreamID: String { NodeRuntimeStream.imu }
     public static var depthStreamID: String { NodeRuntimeStream.depth }
     public static var confidenceStreamID: String { NodeRuntimeStream.confidence }
+    static var maxTransferAttempts: Int { 5 }
 
     /// Logical identities of all advertised video streams, in capability order.
     public nonisolated let videoStreamIDs: [String]
@@ -176,13 +177,14 @@ public actor NodeRuntime<Transport: ClientTransport> {
     var sessionID = ""
     var epoch: UInt64 = 0
     var streaming = false
-    private var stopping = false
+    var stopping = false
     private var captureGeneration: UInt64 = 0
     private var captureStartTask: Task<Void, Error>?
     var calibrationTask: Task<Void, Never>?
     var welcomed = false
     var appliedConfiguration: IphoneRerun_V1_AppliedConfiguration
     private var backoff: BackoffSchedule
+    let transferBackoff: BackoffSchedule
     private var client: GRPCClient<Transport>?
     private var lifecycleTask: Task<Void, Never>?
     private var connectionRunner: Task<Void, Error>?
@@ -200,6 +202,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         statusInterval: Duration = .seconds(1),
         slowRetryDelay: Double = 30,
         backoff: BackoffSchedule = BackoffSchedule(),
+        transferBackoff: BackoffSchedule = BackoffSchedule(base: 1.0),
         epochStore: (any EpochStore)? = nil,
         callbacks: NodeRuntimeCallbacks = NodeRuntimeCallbacks(),
         recordingStorageRoot: URL? = nil,
@@ -248,6 +251,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         self.statusInterval = statusInterval
         self.slowRetryDelay = slowRetryDelay
         self.backoff = backoff
+        self.transferBackoff = transferBackoff
         self.epochStore = epochStore ?? UserDefaultsEpochStore(
             key: "StreamCore.lastUsedEpoch.\(identity.nodeID)",
             migratingLegacyKeys: [
@@ -329,6 +333,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         lifecycleTask?.cancel()
         connectionRunner?.cancel()
         controlContinuation?.finish()
+        await shutdownTransfer()
         client?.beginGracefulShutdown()
         await stopStreamingIfNeeded(countDiscardedAsDrops: true)
         _ = await lifecycleTask?.result
@@ -648,16 +653,17 @@ public actor NodeRuntime<Transport: ClientTransport> {
             await stopStreamingIfNeeded(countDiscardedAsDrops: true)
             await recorderIngress?.close()
             await recorder?.finish()
-            let activeTransfer = transferTask
-            activeTransfer?.cancel()
-            _ = await activeTransfer?.result
-            transferTask = nil
+            await shutdownTransfer()
             let finalManifest: RecordingManifest? = if let recorder {
                 await recorder.currentManifest()
             } else {
                 nil
             }
-            if let recorder { try? await transfer(recorder: recorder, client: client) }
+            do {
+                try await transfer(recorder: recorder, client: client)
+            } catch {
+                metrics.withLock { $0.lastError = String(describing: error) }
+            }
             recorder = nil
             recorderIngress = nil
             if finalManifest?.complete == true {

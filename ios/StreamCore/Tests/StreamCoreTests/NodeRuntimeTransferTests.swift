@@ -8,26 +8,72 @@ import Synchronization
 import Testing
 @testable import StreamCore
 
+private func verifiedPlan(
+    for request: IphoneRerun_V1_TransferInventory
+) -> IphoneRerun_V1_TransferPlan {
+    var plan = IphoneRerun_V1_TransferPlan()
+    plan.recordingID = request.recordingID
+    plan.segments = request.segments.map { descriptor in
+        var item = IphoneRerun_V1_SegmentPlan()
+        item.segmentID = descriptor.segmentID
+        item.verified = true
+        item.nextOffset = descriptor.byteSize
+        return item
+    }
+    return plan
+}
+
+private func noOpUploadSegment(
+    request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
+    response: RPCWriter<IphoneRerun_V1_SegmentAck>
+) async throws {}
+
+private extension NodeRuntime {
+    func setTransferTaskForTesting(_ task: Task<Void, Never>) {
+        transferTask = task
+    }
+}
+
+private final class TransferExitProbe: Sendable {
+    private let exited = Mutex(false)
+
+    func markExited() { exited.withLock { $0 = true } }
+    func hasExited() -> Bool { exited.withLock { $0 } }
+}
+
+private func delayedTransferTask(probe: TransferExitProbe) -> Task<Void, Never> {
+    Task {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+                continuation.resume()
+            }
+        }
+        probe.markExited()
+    }
+}
+
 private actor MockTransferService: IphoneRerun_V1_TransferService.SimpleServiceProtocol {
     private var inventories: [IphoneRerun_V1_TransferInventory] = []
+    private let requiresUpload: Bool
+    private var uploadedBytes = 0
+
+    init(requiresUpload: Bool = false) { self.requiresUpload = requiresUpload }
 
     func inventoryCount() -> Int { inventories.count }
     func lastInventory() -> IphoneRerun_V1_TransferInventory? { inventories.last }
     func recordingIDs() -> [String] { inventories.map(\.recordingID) }
+    func uploadedByteCount() -> Int { uploadedBytes }
 
     func reportInventory(
         request: IphoneRerun_V1_TransferInventory,
         context: ServerContext
     ) async throws -> IphoneRerun_V1_TransferPlan {
         inventories.append(request)
-        var plan = IphoneRerun_V1_TransferPlan()
-        plan.recordingID = request.recordingID
-        plan.segments = request.segments.map { descriptor in
-            var item = IphoneRerun_V1_SegmentPlan()
-            item.segmentID = descriptor.segmentID
-            item.verified = true
-            item.nextOffset = descriptor.byteSize
-            return item
+        guard requiresUpload else { return verifiedPlan(for: request) }
+        var plan = verifiedPlan(for: request)
+        for index in plan.segments.indices {
+            plan.segments[index].verified = false
+            plan.segments[index].nextOffset = 0
         }
         return plan
     }
@@ -36,50 +82,56 @@ private actor MockTransferService: IphoneRerun_V1_TransferService.SimpleServiceP
         request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
         response: RPCWriter<IphoneRerun_V1_SegmentAck>,
         context: ServerContext
-    ) async throws {}
+    ) async throws {
+        var acknowledgement = IphoneRerun_V1_SegmentAck()
+        for try await chunk in request {
+            uploadedBytes += chunk.data.count
+            acknowledgement.segmentID = chunk.segmentID
+            acknowledgement.durableOffset = chunk.offset + UInt64(chunk.data.count)
+        }
+        acknowledgement.verified = true
+        try await response.write(acknowledgement)
+    }
 }
 
-private actor CancellationTrackingTransferService:
+private actor TransferOrderingService:
     IphoneRerun_V1_TransferService.SimpleServiceProtocol
 {
     private var calls = 0
+    private let finalCall: Int
+    private let transferExitProbe: TransferExitProbe
+    private var callEvents: [String] = []
+    private var finalCallObservedTransferExit = false
+
+    init(finalCall: Int, transferExitProbe: TransferExitProbe) {
+        self.finalCall = finalCall
+        self.transferExitProbe = transferExitProbe
+    }
 
     func callCount() -> Int { calls }
+    func events() -> [String] { callEvents }
+    func finalCallFollowedTransferExit() -> Bool { finalCallObservedTransferExit }
 
     func reportInventory(
         request: IphoneRerun_V1_TransferInventory,
         context: ServerContext
     ) async throws -> IphoneRerun_V1_TransferPlan {
         calls += 1
-        if calls == 1 {
-            do {
-                try await Task.sleep(for: .seconds(1))
-            } catch {
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
-                        continuation.resume()
-                    }
-                }
-                throw error
-            }
+        let call = calls
+        callEvents.append("begin-\(call)")
+        if call == finalCall {
+            finalCallObservedTransferExit = transferExitProbe.hasExited()
         }
-        var plan = IphoneRerun_V1_TransferPlan()
-        plan.recordingID = request.recordingID
-        plan.segments = request.segments.map { descriptor in
-            var item = IphoneRerun_V1_SegmentPlan()
-            item.segmentID = descriptor.segmentID
-            item.verified = true
-            item.nextOffset = descriptor.byteSize
-            return item
-        }
-        return plan
+        return verifiedPlan(for: request)
     }
 
     func uploadSegment(
         request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
         response: RPCWriter<IphoneRerun_V1_SegmentAck>,
         context: ServerContext
-    ) async throws {}
+    ) async throws {
+        try await noOpUploadSegment(request: request, response: response)
+    }
 }
 
 private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServiceProtocol {
@@ -95,23 +147,40 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
         if calls == 1 {
             throw RPCError(code: .unavailable, message: "intentional transfer failure")
         }
-        var plan = IphoneRerun_V1_TransferPlan()
-        plan.recordingID = request.recordingID
-        plan.segments = request.segments.map { descriptor in
-            var item = IphoneRerun_V1_SegmentPlan()
-            item.segmentID = descriptor.segmentID
-            item.verified = true
-            item.nextOffset = descriptor.byteSize
-            return item
-        }
-        return plan
+        return verifiedPlan(for: request)
     }
 
     func uploadSegment(
         request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
         response: RPCWriter<IphoneRerun_V1_SegmentAck>,
         context: ServerContext
-    ) async throws {}
+    ) async throws {
+        try await noOpUploadSegment(request: request, response: response)
+    }
+}
+
+private actor AlwaysFailingTransferService:
+    IphoneRerun_V1_TransferService.SimpleServiceProtocol
+{
+    private var calls = 0
+
+    func callCount() -> Int { calls }
+
+    func reportInventory(
+        request: IphoneRerun_V1_TransferInventory,
+        context: ServerContext
+    ) async throws -> IphoneRerun_V1_TransferPlan {
+        calls += 1
+        throw RPCError(code: .unavailable, message: "persistent transfer failure")
+    }
+
+    func uploadSegment(
+        request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
+        response: RPCWriter<IphoneRerun_V1_SegmentAck>,
+        context: ServerContext
+    ) async throws {
+        try await noOpUploadSegment(request: request, response: response)
+    }
 }
 
 @Test func failedRecorderStartRejectsCaptureAndAcknowledgesReady() async throws {
@@ -162,10 +231,13 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
         data: Data(repeating: 0x42, count: 512), ingestTimeNs: 10
     ))
     await prior.finish()
+    let segmentByteCount = try #require(
+        (await prior.currentManifest()).segments.first?.byteSize
+    )
 
     let counts = CallbackCounts()
     let service = MockCoordinator()
-    let transferService = MockTransferService()
+    let transferService = MockTransferService(requiresUpload: true)
     try await withRuntimeHarness(
         identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
         epochStore: InMemoryEpochStore(),
@@ -177,12 +249,13 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
         await runtime.start()
         try await eventually("ready") { await runtime.snapshot().state == .ready }
 
-        try await eventually("inventory reported while idle") {
-            await transferService.inventoryCount() > 0
+        try await eventually("sealed segment uploaded while idle") {
+            await transferService.uploadedByteCount() == Int(segmentByteCount)
         }
         let inventory = try #require(await transferService.lastInventory())
         #expect(inventory.recordingID == "idle-recording")
         #expect(inventory.segments.contains { $0.segmentID == "segment-000000" })
+        #expect(await transferService.uploadedByteCount() == Int(segmentByteCount))
         #expect(counts.starts == 0)
         #expect(await runtime.snapshot().state == .ready)
     }
@@ -208,6 +281,7 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
     try await withRuntimeHarness(
         identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
         statusInterval: .milliseconds(25),
+        transferBackoff: BackoffSchedule(base: 0.02, jitterFraction: 0),
         epochStore: InMemoryEpochStore(),
         recordingStorageRoot: root,
         service: service,
@@ -222,7 +296,47 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
         try await eventually("idle transfer retried") {
             await transferService.callCount() >= 2
         }
+        let failureMessageCount = await service.messages().count
+        try await eventually("successful retry clears transfer error") {
+            let laterMessages = await service.messages().dropFirst(failureMessageCount)
+            return laterMessages.contains { $0.status.lastError.isEmpty }
+        }
         #expect(await runtime.snapshot().state == .ready)
+    }
+}
+
+@Test func idleTransferStopsAfterBoundedRetries() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bounded-retry-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let prior = try RecorderActor(
+        storageRoot: root, recordingID: "bounded-retry", nodeID: "node-1", clockID: "clock"
+    )
+    try await prior.start()
+    await prior.record(RecordedSample(
+        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
+        data: Data([1]), ingestTimeNs: 1
+    ))
+    await prior.finish()
+
+    let transferService = AlwaysFailingTransferService()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        transferBackoff: BackoffSchedule(base: 0.02, jitterFraction: 0),
+        epochStore: InMemoryEpochStore(), recordingStorageRoot: root,
+        service: MockCoordinator(), additionalServices: [transferService]
+    ) { _, runtime in
+        await runtime.start()
+        try await eventually("bounded transfer attempts complete") {
+            await transferService.callCount()
+                == NodeRuntime<InProcessTransport.Client>.maxTransferAttempts
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(
+            await transferService.callCount()
+                == NodeRuntime<InProcessTransport.Client>.maxTransferAttempts
+        )
     }
 }
 
@@ -274,7 +388,7 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
     }
 }
 
-@Test func laterStartTransfersStrandedCompletedRecording() async throws {
+@Test func welcomeDrainsStrandedCompletedRecording() async throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("stranded-transfer-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -298,15 +412,18 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
         recordingDefaults: UserDefaults(suiteName: suite),
         service: service,
         additionalServices: [transferService]
-    ) { service, runtime in
+    ) { _, runtime in
         await runtime.start()
         try await eventually("ready") { await runtime.snapshot().state == .ready }
-
-        service.send(.start, id: "start")
-
-        try await eventually("stranded recording inventory") {
+        try await eventually("stranded recording inventory at welcome") {
             await transferService.recordingIDs().contains("stranded-recording")
         }
+        let welcomeInventoryCount = await transferService.inventoryCount()
+        #expect(welcomeInventoryCount > 0)
+        #expect(
+            await transferService.recordingIDs().prefix(welcomeInventoryCount)
+                .contains("stranded-recording")
+        )
     }
 }
 
@@ -371,7 +488,10 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
     let defaults = try #require(UserDefaults(suiteName: suite))
     defaults.set(recordingID, forKey: "StreamCore.activeRecording.node-1")
     let service = MockCoordinator()
-    let transferService = CancellationTrackingTransferService()
+    let transferExitProbe = TransferExitProbe()
+    let transferService = TransferOrderingService(
+        finalCall: 3, transferExitProbe: transferExitProbe
+    )
     try await withRuntimeHarness(
         identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
         epochStore: InMemoryEpochStore(), recordingStorageRoot: root,
@@ -381,17 +501,115 @@ private actor RetryingTransferService: IphoneRerun_V1_TransferService.SimpleServ
     ) { service, runtime in
         await runtime.start()
         try await eventually("ready") { await runtime.snapshot().state == .ready }
-        service.send(.start, id: "start")
-        try await eventually("background transfer begins") {
+        try await eventually("welcome transfer completes") {
             await transferService.callCount() == 1
         }
+        service.send(.start, id: "start")
+        try await eventually("start transfer completes") {
+            await transferService.callCount() == 2
+        }
+        await runtime.setTransferTaskForTesting(delayedTransferTask(probe: transferExitProbe))
 
         service.send(.stop, id: "stop")
 
-        try await eventually("final transfer completes") {
+        try await eventually("stop ack follows final transfer") {
             let calls = await transferService.callCount()
             let messages = await service.messages()
-            return calls >= 2 && messages.contains { $0.ack.commandID == "stop" }
+            return calls == 3 && messages.contains { $0.ack.commandID == "stop" }
+        }
+        #expect(await transferService.finalCallFollowedTransferExit())
+        #expect(await transferService.events() == ["begin-1", "begin-2", "begin-3"])
+    }
+}
+
+@Test func idleStopCancelsWelcomeDrainThenSynchronizesBeforeAck() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("idle-stop-transfer-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let prior = try RecorderActor(
+        storageRoot: root, recordingID: "idle-stop", nodeID: "node-1", clockID: "clock"
+    )
+    try await prior.start()
+    await prior.record(RecordedSample(
+        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
+        data: Data([1]), ingestTimeNs: 1
+    ))
+    await prior.finish()
+
+    let service = MockCoordinator()
+    let transferExitProbe = TransferExitProbe()
+    let transferService = TransferOrderingService(
+        finalCall: 2, transferExitProbe: transferExitProbe
+    )
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(), recordingStorageRoot: root,
+        service: service, additionalServices: [transferService]
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("welcome drain completes") {
+            await transferService.callCount() == 1
+        }
+        await runtime.setTransferTaskForTesting(delayedTransferTask(probe: transferExitProbe))
+
+        service.send(.stop, id: "idle-stop")
+
+        try await eventually("idle stop acknowledged") {
+            await service.messages().contains { $0.ack.commandID == "idle-stop" }
+        }
+        #expect(await transferService.finalCallFollowedTransferExit())
+        #expect(await transferService.events() == ["begin-1", "begin-2"])
+    }
+}
+
+@Test func publicStopCancelsAndAwaitsBackgroundTransferTask() async throws {
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(), service: MockCoordinator()
+    ) { _, runtime in
+        let transferExitProbe = TransferExitProbe()
+        await runtime.setTransferTaskForTesting(delayedTransferTask(probe: transferExitProbe))
+
+        await runtime.stop()
+
+        #expect(transferExitProbe.hasExited())
+    }
+}
+
+@Test func corruptManifestReportsErrorWithoutBlockingValidRecording() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("corrupt-manifest-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let corrupt = root.appendingPathComponent("corrupt", isDirectory: true)
+    try FileManager.default.createDirectory(at: corrupt, withIntermediateDirectories: true)
+    try Data("not-json".utf8).write(to: corrupt.appendingPathComponent("manifest.json"))
+    let prior = try RecorderActor(
+        storageRoot: root, recordingID: "valid-recording", nodeID: "node-1", clockID: "clock"
+    )
+    try await prior.start()
+    await prior.record(RecordedSample(
+        streamID: "video/ultrawide", protoName: IphoneRerun_V1_VideoSample.protoMessageName,
+        sessionID: "session-0", epoch: 1, sequence: 1, isVideo: true, keyframe: true,
+        data: Data([1]), ingestTimeNs: 1
+    ))
+    await prior.finish()
+
+    let service = MockCoordinator()
+    let transferService = MockTransferService()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        statusInterval: .milliseconds(25),
+        transferBackoff: BackoffSchedule(base: 0.02, jitterFraction: 0),
+        epochStore: InMemoryEpochStore(), recordingStorageRoot: root,
+        service: service, additionalServices: [transferService]
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("valid recording inventory") {
+            await transferService.recordingIDs().contains("valid-recording")
+        }
+        try await eventually("corrupt manifest error reported") {
+            await service.messages().contains { !$0.status.lastError.isEmpty }
         }
     }
 }

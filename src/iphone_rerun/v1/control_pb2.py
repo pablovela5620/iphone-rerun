@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1diphone_rerun/v1/control.proto\x12\x0fiphone_rerun.v1\"w\n\tNodeHello\x12:\n\x10protocol_version\x18\x01 \x01(\x0e\x32 .iphone_rerun.v1.ProtocolVersion\x12\x0f\n\x07node_id\x18\x02 \x01(\t\x12\r\n\x05model\x18\x03 \x01(\t\x12\x0e\n\x06\x63\x61mera\x18\x04 \x01(\t\"Y\n\x07Welcome\x12:\n\x10protocol_version\x18\x01 \x01(\x0e\x32 .iphone_rerun.v1.ProtocolVersion\x12\x12\n\nsession_id\x18\x02 \x01(\t\"I\n\x07\x43ommand\x12\x12\n\ncommand_id\x18\x01 \x01(\t\x12*\n\x04type\x18\x02 \x01(\x0e\x32\x1c.iphone_rerun.v1.CommandType\"b\n\nCommandAck\x12\x12\n\ncommand_id\x18\x01 \x01(\t\x12\x31\n\rapplied_state\x18\x02 \x01(\x0e\x32\x1a.iphone_rerun.v1.NodeState\x12\r\n\x05\x65rror\x18\x03 \x01(\t\"\xae\x01\n\nNodeStatus\x12)\n\x05state\x18\x01 \x01(\x0e\x32\x1a.iphone_rerun.v1.NodeState\x12\x14\n\x0cstream_epoch\x18\x02 \x01(\x04\x12\x15\n\rlast_sequence\x18\x03 \x01(\x04\x12\x13\n\x0blocal_drops\x18\x04 \x01(\x04\x12\x1f\n\x17last_capture_to_send_ns\x18\x05 \x01(\x03\x12\x12\n\nlast_error\x18\x06 \x01(\t\"\x9c\x01\n\x0bNodeMessage\x12+\n\x05hello\x18\x01 \x01(\x0b\x32\x1a.iphone_rerun.v1.NodeHelloH\x00\x12*\n\x03\x61\x63k\x18\x02 \x01(\x0b\x32\x1b.iphone_rerun.v1.CommandAckH\x00\x12-\n\x06status\x18\x03 \x01(\x0b\x32\x1b.iphone_rerun.v1.NodeStatusH\x00\x42\x05\n\x03msg\"u\n\x12\x43oordinatorMessage\x12+\n\x07welcome\x18\x01 \x01(\x0b\x32\x18.iphone_rerun.v1.WelcomeH\x00\x12+\n\x07\x63ommand\x18\x02 \x01(\x0b\x32\x18.iphone_rerun.v1.CommandH\x00\x42\x05\n\x03msg*K\n\x0fProtocolVersion\x12 \n\x1cPROTOCOL_VERSION_UNSPECIFIED\x10\x00\x12\x16\n\x12PROTOCOL_VERSION_1\x10\x01*m\n\tNodeState\x12\x1a\n\x16NODE_STATE_UNSPECIFIED\x10\x00\x12\x14\n\x10NODE_STATE_READY\x10\x01\x12\x18\n\x14NODE_STATE_STREAMING\x10\x02\x12\x14\n\x10NODE_STATE_ERROR\x10\x03*Z\n\x0b\x43ommandType\x12\x1c\n\x18\x43OMMAND_TYPE_UNSPECIFIED\x10\x00\x12\x16\n\x12\x43OMMAND_TYPE_START\x10\x01\x12\x15\n\x11\x43OMMAND_TYPE_STOP\x10\x02\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1diphone_rerun/v1/control.proto\x12\x0fiphone_rerun.v1\"w\n\tNodeHello\x12:\n\x10protocol_version\x18\x01 \x01(\x0e\x32 .iphone_rerun.v1.ProtocolVersion\x12\x0f\n\x07node_id\x18\x02 \x01(\t\x12\r\n\x05model\x18\x03 \x01(\t\x12\x0e\n\x06\x63\x61mera\x18\x04 \x01(\t\"Y\n\x07Welcome\x12:\n\x10protocol_version\x18\x01 \x01(\x0e\x32 .iphone_rerun.v1.ProtocolVersion\x12\x12\n\nsession_id\x18\x02 \x01(\t\"I\n\x07\x43ommand\x12\x12\n\ncommand_id\x18\x01 \x01(\t\x12*\n\x04type\x18\x02 \x01(\x0e\x32\x1c.iphone_rerun.v1.CommandType\"b\n\nCommandAck\x12\x12\n\ncommand_id\x18\x01 \x01(\t\x12\x31\n\rapplied_state\x18\x02 \x01(\x0e\x32\x1a.iphone_rerun.v1.NodeState\x12\r\n\x05\x65rror\x18\x03 \x01(\t\"\xae\x01\n\nNodeStatus\x12)\n\x05state\x18\x01 \x01(\x0e\x32\x1a.iphone_rerun.v1.NodeState\x12\x14\n\x0cstream_epoch\x18\x02 \x01(\x04\x12\x15\n\rlast_sequence\x18\x03 \x01(\x04\x12\x13\n\x0blocal_drops\x18\x04 \x01(\x04\x12\x1f\n\x17last_capture_to_send_ns\x18\x05 \x01(\x03\x12\x12\n\nlast_error\x18\x06 \x01(\t\"\x9c\x01\n\x0bNodeMessage\x12+\n\x05hello\x18\x01 \x01(\x0b\x32\x1a.iphone_rerun.v1.NodeHelloH\x00\x12*\n\x03\x61\x63k\x18\x02 \x01(\x0b\x32\x1b.iphone_rerun.v1.CommandAckH\x00\x12-\n\x06status\x18\x03 \x01(\x0b\x32\x1b.iphone_rerun.v1.NodeStatusH\x00\x42\x05\n\x03msg\"u\n\x12\x43oordinatorMessage\x12+\n\x07welcome\x18\x01 \x01(\x0b\x32\x18.iphone_rerun.v1.WelcomeH\x00\x12+\n\x07\x63ommand\x18\x02 \x01(\x0b\x32\x18.iphone_rerun.v1.CommandH\x00\x42\x05\n\x03msg*c\n\x0fProtocolVersion\x12 \n\x1cPROTOCOL_VERSION_UNSPECIFIED\x10\x00\x12\x16\n\x12PROTOCOL_VERSION_1\x10\x01\x12\x16\n\x12PROTOCOL_VERSION_2\x10\x02*m\n\tNodeState\x12\x1a\n\x16NODE_STATE_UNSPECIFIED\x10\x00\x12\x14\n\x10NODE_STATE_READY\x10\x01\x12\x18\n\x14NODE_STATE_STREAMING\x10\x02\x12\x14\n\x10NODE_STATE_ERROR\x10\x03*Z\n\x0b\x43ommandType\x12\x1c\n\x18\x43OMMAND_TYPE_UNSPECIFIED\x10\x00\x12\x16\n\x12\x43OMMAND_TYPE_START\x10\x01\x12\x15\n\x11\x43OMMAND_TYPE_STOP\x10\x02\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,11 +32,11 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'iphone_rerun.v1.control_pb2
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
   _globals['_PROTOCOLVERSION']._serialized_start=892
-  _globals['_PROTOCOLVERSION']._serialized_end=967
-  _globals['_NODESTATE']._serialized_start=969
-  _globals['_NODESTATE']._serialized_end=1078
-  _globals['_COMMANDTYPE']._serialized_start=1080
-  _globals['_COMMANDTYPE']._serialized_end=1170
+  _globals['_PROTOCOLVERSION']._serialized_end=991
+  _globals['_NODESTATE']._serialized_start=993
+  _globals['_NODESTATE']._serialized_end=1102
+  _globals['_COMMANDTYPE']._serialized_start=1104
+  _globals['_COMMANDTYPE']._serialized_end=1194
   _globals['_NODEHELLO']._serialized_start=50
   _globals['_NODEHELLO']._serialized_end=169
   _globals['_WELCOME']._serialized_start=171

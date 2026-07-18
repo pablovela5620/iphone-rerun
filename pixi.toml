@@ -37,8 +37,12 @@ cwd = "ios"
 [tasks.ios-launch]
 cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE"
 
+# ARKit capture mode selected by launch argument — no phone tap needed.
+[tasks.ios-launch-arkit]
+cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE -- --capture-mode arkit"
+
 [tasks.ios-terminate]
-cmd = "UDID=$(python scripts/select_device.py); xcrun devicectl device process terminate --device $UDID --pid $(xcrun devicectl device info processes --device $UDID 2>/dev/null | grep 'iPhoneRerun.app/iPhoneRerun' | awk '{print $1}')"
+cmd = "python scripts/terminate_app.py"
 
 [tasks.swift-test]
 cmd = "swift test"
@@ -55,3 +59,4 @@ tyro = ">=1.0.15,<2"
 grpcio = ">=1.71,<2"
 grpcio-tools = ">=1.71,<2"
 protobuf = ">=5.28"
+pyserde = ">=0.24"

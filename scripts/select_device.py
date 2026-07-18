@@ -16,6 +16,47 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import TypedDict
+
+
+class DeviceProperties(TypedDict, total=False):
+    """Device properties read from a devicectl report."""
+
+    name: str
+
+
+class HardwareProperties(TypedDict, total=False):
+    """Hardware properties read from a devicectl report."""
+
+    udid: str
+    deviceType: str
+
+
+class ConnectionProperties(TypedDict, total=False):
+    """Connection properties read from a devicectl report."""
+
+    pairingState: str
+    tunnelState: str
+
+
+class Device(TypedDict, total=False):
+    """Relevant slice of one devicectl device record."""
+
+    deviceProperties: DeviceProperties
+    hardwareProperties: HardwareProperties
+    connectionProperties: ConnectionProperties
+
+
+class Result(TypedDict, total=False):
+    """Relevant slice of the devicectl result object."""
+
+    devices: list[Device]
+
+
+class DeviceList(TypedDict, total=False):
+    """Relevant slice of the devicectl device-list document."""
+
+    result: Result
 
 
 def discover_udid() -> str:
@@ -44,13 +85,14 @@ def discover_udid() -> str:
         )
         if result.returncode != 0:
             raise RuntimeError(f"devicectl list devices failed: {result.stderr.strip()}")
-        report: dict[str, object] = json.loads(report_path.read_text())
-    devices: list[dict[str, object]] = report.get("result", {}).get("devices", [])  # type: ignore[union-attr]
+        report: DeviceList = json.loads(report_path.read_text())
+    report_result: Result = report.get("result", {})
+    devices: list[Device] = report_result.get("devices", [])
     candidates: list[tuple[str, str]] = []
     for device in devices:
-        properties: dict[str, object] = device.get("deviceProperties", {})  # type: ignore[assignment]
-        hardware: dict[str, object] = device.get("hardwareProperties", {})  # type: ignore[assignment]
-        connection: dict[str, object] = device.get("connectionProperties", {})  # type: ignore[assignment]
+        properties: DeviceProperties = device.get("deviceProperties", {})
+        hardware: HardwareProperties = device.get("hardwareProperties", {})
+        connection: ConnectionProperties = device.get("connectionProperties", {})
         if hardware.get("deviceType") != "iPhone":
             continue
         if connection.get("pairingState") != "paired":

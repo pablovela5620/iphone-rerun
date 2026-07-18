@@ -5,15 +5,22 @@ import time
 from _thread import LockType
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Any, Final, Literal, TypeAlias
 from uuid import uuid4
 
 import grpc
 
-from iphone_rerun.samples import VideoSampleEvent
-from iphone_rerun.v1 import common_pb2, control_pb2, service_pb2_grpc, video_pb2
+from iphone_rerun.association import AssociationStats
+from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.v1 import (
+    common_pb2,
+    control_pb2,
+    pose_pb2,
+    service_pb2_grpc,
+    video_pb2,
+)
 
 DEFAULT_COORDINATOR_PORT: Final[int] = 50051
 STALL_SECONDS: Final[float] = 2.0
@@ -24,9 +31,43 @@ HealthState: TypeAlias = Literal[
 ]
 
 
+def _rolling_rate(times: deque[float]) -> float:
+    """Return the event rate represented by a rolling timestamp window."""
+    if len(times) < 2:
+        return 0.0
+    elapsed: float = times[-1] - times[0]
+    if elapsed <= 0.0:
+        return 0.0
+    return (len(times) - 1) / elapsed
+
+
+@dataclass(slots=True)
+class StreamHealth:
+    """Observable sequence and receive health for one logical stream."""
+
+    stream_epoch: int = 0
+    """Most recent accepted stream epoch."""
+    last_sequence: int = 0
+    """Most recent accepted sequence."""
+    sample_count: int = 0
+    """Accepted samples in this coordinator session."""
+    keyframe_count: int = 0
+    """Accepted keyframes; always zero for non-video streams."""
+    observed_drops: int = 0
+    """Sequence gaps, duplicates, and stale-session samples."""
+    last_sample_monotonic: float | None = None
+    """Coordinator receive time of the latest accepted sample."""
+    approx_rate_hz: float = 0.0
+    """Approximate receive rate over the rolling stream window."""
+
+
 @dataclass(slots=True)
 class NodeHealth:
-    """Observable coordinator snapshot for the current or latest node."""
+    """Observable coordinator snapshot for the current or latest node.
+
+    Flat stream fields describe the video stream; ``streams`` contains
+    per-stream detail. Observed drops remain aggregated across all streams.
+    """
 
     state: HealthState = "disconnected"
     """Coordinator-derived lifecycle state."""
@@ -64,6 +105,18 @@ class NodeHealth:
     """Rolling mean node capture-to-send latency in milliseconds."""
     capture_to_send_ms_max: float = 0.0
     """Rolling maximum node capture-to-send latency in milliseconds."""
+    streams: dict[str, StreamHealth] = field(default_factory=dict)
+    """Per-logical-stream receive and sequence health."""
+    association_matches: int = 0
+    """Exact ARKit video/pose capture-key matches."""
+    association_video_orphans: int = 0
+    """Currently pending ARKit video samples without pose."""
+    association_pose_orphans: int = 0
+    """Currently pending ARKit pose samples without video."""
+    association_video_evictions: int = 0
+    """Video orphans evicted from bounded verification state."""
+    association_pose_evictions: int = 0
+    """Pose orphans evicted from bounded verification state."""
 
     def last_frame_age_seconds(self, now: float) -> float | None:
         """Return elapsed time since the latest accepted sample.
@@ -87,6 +140,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         host: str = "0.0.0.0",
         port: int = DEFAULT_COORDINATOR_PORT,
         on_sample: Callable[[VideoSampleEvent], None] | None = None,
+        on_pose: Callable[[PoseSampleEvent], None] | None = None,
         auto_start: bool = True,
     ) -> None:
         """Configure an unstarted coordinator.
@@ -95,12 +149,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             host: Interface on which to listen.
             port: TCP port, or zero for an ephemeral loopback-test port.
             on_sample: Synchronous callback for each accepted domain event.
+            on_pose: Synchronous callback for each accepted pose event.
             auto_start: Whether a valid hello is immediately followed by START.
         """
         self._host: str = host
         self._requested_port: int = port
         self._bound_port: int | None = None
         self._on_sample: Callable[[VideoSampleEvent], None] = on_sample or (lambda _event: None)
+        self._on_pose: Callable[[PoseSampleEvent], None] = on_pose or (lambda _event: None)
         self.auto_start: bool = auto_start
         self.session_id: str = uuid4().hex
         self._server: grpc.aio.Server | None = None
@@ -111,12 +167,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         self._control_peer: str | None = None
         self._pending_commands: dict[str, set[str]] = {}
         self._sample_times: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
+        self._stream_sample_times: dict[tuple[str, str], deque[float]] = {}
         self._capture_to_send_ms: deque[float] = deque(maxlen=ROLLING_SAMPLE_COUNT)
         self._capture_to_send_ms_sum: float = 0.0
         self._stale_session_logged: bool = False
         self._streaming_since_monotonic: float | None = None
         self._highest_epochs: dict[tuple[str, str], int] = {}
         self._last_sequences: dict[tuple[str, str, int], int] = {}
+        self._last_capture_ids: dict[tuple[str, str, int], int] = {}
 
     @property
     def port(self) -> int:
@@ -134,6 +192,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Return a detached, derived health snapshot."""
         with self._health_lock:
             snapshot: NodeHealth = replace(self._health)
+            snapshot.streams = {
+                stream_id: replace(stream_health)
+                for stream_id, stream_health in self._health.streams.items()
+            }
         if snapshot.state == "streaming":
             advancement_time: float | None = snapshot.last_sample_monotonic
             if advancement_time is None:
@@ -144,6 +206,21 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             ):
                 snapshot.state = "stalled"
         return snapshot
+
+    @property
+    def camera(self) -> str:
+        """Return the current capture source without building a snapshot."""
+        with self._health_lock:
+            return self._health.camera
+
+    def record_association_stats(self, stats: AssociationStats) -> None:
+        """Publish detached association verification counters to health."""
+        with self._health_lock:
+            self._health.association_matches = stats.matches
+            self._health.association_video_orphans = stats.video_orphans
+            self._health.association_pose_orphans = stats.pose_orphans
+            self._health.association_video_evictions = stats.video_evictions
+            self._health.association_pose_evictions = stats.pose_evictions
 
     async def start(self) -> None:
         """Start accepting gRPC connections.
@@ -246,10 +323,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
             return
         hello: control_pb2.NodeHello = first_message.hello
-        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_1:
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_2:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_1}",
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_2}",
             )
             return
 
@@ -273,7 +350,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
                     session_id=self.session_id,
                 )
             )
@@ -327,7 +404,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._apply_status(message.status)
 
     def _apply_status(self, status: control_pb2.NodeStatus) -> None:
-        """Apply one node-owned health update."""
+        """Apply one node-owned health update.
+
+        ``NodeStatus.local_drops`` is the node's aggregate video-plus-pose
+        queue loss. The current protocol has no per-stream local-drop fields,
+        so ``StreamHealth`` cannot attribute that aggregate to one stream.
+        """
         state_names: dict[int, HealthState] = {
             control_pb2.NODE_STATE_READY: "ready",
             control_pb2.NODE_STATE_STREAMING: "streaming",
@@ -352,53 +434,19 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         context: Any,
     ) -> video_pb2.VideoStreamSummary:
         """Accept one ordered client-streaming video RPC."""
-        active_peer: str | None = self._control_peer
-        if active_peer is None or context.peer() != active_peer:
-            await context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                "video RPC must share the active Control connection",
-            )
+        await self._require_active_peer(context, "video")
         received_count: int = 0
         async for sample in request_iterator:
-            if context.peer() != self._control_peer:
-                await context.abort(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "video RPC no longer shares the active Control connection",
-                )
             identity: common_pb2.SampleIdentity = sample.identity
-            if identity.session_id != self.session_id:
-                with self._health_lock:
-                    self._health.observed_drops += 1
-                # observed_drops records these; log only the first so a
-                # persistently stale node cannot spam blocking writes on
-                # the event loop once per sample.
-                if not self._stale_session_logged:
-                    self._stale_session_logged = True
-                    print(
-                        f"warning: dropping stale-session samples ({identity.session_id!r}; current {self.session_id!r})",
-                        flush=True,
-                    )
+            acceptance: tuple[int, float] | None = await self._accept_identity(
+                identity,
+                context,
+                "video",
+            )
+            if acceptance is None:
                 continue
-            stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
-            previous_epoch: int | None = self._highest_epochs.get(stream_key)
-            if previous_epoch is not None and identity.stream_epoch < previous_epoch:
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream epoch regressed")
-            if previous_epoch is None or identity.stream_epoch > previous_epoch:
-                self._highest_epochs[stream_key] = identity.stream_epoch
-                self._last_sequences = {
-                    key: sequence
-                    for key, sequence in self._last_sequences.items()
-                    if key[:2] != stream_key
-                }
-            sequence_key: tuple[str, str, int] = (*stream_key, identity.stream_epoch)
-            previous_sequence: int = self._last_sequences.get(sequence_key, 0)
-            if identity.sequence <= previous_sequence:
-                with self._health_lock:
-                    self._health.observed_drops += 1
-                continue
-            gap: int = max(0, identity.sequence - previous_sequence - 1)
-            self._last_sequences[sequence_key] = identity.sequence
-            receive_monotonic: float = time.monotonic()
+            gap: int = acceptance[0]
+            receive_monotonic: float = acceptance[1]
             event: VideoSampleEvent = VideoSampleEvent(
                 node_id=identity.node_id,
                 stream_id=identity.stream_id,
@@ -417,27 +465,191 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             self._on_sample(event)
             received_count += 1
             capture_to_send_ns: int = sample.send_timestamp_ns - identity.source_timestamp_ns
-            capture_to_send_ms: float = capture_to_send_ns / 1_000_000.0
+            self._record_accepted_sample(
+                identity=identity,
+                receive_monotonic=receive_monotonic,
+                gap=gap,
+                keyframe=sample.keyframe,
+                capture_to_send_ns=capture_to_send_ns,
+            )
+        return video_pb2.VideoStreamSummary(received_count=received_count)
+
+    async def StreamPoses(
+        self,
+        request_iterator: AsyncIterator[pose_pb2.PoseSample],
+        context: Any,
+    ) -> pose_pb2.PoseStreamSummary:
+        """Accept one ordered client-streaming ARKit pose RPC."""
+        await self._require_active_peer(context, "pose")
+        received_count: int = 0
+        async for sample in request_iterator:
+            identity: common_pb2.SampleIdentity = sample.identity
+            acceptance: tuple[int, float] | None = await self._accept_identity(
+                identity,
+                context,
+                "pose",
+            )
+            if acceptance is None:
+                continue
+            gap: int = acceptance[0]
+            receive_monotonic: float = acceptance[1]
+            event: PoseSampleEvent = PoseSampleEvent(
+                node_id=identity.node_id,
+                stream_id=identity.stream_id,
+                session_id=identity.session_id,
+                stream_epoch=identity.stream_epoch,
+                sequence=identity.sequence,
+                capture_id=identity.capture_id,
+                source_timestamp_ns=identity.source_timestamp_ns,
+                clock_domain_id=identity.clock_domain_id,
+                translation=(
+                    sample.pose.translation_x,
+                    sample.pose.translation_y,
+                    sample.pose.translation_z,
+                ),
+                quaternion_xyzw=(
+                    sample.pose.quaternion_x,
+                    sample.pose.quaternion_y,
+                    sample.pose.quaternion_z,
+                    sample.pose.quaternion_w,
+                ),
+                intrinsics_fx_fy_cx_cy=(
+                    sample.intrinsics.fx,
+                    sample.intrinsics.fy,
+                    sample.intrinsics.cx,
+                    sample.intrinsics.cy,
+                ),
+                resolution_wh=(sample.intrinsics.width, sample.intrinsics.height),
+                receive_monotonic=receive_monotonic,
+            )
+            self._on_pose(event)
+            received_count += 1
+            self._record_accepted_sample(
+                identity=identity,
+                receive_monotonic=receive_monotonic,
+                gap=gap,
+            )
+        return pose_pb2.PoseStreamSummary(received_count=received_count)
+
+    async def _require_active_peer(self, context: Any, stream_name: str) -> None:
+        """Require a data RPC to share the current Control transport peer."""
+        active_peer: str | None = self._control_peer
+        if active_peer is None or context.peer() != active_peer:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{stream_name} RPC must share the active Control connection",
+            )
+
+    async def _accept_identity(
+        self,
+        identity: common_pb2.SampleIdentity,
+        context: Any,
+        stream_name: str,
+    ) -> tuple[int, float] | None:
+        """Apply shared peer, session, epoch, and sequence admission rules."""
+        if context.peer() != self._control_peer:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{stream_name} RPC no longer shares the active Control connection",
+            )
+        if identity.session_id != self.session_id:
+            with self._health_lock:
+                self._health.observed_drops += 1
+                self._stream_health(identity).observed_drops += 1
+            if not self._stale_session_logged:
+                self._stale_session_logged = True
+                print(
+                    f"warning: dropping stale-session samples ({identity.session_id!r}; current {self.session_id!r})",
+                    flush=True,
+                )
+            return None
+        stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
+        previous_epoch: int | None = self._highest_epochs.get(stream_key)
+        if previous_epoch is not None and identity.stream_epoch < previous_epoch:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream epoch regressed")
+        if previous_epoch is None or identity.stream_epoch > previous_epoch:
+            self._highest_epochs[stream_key] = identity.stream_epoch
+            self._last_sequences = {
+                key: sequence
+                for key, sequence in self._last_sequences.items()
+                if key[:2] != stream_key
+            }
+            self._last_capture_ids = {
+                key: capture_id
+                for key, capture_id in self._last_capture_ids.items()
+                if key[:2] != stream_key
+            }
+        sequence_key: tuple[str, str, int] = (*stream_key, identity.stream_epoch)
+        previous_sequence: int = self._last_sequences.get(sequence_key, 0)
+        if identity.sequence <= previous_sequence:
+            with self._health_lock:
+                self._health.observed_drops += 1
+                self._stream_health(identity).observed_drops += 1
+            return None
+        gap: int = max(0, identity.sequence - previous_sequence - 1)
+        self._last_sequences[sequence_key] = identity.sequence
+        previous_capture_id: int = self._last_capture_ids.get(sequence_key, 0)
+        if identity.capture_id == 0 or identity.capture_id <= previous_capture_id:
+            with self._health_lock:
+                self._health.observed_drops += 1
+                self._stream_health(identity).observed_drops += 1
+            return None
+        self._last_capture_ids[sequence_key] = identity.capture_id
+        return gap, time.monotonic()
+
+    def _record_accepted_sample(
+        self,
+        identity: common_pb2.SampleIdentity,
+        receive_monotonic: float,
+        gap: int,
+        keyframe: bool = False,
+        capture_to_send_ns: int | None = None,
+    ) -> None:
+        """Update per-stream health and video-only flat health fields."""
+        is_video: bool = identity.stream_id.startswith("video/")
+        if is_video:
             self._sample_times.append(receive_monotonic)
-            # Rolling sum keeps the windowed mean O(1) per sample.
+        stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
+        stream_times: deque[float] = self._stream_sample_times.setdefault(
+            stream_key,
+            deque(maxlen=ROLLING_SAMPLE_COUNT),
+        )
+        stream_times.append(receive_monotonic)
+        rate_hz: float = _rolling_rate(self._sample_times)
+        stream_rate_hz: float = _rolling_rate(stream_times)
+        if is_video and capture_to_send_ns is not None:
+            capture_to_send_ms: float = capture_to_send_ns / 1_000_000.0
             if len(self._capture_to_send_ms) == ROLLING_SAMPLE_COUNT:
                 self._capture_to_send_ms_sum -= self._capture_to_send_ms[0]
             self._capture_to_send_ms.append(capture_to_send_ms)
             self._capture_to_send_ms_sum += capture_to_send_ms
-            rate_hz: float = 0.0
-            if len(self._sample_times) > 1:
-                elapsed: float = self._sample_times[-1] - self._sample_times[0]
-                if elapsed > 0.0:
-                    rate_hz = (len(self._sample_times) - 1) / elapsed
-            with self._health_lock:
+        with self._health_lock:
+            stream_health: StreamHealth = self._stream_health(identity)
+            stream_health.stream_epoch = identity.stream_epoch
+            stream_health.last_sequence = identity.sequence
+            stream_health.sample_count += 1
+            stream_health.keyframe_count += int(keyframe)
+            stream_health.observed_drops += gap
+            stream_health.last_sample_monotonic = receive_monotonic
+            stream_health.approx_rate_hz = stream_rate_hz
+            self._health.observed_drops += gap
+            if is_video:
                 self._health.stream_epoch = identity.stream_epoch
                 self._health.last_sequence = identity.sequence
                 self._health.sample_count += 1
-                self._health.keyframe_count += int(sample.keyframe)
+                self._health.keyframe_count += int(keyframe)
                 self._health.last_sample_monotonic = receive_monotonic
                 self._health.approx_rate_hz = rate_hz
-                self._health.observed_drops += gap
-                self._health.last_capture_to_send_ns = capture_to_send_ns
-                self._health.capture_to_send_ms_mean = self._capture_to_send_ms_sum / len(self._capture_to_send_ms)
-                self._health.capture_to_send_ms_max = max(self._capture_to_send_ms)
-        return video_pb2.VideoStreamSummary(received_count=received_count)
+                if capture_to_send_ns is not None:
+                    self._health.last_capture_to_send_ns = capture_to_send_ns
+                    self._health.capture_to_send_ms_mean = (
+                        self._capture_to_send_ms_sum / len(self._capture_to_send_ms)
+                    )
+                    self._health.capture_to_send_ms_max = max(self._capture_to_send_ms)
+
+    def _stream_health(
+        self,
+        identity: common_pb2.SampleIdentity,
+    ) -> StreamHealth:
+        """Return mutable health for an identity while the health lock is held."""
+        return self._health.streams.setdefault(identity.stream_id, StreamHealth())

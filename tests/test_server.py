@@ -9,9 +9,16 @@ from typing import Any
 import grpc
 import pytest
 
+from iphone_rerun.association import FrameAssociator
 from iphone_rerun.server import CoordinatorServer
-from iphone_rerun.samples import VideoSampleEvent
-from iphone_rerun.v1 import common_pb2, control_pb2, service_pb2_grpc, video_pb2
+from iphone_rerun.samples import PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.v1 import (
+    common_pb2,
+    control_pb2,
+    pose_pb2,
+    service_pb2_grpc,
+    video_pb2,
+)
 
 
 class PeerContext:
@@ -35,7 +42,7 @@ async def live_control(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -58,6 +65,7 @@ def video_sample(
     sequence: int = 1,
     epoch: int = 1,
     keyframe: bool = False,
+    capture_id: int | None = None,
 ) -> video_pb2.VideoSample:
     """Build one complete protobuf sample for transport tests."""
     return video_pb2.VideoSample(
@@ -67,7 +75,7 @@ def video_sample(
             session_id=session_id,
             stream_epoch=epoch,
             sequence=sequence,
-            capture_id=sequence,
+            capture_id=sequence if capture_id is None else capture_id,
             source_timestamp_ns=1_000_000_000 + sequence,
             clock_domain_id="test-clock",
         ),
@@ -75,6 +83,42 @@ def video_sample(
         codec_config_id=7,
         send_timestamp_ns=1_003_000_000 + sequence,
         payload=b"annex-b",
+    )
+
+
+def pose_sample(
+    session_id: str,
+    sequence: int = 1,
+    epoch: int = 1,
+    capture_id: int | None = None,
+) -> pose_pb2.PoseSample:
+    """Build one complete ARKit pose sample for transport tests."""
+    return pose_pb2.PoseSample(
+        identity=common_pb2.SampleIdentity(
+            node_id="phone-1",
+            stream_id="pose/arkit",
+            session_id=session_id,
+            stream_epoch=epoch,
+            sequence=sequence,
+            capture_id=sequence if capture_id is None else capture_id,
+            source_timestamp_ns=1_000_000_000 + sequence,
+            clock_domain_id="test-clock",
+        ),
+        pose=pose_pb2.CameraPose(
+            translation_x=1.0,
+            translation_y=2.0,
+            translation_z=3.0,
+            quaternion_y=2**-0.5,
+            quaternion_w=2**-0.5,
+        ),
+        intrinsics=pose_pb2.CameraIntrinsics(
+            fx=1500.0,
+            fy=1500.0,
+            cx=960.0,
+            cy=540.0,
+            width=1920,
+            height=1080,
+        ),
     )
 
 
@@ -90,6 +134,21 @@ async def test_video_without_live_control_is_rejected(
 
     with pytest.raises(grpc.aio.AioRpcError) as raised:
         await coordinator_stub.StreamVideo(samples())
+    assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+
+@pytest.mark.anyio
+async def test_pose_without_live_control_is_rejected(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Pose cannot be ingested before its channel owns Control."""
+
+    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id)
+
+    with pytest.raises(grpc.aio.AioRpcError) as raised:
+        await coordinator_stub.StreamPoses(samples())
     assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
 
 
@@ -136,7 +195,7 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id="phone-1",
                 model="iPhone",
                 camera="rear",
@@ -148,10 +207,11 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
-    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_1
+    assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_2
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.node_id == "phone-1"
+    assert coordinator.camera == "rear"
 
 
 @pytest.mark.anyio
@@ -174,7 +234,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
                     node_id=node_id,
                 )
             )
@@ -252,7 +312,7 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id=node_id,
             )
         )
@@ -289,7 +349,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                protocol_version=control_pb2.PROTOCOL_VERSION_2,
                 node_id="phone-1",
             )
         )
@@ -320,7 +380,7 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     assert "99" in raised.value.details()
-    assert str(control_pb2.PROTOCOL_VERSION_1) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_2) in raised.value.details()
 
 
 @pytest.mark.anyio
@@ -347,6 +407,44 @@ async def test_video_ingest_emits_domain_events_summary_and_health(
     assert health.last_sequence == 3
     assert health.observed_drops == 1
     assert health.capture_to_send_ms_mean == pytest.approx(3.0)
+
+
+@pytest.mark.anyio
+async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Pose transport mirrors video identity and sequence-gap accounting."""
+    events: list[PoseSampleEvent] = []
+    coordinator._on_pose = events.append
+
+    async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id, sequence=1)
+        yield pose_sample(coordinator.session_id, sequence=3)
+
+    async with live_control(coordinator_stub):
+        summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            samples()
+        )
+
+    assert summary.received_count == 2
+    assert [event.sequence for event in events] == [1, 3]
+    assert all(isinstance(event, PoseSampleEvent) for event in events)
+    assert events[-1].translation == (1.0, 2.0, 3.0)
+    assert events[-1].quaternion_xyzw == (0.0, 2**-0.5, 0.0, 2**-0.5)
+    assert events[-1].intrinsics_fx_fy_cx_cy == (1500.0, 1500.0, 960.0, 540.0)
+    assert events[-1].resolution_wh == (1920, 1080)
+    health = coordinator.health
+    assert health.stream_epoch == 0
+    assert health.last_sequence == 0
+    assert health.sample_count == 0
+    assert health.keyframe_count == 0
+    assert health.last_sample_monotonic is None
+    assert health.approx_rate_hz == 0.0
+    assert health.observed_drops == 1
+    assert health.streams["pose/arkit"].sample_count == 2
+    assert health.streams["pose/arkit"].last_sequence == 3
+    assert health.streams["pose/arkit"].observed_drops == 1
 
 
 @pytest.mark.anyio
@@ -408,6 +506,35 @@ async def test_epoch_regression_across_video_rpcs_is_rejected(
 
 
 @pytest.mark.anyio
+async def test_epoch_and_sequence_state_persists_across_pose_rpcs(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Pose reconnects cannot replay sequences or regress their epoch."""
+    events: list[PoseSampleEvent] = []
+    coordinator._on_pose = events.append
+
+    async def one_sample(epoch: int, sequence: int) -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id, epoch=epoch, sequence=sequence)
+
+    async with live_control(coordinator_stub):
+        first: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            one_sample(epoch=2, sequence=2)
+        )
+        duplicate: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            one_sample(epoch=2, sequence=2)
+        )
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await coordinator_stub.StreamPoses(one_sample(epoch=1, sequence=3))
+
+    assert first.received_count == 1
+    assert duplicate.received_count == 0
+    assert [event.sequence for event in events] == [2]
+    assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert coordinator.health.streams["pose/arkit"].observed_drops == 2
+
+
+@pytest.mark.anyio
 async def test_zero_and_duplicate_sequences_are_dropped_and_counted(
     coordinator: CoordinatorServer,
     coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
@@ -425,6 +552,71 @@ async def test_zero_and_duplicate_sequences_are_dropped_and_counted(
     assert summary.received_count == 2
     assert [event.sequence for event in events] == [1, 2]
     assert coordinator.health.observed_drops == 2
+
+
+@pytest.mark.anyio
+async def test_capture_ids_must_be_nonzero_and_increase_per_stream_epoch(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """Invalid capture ids are dropped and counted like bad sequences."""
+    videos: list[VideoSampleEvent] = []
+    poses: list[PoseSampleEvent] = []
+    coordinator._on_sample = videos.append
+    coordinator._on_pose = poses.append
+
+    async def video_samples() -> AsyncIterator[video_pb2.VideoSample]:
+        yield video_sample(coordinator.session_id, sequence=1, capture_id=0)
+        yield video_sample(coordinator.session_id, sequence=2, capture_id=5)
+        yield video_sample(coordinator.session_id, sequence=3, capture_id=5)
+
+    async def pose_samples() -> AsyncIterator[pose_pb2.PoseSample]:
+        yield pose_sample(coordinator.session_id, sequence=1, capture_id=7)
+        yield pose_sample(coordinator.session_id, sequence=2, capture_id=6)
+
+    async with live_control(coordinator_stub):
+        video_summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(
+            video_samples()
+        )
+        pose_summary: pose_pb2.PoseStreamSummary = await coordinator_stub.StreamPoses(
+            pose_samples()
+        )
+
+    assert video_summary.received_count == 1
+    assert pose_summary.received_count == 1
+    assert [event.capture_id for event in videos] == [5]
+    assert [event.capture_id for event in poses] == [7]
+    assert coordinator.health.observed_drops == 3
+
+
+def test_association_accounting_reaches_node_health() -> None:
+    """Verification counters are visible without controlling sample logging."""
+    coordinator: CoordinatorServer = CoordinatorServer()
+    associator: FrameAssociator = FrameAssociator(max_pending=1)
+    associator.add_video(
+        VideoSampleEvent(
+            node_id="phone-1",
+            stream_id="video/arkit",
+            session_id="session",
+            stream_epoch=1,
+            sequence=1,
+            capture_id=1,
+            source_timestamp_ns=1,
+            clock_domain_id="clock",
+            receive_monotonic=1.0,
+            keyframe=True,
+            codec_config_id=1,
+            payload=b"frame",
+            send_timestamp_ns=2,
+        )
+    )
+
+    coordinator.record_association_stats(associator.snapshot())
+
+    health = coordinator.health
+    assert health.association_matches == 0
+    assert health.association_video_orphans == 1
+    assert health.association_pose_orphans == 0
 
 
 @pytest.mark.anyio

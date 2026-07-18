@@ -10,13 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from iphone_rerun.v1 import control_pb2, video_pb2
+from iphone_rerun.v1 import control_pb2, pose_pb2, video_pb2
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from generate_python_fixtures import (  # noqa: E402
     INT64_MAX,
     UINT64_MAX,
     canonical_node_hello,
+    canonical_pose_sample,
     canonical_video_sample,
 )
 
@@ -44,6 +45,13 @@ def test_python_fixture_round_trips() -> None:
     assert sample == canonical_video_sample()
 
 
+def test_python_pose_fixture_round_trips() -> None:
+    """The committed Python PoseSample fixture matches canonical values."""
+    sample: pose_pb2.PoseSample = pose_pb2.PoseSample()
+    sample.ParseFromString(load_fixture("pose_sample.python.binpb"))
+    assert sample == canonical_pose_sample()
+
+
 def test_swift_encoded_video_sample_decodes_to_canonical_values() -> None:
     sample: video_pb2.VideoSample = video_pb2.VideoSample()
     sample.ParseFromString(load_fixture("video_sample.swift.binpb"))
@@ -66,8 +74,42 @@ def test_swift_encoded_node_hello_decodes_to_canonical_values() -> None:
     message: control_pb2.NodeMessage = control_pb2.NodeMessage()
     message.ParseFromString(load_fixture("node_hello.swift.binpb"))
     assert message.WhichOneof("msg") == "hello"
-    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_1
+    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_2
     assert message.hello.node_id == "node-α"
     assert message.hello.model == "iPhone13,1"
     assert message.hello.camera == "rear-ultra-wide"
     assert message == canonical_node_hello()
+
+
+def test_swift_encoded_pose_sample_decodes_to_canonical_values() -> None:
+    """Swift's PoseSample wire encoding matches the Python binding."""
+    path: Path = FIXTURE_DIR / "pose_sample.swift.binpb"
+    if not path.exists():
+        pytest.skip(
+            "missing Swift pose fixture; regenerate pose_sample.swift.binpb "
+            "with IPHONE_RERUN_WRITE_FIXTURE=1 swift test on macOS"
+        )
+    sample: pose_pb2.PoseSample = pose_pb2.PoseSample()
+    sample.ParseFromString(path.read_bytes())
+    assert sample.identity.node_id == "node-α"
+    assert sample.identity.stream_id == "pose/arkit"
+    assert sample.identity.session_id == "sess-0123456789abcdef"
+    assert sample.identity.stream_epoch == 3
+    assert sample.identity.sequence == UINT64_MAX
+    assert sample.identity.capture_id == 42
+    assert sample.identity.source_timestamp_ns == -123_456_789
+    assert sample.identity.clock_domain_id == "mach_absolute"
+    assert sample.pose.translation_x == 1.0
+    assert sample.pose.translation_y == 2.0
+    assert sample.pose.translation_z == 3.0
+    assert sample.pose.quaternion_x == 0.0
+    assert sample.pose.quaternion_y == 2**-0.5
+    assert sample.pose.quaternion_z == 0.0
+    assert sample.pose.quaternion_w == 2**-0.5
+    assert sample.intrinsics.fx == 1500.0
+    assert sample.intrinsics.fy == 1500.0
+    assert sample.intrinsics.cx == 960.0
+    assert sample.intrinsics.cy == 540.0
+    assert sample.intrinsics.width == 1920
+    assert sample.intrinsics.height == 1080
+    assert sample == canonical_pose_sample()

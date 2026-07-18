@@ -14,11 +14,19 @@ struct StreamView: View {
     @State private var model = StreamModel()
 
     var body: some View {
+        @Bindable var model = model
         VStack(alignment: .leading, spacing: 14) {
             Text("iphone-rerun")
                 .font(.title2.bold())
             row("State", model.clientState.label)
             row("Camera", model.cameraGranted.map { $0 ? "granted" : "denied" } ?? "…")
+            Picker("Capture mode", selection: $model.mode) {
+                ForEach(CaptureMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("capture-mode")
             row("Frames captured", "\(model.framesCaptured)")
             row("Samples encoded", "\(model.samplesEncoded)")
             row("Samples sent", "\(model.samplesSent)")

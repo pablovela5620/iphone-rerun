@@ -1,0 +1,66 @@
+// ARKit camera pose and intrinsics stream (V2). Pose samples are their own
+// logical stream on the node's single channel; association with video is
+// exclusively by (node_id, stream_epoch, capture_id) — the exact same
+// ARFrame stamps one capture id onto both its VideoSample and PoseSample.
+// Never associate by arrival order or nearest wall time.
+
+syntax = "proto3";
+
+package iphone_rerun.v1;
+
+import "iphone_rerun/v1/common.proto";
+
+// Camera pose in the node-local ARKit world frame.
+//
+// Conventions (see docs/arkit-conventions.md):
+// - Source: ARCamera.transform (simd_float4x4, column-major memory order).
+// - Direction: camera-to-world (world_from_camera).
+// - World frame: ARKit gravity alignment — right-handed, +Y up (opposite
+//   gravity), origin and yaw fixed at session start. Node-local only; no
+//   shared or cross-device world exists in V2.
+// - Camera local frame: ARKit convention — +X right, +Y up, +Z toward the
+//   viewer (camera looks along -Z), i.e. Rerun's RUB.
+// - Units: meters. Translation is column 3 of the transform; the rotation
+//   quaternion is extracted from its upper-left 3x3.
+message CameraPose {
+  // world_from_camera translation in meters.
+  double translation_x = 1;
+  double translation_y = 2;
+  double translation_z = 3;
+  // world_from_camera rotation quaternion, xyzw order, unit norm.
+  double quaternion_x = 4;
+  double quaternion_y = 5;
+  double quaternion_z = 6;
+  double quaternion_w = 7;
+}
+
+// Pinhole intrinsics for the exact capture resolution of the same ARFrame.
+//
+// Convention: ARCamera.intrinsics pinhole matrix
+// [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels; principal point is
+// measured from the image's top-left corner. Values apply to an image of
+// exactly `width` x `height` pixels (the encoder preserves the native
+// ARKit capture resolution, so these apply to the decoded video frames).
+message CameraIntrinsics {
+  double fx = 1;
+  double fy = 2;
+  double cx = 3;
+  double cy = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+}
+
+// One camera pose + intrinsics sample from a single ARFrame.
+// identity.capture_id equals the capture id of the VideoSample produced
+// from the same ARFrame; identity.stream_id is "pose/arkit".
+message PoseSample {
+  SampleIdentity identity = 1;
+  CameraPose pose = 2;
+  CameraIntrinsics intrinsics = 3;
+}
+
+// Server's reply when the node finishes (or aborts) a pose stream.
+message PoseStreamSummary {
+  // Samples the coordinator accepted on this stream.
+  uint64 received_count = 1;
+}

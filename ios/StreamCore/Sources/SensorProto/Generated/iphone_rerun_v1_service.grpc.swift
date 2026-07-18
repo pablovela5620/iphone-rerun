@@ -53,10 +53,24 @@ public enum IphoneRerun_V1_CoordinatorService: Sendable {
                 type: .clientStreaming
             )
         }
+        /// Namespace for "StreamPoses" metadata.
+        public enum StreamPoses: Sendable {
+            /// Request type for "StreamPoses".
+            public typealias Input = IphoneRerun_V1_PoseSample
+            /// Response type for "StreamPoses".
+            public typealias Output = IphoneRerun_V1_PoseStreamSummary
+            /// Descriptor for "StreamPoses".
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: GRPCCore.ServiceDescriptor(fullyQualifiedService: "iphone_rerun.v1.CoordinatorService"),
+                method: "StreamPoses",
+                type: .clientStreaming
+            )
+        }
         /// Descriptors for all methods in the "iphone_rerun.v1.CoordinatorService" service.
         public static let descriptors: [GRPCCore.MethodDescriptor] = [
             Control.descriptor,
-            StreamVideo.descriptor
+            StreamVideo.descriptor,
+            StreamPoses.descriptor
         ]
     }
 }
@@ -122,6 +136,26 @@ extension IphoneRerun_V1_CoordinatorService {
             request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_VideoSample>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_VideoStreamSummary>
+
+        /// Handle the "StreamPoses" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Live ARKit camera pose + intrinsics samples (V2). An independent
+        /// > logical stream with its own bounded queue and sequence numbers on the
+        /// > same channel; associated with video only through shared capture ids.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_PoseSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A streaming response of `IphoneRerun_V1_PoseStreamSummary` messages.
+        func streamPoses(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_PoseSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_PoseStreamSummary>
     }
 
     /// Service protocol for the "iphone_rerun.v1.CoordinatorService" service.
@@ -172,6 +206,26 @@ extension IphoneRerun_V1_CoordinatorService {
             request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_VideoSample>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_VideoStreamSummary>
+
+        /// Handle the "StreamPoses" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Live ARKit camera pose + intrinsics samples (V2). An independent
+        /// > logical stream with its own bounded queue and sequence numbers on the
+        /// > same channel; associated with video only through shared capture ids.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request of `IphoneRerun_V1_PoseSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A response containing a single `IphoneRerun_V1_PoseStreamSummary` message.
+        func streamPoses(
+            request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_PoseSample>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_PoseStreamSummary>
     }
 
     /// Simple service protocol for the "iphone_rerun.v1.CoordinatorService" service.
@@ -221,6 +275,26 @@ extension IphoneRerun_V1_CoordinatorService {
             request: GRPCCore.RPCAsyncSequence<IphoneRerun_V1_VideoSample, any Swift.Error>,
             context: GRPCCore.ServerContext
         ) async throws -> IphoneRerun_V1_VideoStreamSummary
+
+        /// Handle the "StreamPoses" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Live ARKit camera pose + intrinsics samples (V2). An independent
+        /// > logical stream with its own bounded queue and sequence numbers on the
+        /// > same channel; associated with video only through shared capture ids.
+        ///
+        /// - Parameters:
+        ///   - request: A stream of `IphoneRerun_V1_PoseSample` messages.
+        ///   - context: Context providing information about the RPC.
+        /// - Throws: Any error which occurred during the processing of the request. Thrown errors
+        ///     of type `RPCError` are mapped to appropriate statuses. All other errors are converted
+        ///     to an internal error.
+        /// - Returns: A `IphoneRerun_V1_PoseStreamSummary` to respond with.
+        func streamPoses(
+            request: GRPCCore.RPCAsyncSequence<IphoneRerun_V1_PoseSample, any Swift.Error>,
+            context: GRPCCore.ServerContext
+        ) async throws -> IphoneRerun_V1_PoseStreamSummary
     }
 }
 
@@ -250,6 +324,17 @@ extension IphoneRerun_V1_CoordinatorService.StreamingServiceProtocol {
                 )
             }
         )
+        router.registerHandler(
+            forMethod: IphoneRerun_V1_CoordinatorService.Method.StreamPoses.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_PoseSample>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_PoseStreamSummary>(),
+            handler: { request, context in
+                try await self.streamPoses(
+                    request: request,
+                    context: context
+                )
+            }
+        )
     }
 }
 
@@ -261,6 +346,17 @@ extension IphoneRerun_V1_CoordinatorService.ServiceProtocol {
         context: GRPCCore.ServerContext
     ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_VideoStreamSummary> {
         let response = try await self.streamVideo(
+            request: request,
+            context: context
+        )
+        return GRPCCore.StreamingServerResponse(single: response)
+    }
+
+    public func streamPoses(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_PoseSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<IphoneRerun_V1_PoseStreamSummary> {
+        let response = try await self.streamPoses(
             request: request,
             context: context
         )
@@ -294,6 +390,19 @@ extension IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
     ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_VideoStreamSummary> {
         return GRPCCore.ServerResponse<IphoneRerun_V1_VideoStreamSummary>(
             message: try await self.streamVideo(
+                request: request.messages,
+                context: context
+            ),
+            metadata: [:]
+        )
+    }
+
+    public func streamPoses(
+        request: GRPCCore.StreamingServerRequest<IphoneRerun_V1_PoseSample>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.ServerResponse<IphoneRerun_V1_PoseStreamSummary> {
+        return GRPCCore.ServerResponse<IphoneRerun_V1_PoseStreamSummary>(
+            message: try await self.streamPoses(
                 request: request.messages,
                 context: context
             ),
@@ -360,6 +469,31 @@ extension IphoneRerun_V1_CoordinatorService {
             deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_VideoStreamSummary>,
             options: GRPCCore.CallOptions,
             onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_VideoStreamSummary>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
+        /// Call the "StreamPoses" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Live ARKit camera pose + intrinsics samples (V2). An independent
+        /// > logical stream with its own bounded queue and sequence numbers on the
+        /// > same channel; associated with video only through shared capture ids.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_PoseSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_PoseSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_PoseStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        func streamPoses<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_PoseSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_PoseSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_PoseStreamSummary>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_PoseStreamSummary>) async throws -> Result
         ) async throws -> Result where Result: Sendable
     }
 
@@ -449,6 +583,42 @@ extension IphoneRerun_V1_CoordinatorService {
                 onResponse: handleResponse
             )
         }
+
+        /// Call the "StreamPoses" method.
+        ///
+        /// > Source IDL Documentation:
+        /// >
+        /// > Live ARKit camera pose + intrinsics samples (V2). An independent
+        /// > logical stream with its own bounded queue and sequence numbers on the
+        /// > same channel; associated with video only through shared capture ids.
+        ///
+        /// - Parameters:
+        ///   - request: A streaming request producing `IphoneRerun_V1_PoseSample` messages.
+        ///   - serializer: A serializer for `IphoneRerun_V1_PoseSample` messages.
+        ///   - deserializer: A deserializer for `IphoneRerun_V1_PoseStreamSummary` messages.
+        ///   - options: Options to apply to this RPC.
+        ///   - handleResponse: A closure which handles the response, the result of which is
+        ///       returned to the caller. Returning from the closure will cancel the RPC if it
+        ///       hasn't already finished.
+        /// - Returns: The result of `handleResponse`.
+        public func streamPoses<Result>(
+            request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_PoseSample>,
+            serializer: some GRPCCore.MessageSerializer<IphoneRerun_V1_PoseSample>,
+            deserializer: some GRPCCore.MessageDeserializer<IphoneRerun_V1_PoseStreamSummary>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_PoseStreamSummary>) async throws -> Result = { response in
+                try response.message
+            }
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.clientStreaming(
+                request: request,
+                descriptor: IphoneRerun_V1_CoordinatorService.Method.StreamPoses.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
+        }
     }
 }
 
@@ -511,6 +681,37 @@ extension IphoneRerun_V1_CoordinatorService.ClientProtocol {
             request: request,
             serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_VideoSample>(),
             deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_VideoStreamSummary>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamPoses" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > Live ARKit camera pose + intrinsics samples (V2). An independent
+    /// > logical stream with its own bounded queue and sequence numbers on the
+    /// > same channel; associated with video only through shared capture ids.
+    ///
+    /// - Parameters:
+    ///   - request: A streaming request producing `IphoneRerun_V1_PoseSample` messages.
+    ///   - options: Options to apply to this RPC.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamPoses<Result>(
+        request: GRPCCore.StreamingClientRequest<IphoneRerun_V1_PoseSample>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_PoseStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        try await self.streamPoses(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<IphoneRerun_V1_PoseSample>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<IphoneRerun_V1_PoseStreamSummary>(),
             options: options,
             onResponse: handleResponse
         )
@@ -585,6 +786,42 @@ extension IphoneRerun_V1_CoordinatorService.ClientProtocol {
             producer: producer
         )
         return try await self.streamVideo(
+            request: request,
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    /// Call the "StreamPoses" method.
+    ///
+    /// > Source IDL Documentation:
+    /// >
+    /// > Live ARKit camera pose + intrinsics samples (V2). An independent
+    /// > logical stream with its own bounded queue and sequence numbers on the
+    /// > same channel; associated with video only through shared capture ids.
+    ///
+    /// - Parameters:
+    ///   - metadata: Additional metadata to send, defaults to empty.
+    ///   - options: Options to apply to this RPC, defaults to `.defaults`.
+    ///   - producer: A closure producing request messages to send to the server. The request
+    ///       stream is closed when the closure returns.
+    ///   - handleResponse: A closure which handles the response, the result of which is
+    ///       returned to the caller. Returning from the closure will cancel the RPC if it
+    ///       hasn't already finished.
+    /// - Returns: The result of `handleResponse`.
+    public func streamPoses<Result>(
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults,
+        requestProducer producer: @Sendable @escaping (GRPCCore.RPCWriter<IphoneRerun_V1_PoseSample>) async throws -> Void,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<IphoneRerun_V1_PoseStreamSummary>) async throws -> Result = { response in
+            try response.message
+        }
+    ) async throws -> Result where Result: Sendable {
+        let request = GRPCCore.StreamingClientRequest<IphoneRerun_V1_PoseSample>(
+            metadata: metadata,
+            producer: producer
+        )
+        return try await self.streamPoses(
             request: request,
             options: options,
             onResponse: handleResponse

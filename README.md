@@ -19,6 +19,12 @@ AVCapture ultra-wide 720p30                     └─ rr.VideoStream (H264, no
    drop-oldest queue (60)                          gradio-rerun viewer :7860
 ```
 
+In ARKit mode (V2) the phone additionally streams camera pose and pinhole
+intrinsics from the exact same `ARFrame` as each video sample, associated
+only by a shared capture id (`docs/arkit-conventions.md` pins every
+convention); the coordinator renders the camera frustum, trajectory, and
+posed video under a node-local `world`.
+
 The wire contract is the authoritative proto tree in `proto/iphone_rerun/v1/`
 (one protocol version; mismatches fail the handshake loudly). Swift and
 Python bindings are generated from it and committed; `pixi run codegen`
@@ -36,6 +42,7 @@ pixi run app                 # coordinator + web UI on 0.0.0.0:7860 (run unsandb
 pixi run ios-build           # xcodegen + xcodebuild for the dev phone
 pixi run ios-install         # devicectl install (update-in-place)
 pixi run ios-launch          # devicectl launch with console attached
+pixi run ios-launch-arkit    # launch in ARKit mode (pose+intrinsics streams)
 pixi run test                # python server/discovery/fanout/recovery tests
 pixi run swift-test          # StreamCore runtime/queue/Annex-B tests
 pixi run synthetic-client    # phone-free gRPC sensor node (full lifecycle)

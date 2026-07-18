@@ -1,16 +1,17 @@
 """Unattended recovery soak for coordinator restarts and app relaunches."""
 
-import json
 import os
 import subprocess
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeAlias
 
 import tyro
+from serde import SerdeError
+from serde.json import from_json
 
 from iphone_rerun.app import STATUS_FILE, STATUS_SCHEMA_VERSION
+from iphone_rerun.status import CoordinatorStatus
 from select_device import resolve_udid
 
 APP_BUNDLE: str = os.environ.get("APP_BUNDLE", "com.emve.iPhoneRerun")
@@ -18,53 +19,27 @@ RECOVERY_TIMEOUT_SECONDS: float = 120.0
 CycleKind: TypeAlias = Literal["coordinator-restart", "app-relaunch"]
 
 
-@dataclass(slots=True)
-class Status:
-    """Relevant fields from a schema-version-two coordinator snapshot."""
-
-    state: str
-    """Derived coordinator state."""
-    session_id: str
-    """Coordinator process session."""
-    node_id: str
-    """Connected or latest node."""
-    stream_epoch: int
-    """Latest capture run."""
-    sample_count: int
-    """Accepted samples in the coordinator session."""
-    last_frame_age_seconds: float | None
-    """Age of the newest sample."""
-    written_at: float
-    """Unix time at which the snapshot was written."""
-
-
-def read_status() -> Status | None:
+def read_status() -> CoordinatorStatus | None:
     """Read a complete current status snapshot, tolerating torn writes."""
     try:
-        raw: dict[str, object] = json.loads(STATUS_FILE.read_text())
-        if int(raw["schema_version"]) != STATUS_SCHEMA_VERSION:  # type: ignore[arg-type]
-            return None
-        age_raw: object = raw["last_frame_age_seconds"]
-        return Status(
-            state=str(raw["state"]),
-            session_id=str(raw["session_id"]),
-            node_id=str(raw["node_id"]),
-            stream_epoch=int(raw["stream_epoch"]),  # type: ignore[arg-type]
-            sample_count=int(raw["sample_count"]),  # type: ignore[arg-type]
-            last_frame_age_seconds=float(age_raw) if age_raw is not None else None,  # type: ignore[arg-type]
-            written_at=float(raw["written_at"]),  # type: ignore[arg-type]
+        status: CoordinatorStatus = from_json(
+            CoordinatorStatus,
+            STATUS_FILE.read_text(),
         )
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, SerdeError):
         return None
+    if status.schema_version != STATUS_SCHEMA_VERSION:
+        return None
+    return status
 
 
-def wait_for_streaming(minimum_new_samples: int = 60) -> Status:
+def wait_for_streaming(minimum_new_samples: int = 60) -> CoordinatorStatus:
     """Wait for a fresh, advancing schema-two streaming snapshot."""
     deadline: float = time.monotonic() + RECOVERY_TIMEOUT_SECONDS
     baseline: int | None = None
     baseline_session: str | None = None
     while time.monotonic() < deadline:
-        status: Status | None = read_status()
+        status: CoordinatorStatus | None = read_status()
         if (
             status is not None
             and status.state == "streaming"
@@ -131,7 +106,11 @@ def relaunch_phone_app(udid: str) -> None:
     )
 
 
-def validate_recovery(kind: CycleKind, before: Status, after: Status) -> None:
+def validate_recovery(
+    kind: CycleKind,
+    before: CoordinatorStatus,
+    after: CoordinatorStatus,
+) -> None:
     """Assert that a recovery cycle advanced its expected identity.
 
     Args:
@@ -149,11 +128,11 @@ def main(cycles: int = 6) -> None:
     """Run alternating coordinator-restart and app-relaunch cycles."""
     udid: str = resolve_udid()
     print(f"soak: {cycles} cycles on {udid}, waiting for initial stream")
-    status: Status = wait_for_streaming()
+    status: CoordinatorStatus = wait_for_streaming()
     print(f"soak: baseline streaming, node={status.node_id}, epoch={status.stream_epoch}")
     for cycle in range(1, cycles + 1):
         kind: CycleKind = "coordinator-restart" if cycle % 2 == 1 else "app-relaunch"
-        before: Status = status
+        before: CoordinatorStatus = status
         started: float = time.monotonic()
         print(f"soak: cycle {cycle}/{cycles} [{kind}]", flush=True)
         if kind == "coordinator-restart":

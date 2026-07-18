@@ -2,10 +2,14 @@
 
 import importlib
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from serde.json import to_json
+
+from iphone_rerun.status import CoordinatorStatus
 
 SCRIPTS_DIR: Path = Path(__file__).parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -15,23 +19,36 @@ finally:
     sys.path.remove(str(SCRIPTS_DIR))
 
 
-def status(session_id: str, stream_epoch: int) -> object:
+def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
     """Build the status fields used by cycle validation."""
-    return soak.Status(
+    return CoordinatorStatus(
+        schema_version=2,
         state="streaming",
         session_id=session_id,
         node_id="phone-1",
         stream_epoch=stream_epoch,
+        last_sequence=100,
         sample_count=100,
+        keyframe_count=4,
         last_frame_age_seconds=0.1,
+        approx_rate_hz=30.0,
+        local_drops=0,
+        observed_drops=0,
+        capture_to_send_ms_mean=2.0,
+        capture_to_send_ms_max=3.0,
+        receive_to_viewer_ms_mean=1.0,
+        receive_to_viewer_ms_max=2.0,
+        last_error="",
+        auto_start=True,
         written_at=1.0,
+        streams={},
     )
 
 
 def test_app_relaunch_requires_a_different_epoch() -> None:
     """Recovery is not successful if the relaunched app reused its epoch."""
-    before: object = status("session-1", 7)
-    after: object = status("session-1", 7)
+    before: CoordinatorStatus = status("session-1", 7)
+    after: CoordinatorStatus = status("session-1", 7)
 
     with pytest.raises(AssertionError, match="epoch did not change"):
         soak.validate_recovery("app-relaunch", before, after)
@@ -41,8 +58,37 @@ def test_app_relaunch_requires_a_different_epoch() -> None:
 
 def test_coordinator_restart_requires_a_different_session() -> None:
     """Recovery is not successful if the coordinator session was reused."""
-    before: object = status("session-1", 7)
-    after: object = status("session-1", 8)
+    before: CoordinatorStatus = status("session-1", 7)
+    after: CoordinatorStatus = status("session-1", 8)
 
     with pytest.raises(AssertionError, match="session id did not change"):
         soak.validate_recovery("coordinator-restart", before, after)
+
+
+def test_read_status_deserializes_the_complete_typed_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A complete status file is returned as the shared boundary type."""
+    expected: CoordinatorStatus = status("session-1", 7)
+    status_file: Path = tmp_path / "status.json"
+    status_file.write_text(to_json(expected))
+    monkeypatch.setattr(soak, "STATUS_FILE", status_file)
+
+    actual: CoordinatorStatus | None = soak.read_status()
+
+    assert actual == expected
+
+
+def test_read_status_tolerates_torn_invalid_and_wrong_schema_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient writes and incompatible snapshots are treated as absent."""
+    status_file: Path = tmp_path / "status.json"
+    monkeypatch.setattr(soak, "STATUS_FILE", status_file)
+    incompatible: CoordinatorStatus = replace(status("session-1", 7), schema_version=999)
+
+    for contents in ("{", "{}", to_json(incompatible)):
+        status_file.write_text(contents)
+        assert soak.read_status() is None

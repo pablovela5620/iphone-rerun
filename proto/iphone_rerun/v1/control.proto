@@ -10,11 +10,13 @@ syntax = "proto3";
 package iphone_rerun.v1;
 
 // The single supported protocol version, carried in NodeHello and Welcome.
-// Bump in lockstep on both sides; there is no capability negotiation in V1.
+// Bump in lockstep on both sides; there is no capability negotiation.
 // (An enum so the value lives in generated code for both languages.)
+// Version 2 added the StreamPoses RPC and pose association semantics.
 enum ProtocolVersion {
   PROTOCOL_VERSION_UNSPECIFIED = 0;
   PROTOCOL_VERSION_1 = 1;
+  PROTOCOL_VERSION_2 = 2;
 }
 
 // Node lifecycle states as reported by the node itself. The coordinator

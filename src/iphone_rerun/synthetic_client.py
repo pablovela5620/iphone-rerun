@@ -113,7 +113,7 @@ class SyntheticNode:
         await request_queue.put(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_1,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_2,
                     node_id=NODE_ID,
                     model="synthetic",
                     camera="pattern",

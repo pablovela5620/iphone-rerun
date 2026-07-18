@@ -12,7 +12,16 @@ StreamCoreTests/CrossLanguageTests.swift.
 
 from pathlib import Path
 
-from iphone_rerun.v1 import common_pb2, control_pb2, pose_pb2, video_pb2
+from iphone_rerun.streams import DEPTH_ARKIT, IMU_MOTION, POSE_ARKIT, VIDEO_ULTRAWIDE
+from iphone_rerun.v1 import (
+    capability_pb2,
+    common_pb2,
+    control_pb2,
+    depth_pb2,
+    imu_pb2,
+    pose_pb2,
+    video_pb2,
+)
 
 FIXTURE_DIR: Path = Path(__file__).parent / "v1"
 
@@ -29,7 +38,7 @@ def canonical_video_sample() -> video_pb2.VideoSample:
     return video_pb2.VideoSample(
         identity=common_pb2.SampleIdentity(
             node_id="node-α",
-            stream_id="video/ultrawide",
+            stream_id=VIDEO_ULTRAWIDE,
             session_id="sess-0123456789abcdef",
             stream_epoch=3,
             sequence=UINT64_MAX,
@@ -52,10 +61,24 @@ def canonical_node_hello() -> control_pb2.NodeMessage:
     """
     return control_pb2.NodeMessage(
         hello=control_pb2.NodeHello(
-            protocol_version=control_pb2.PROTOCOL_VERSION_2,
+            protocol_version=control_pb2.PROTOCOL_VERSION_3,
             node_id="node-α",
             model="iPhone13,1",
             camera="rear-ultra-wide",
+            capabilities=capability_pb2.NodeCapabilities(
+                streams=[
+                    capability_pb2.StreamCapability(
+                        stream_id=IMU_MOTION,
+                        supported=True,
+                        detail="accelerometer + gyroscope",
+                    ),
+                    capability_pb2.StreamCapability(
+                        stream_id=DEPTH_ARKIT,
+                        supported=False,
+                        detail="no LiDAR/sceneDepth on this device",
+                    ),
+                ]
+            ),
         )
     )
 
@@ -70,7 +93,7 @@ def canonical_pose_sample() -> pose_pb2.PoseSample:
     return pose_pb2.PoseSample(
         identity=common_pb2.SampleIdentity(
             node_id="node-α",
-            stream_id="pose/arkit",
+            stream_id=POSE_ARKIT,
             session_id="sess-0123456789abcdef",
             stream_epoch=3,
             sequence=UINT64_MAX,
@@ -98,6 +121,39 @@ def canonical_pose_sample() -> pose_pb2.PoseSample:
     )
 
 
+def canonical_imu_sample() -> imu_pb2.ImuSample:
+    """Build the shared canonical raw IMU sample."""
+    return imu_pb2.ImuSample(
+        identity=common_pb2.SampleIdentity(
+            node_id="node-α", stream_id=IMU_MOTION,
+            session_id="sess-0123456789abcdef", stream_epoch=3,
+            sequence=UINT64_MAX, capture_id=43,
+            source_timestamp_ns=-123_456_789, clock_domain_id="mach_absolute",
+        ),
+        accel_x=1.25, accel_y=-2.5, accel_z=9.75,
+        gyro_x=0.125, gyro_y=-0.25, gyro_z=0.5,
+    )
+
+
+def canonical_depth_sample() -> depth_pb2.DepthSample:
+    """Build the shared canonical padded little-endian depth sample."""
+    return depth_pb2.DepthSample(
+        identity=common_pb2.SampleIdentity(
+            node_id="node-α", stream_id=DEPTH_ARKIT,
+            session_id="sess-0123456789abcdef", stream_epoch=3,
+            sequence=UINT64_MAX, capture_id=42,
+            source_timestamp_ns=-123_456_789, clock_domain_id="mach_absolute",
+        ),
+        width=2,
+        height=2,
+        row_stride_bytes=6,
+        encoding=depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE,
+        unit_scale=0.001,
+        invalid_value=0,
+        data=b"\xe8\x03\x00\x00\x00\x00\xff\xff\xd0\x07\x00\x00",
+    )
+
+
 def main() -> None:
     """Serialize all canonical messages into committed fixtures."""
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
@@ -109,6 +165,12 @@ def main() -> None:
     )
     (FIXTURE_DIR / "pose_sample.python.binpb").write_bytes(
         canonical_pose_sample().SerializeToString()
+    )
+    (FIXTURE_DIR / "imu_sample.python.binpb").write_bytes(
+        canonical_imu_sample().SerializeToString()
+    )
+    (FIXTURE_DIR / "depth_sample.python.binpb").write_bytes(
+        canonical_depth_sample().SerializeToString()
     )
     print(f"wrote fixtures to {FIXTURE_DIR}")
 

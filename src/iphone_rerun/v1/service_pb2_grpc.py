@@ -4,6 +4,8 @@ import grpc
 import warnings
 
 from iphone_rerun.v1 import control_pb2 as iphone__rerun_dot_v1_dot_control__pb2
+from iphone_rerun.v1 import depth_pb2 as iphone__rerun_dot_v1_dot_depth__pb2
+from iphone_rerun.v1 import imu_pb2 as iphone__rerun_dot_v1_dot_imu__pb2
 from iphone_rerun.v1 import pose_pb2 as iphone__rerun_dot_v1_dot_pose__pb2
 from iphone_rerun.v1 import video_pb2 as iphone__rerun_dot_v1_dot_video__pb2
 
@@ -51,6 +53,21 @@ class CoordinatorServiceStub:
                 request_serializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseSample.SerializeToString,
                 response_deserializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseStreamSummary.FromString,
                 _registered_method=True)
+        self.StreamImu = channel.stream_unary(
+                '/iphone_rerun.v1.CoordinatorService/StreamImu',
+                request_serializer=iphone__rerun_dot_v1_dot_imu__pb2.ImuSample.SerializeToString,
+                response_deserializer=iphone__rerun_dot_v1_dot_imu__pb2.ImuStreamSummary.FromString,
+                _registered_method=True)
+        self.StreamDepth = channel.stream_unary(
+                '/iphone_rerun.v1.CoordinatorService/StreamDepth',
+                request_serializer=iphone__rerun_dot_v1_dot_depth__pb2.DepthSample.SerializeToString,
+                response_deserializer=iphone__rerun_dot_v1_dot_depth__pb2.DepthStreamSummary.FromString,
+                _registered_method=True)
+        self.StreamConfidence = channel.stream_unary(
+                '/iphone_rerun.v1.CoordinatorService/StreamConfidence',
+                request_serializer=iphone__rerun_dot_v1_dot_depth__pb2.ConfidenceSample.SerializeToString,
+                response_deserializer=iphone__rerun_dot_v1_dot_depth__pb2.ConfidenceStreamSummary.FromString,
+                _registered_method=True)
 
 
 class CoordinatorServiceServicer:
@@ -84,6 +101,30 @@ class CoordinatorServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def StreamImu(self, request_iterator, context):
+        """IMU samples at their native rate (V3). Independent capture path,
+        queue, and sender — never paced by or blocked behind video/depth.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def StreamDepth(self, request_iterator, context):
+        """Optional live depth (V3): packed UInt16 millimeters, zero = invalid.
+        Only opened when the stream is supported and enabled.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def StreamConfidence(self, request_iterator, context):
+        """Optional categorical confidence exactly associated with depth capture
+        ids (V3). Only opened when supported and enabled.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_CoordinatorServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -101,6 +142,21 @@ def add_CoordinatorServiceServicer_to_server(servicer, server):
                     servicer.StreamPoses,
                     request_deserializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseSample.FromString,
                     response_serializer=iphone__rerun_dot_v1_dot_pose__pb2.PoseStreamSummary.SerializeToString,
+            ),
+            'StreamImu': grpc.stream_unary_rpc_method_handler(
+                    servicer.StreamImu,
+                    request_deserializer=iphone__rerun_dot_v1_dot_imu__pb2.ImuSample.FromString,
+                    response_serializer=iphone__rerun_dot_v1_dot_imu__pb2.ImuStreamSummary.SerializeToString,
+            ),
+            'StreamDepth': grpc.stream_unary_rpc_method_handler(
+                    servicer.StreamDepth,
+                    request_deserializer=iphone__rerun_dot_v1_dot_depth__pb2.DepthSample.FromString,
+                    response_serializer=iphone__rerun_dot_v1_dot_depth__pb2.DepthStreamSummary.SerializeToString,
+            ),
+            'StreamConfidence': grpc.stream_unary_rpc_method_handler(
+                    servicer.StreamConfidence,
+                    request_deserializer=iphone__rerun_dot_v1_dot_depth__pb2.ConfidenceSample.FromString,
+                    response_serializer=iphone__rerun_dot_v1_dot_depth__pb2.ConfidenceStreamSummary.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -184,6 +240,87 @@ class CoordinatorService:
             '/iphone_rerun.v1.CoordinatorService/StreamPoses',
             iphone__rerun_dot_v1_dot_pose__pb2.PoseSample.SerializeToString,
             iphone__rerun_dot_v1_dot_pose__pb2.PoseStreamSummary.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StreamImu(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/iphone_rerun.v1.CoordinatorService/StreamImu',
+            iphone__rerun_dot_v1_dot_imu__pb2.ImuSample.SerializeToString,
+            iphone__rerun_dot_v1_dot_imu__pb2.ImuStreamSummary.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StreamDepth(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/iphone_rerun.v1.CoordinatorService/StreamDepth',
+            iphone__rerun_dot_v1_dot_depth__pb2.DepthSample.SerializeToString,
+            iphone__rerun_dot_v1_dot_depth__pb2.DepthStreamSummary.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StreamConfidence(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/iphone_rerun.v1.CoordinatorService/StreamConfidence',
+            iphone__rerun_dot_v1_dot_depth__pb2.ConfidenceSample.SerializeToString,
+            iphone__rerun_dot_v1_dot_depth__pb2.ConfidenceStreamSummary.FromString,
             options,
             channel_credentials,
             insecure,

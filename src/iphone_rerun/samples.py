@@ -1,6 +1,6 @@
 """Domain events accepted by coordinator consumers."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(slots=True, frozen=True)
@@ -25,6 +25,10 @@ class SampleEventBase:
     """Identifier of the node clock domain."""
     receive_monotonic: float
     """Coordinator monotonic time when the sample was received."""
+    admission_camera: str = field(default="", kw_only=True)
+    """Camera mode captured atomically when the coordinator admitted the sample."""
+    control_generation: int = field(default=0, kw_only=True)
+    """Control connection generation that admitted the sample."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -56,6 +60,48 @@ class PoseSampleEvent(SampleEventBase):
 
 
 @dataclass(slots=True, frozen=True)
+class ImuSampleEvent(SampleEventBase):
+    """One accepted raw accelerometer and gyroscope sample."""
+
+    acceleration_xyz: tuple[float, float, float]
+    """Raw acceleration in g along the device x, y, and z axes."""
+    angular_velocity_xyz: tuple[float, float, float]
+    """Raw angular velocity in radians per second along x, y, and z."""
+
+
+@dataclass(slots=True, frozen=True)
+class DepthSampleEvent(SampleEventBase):
+    """One accepted little-endian uint16 millimeter depth image."""
+
+    width: int
+    """Image width in pixels."""
+    height: int
+    """Image height in pixels."""
+    row_stride_bytes: int
+    """Bytes between consecutive image rows."""
+    unit_scale: float
+    """Meters represented by one integer depth unit."""
+    invalid_value: int
+    """Integer value representing invalid depth."""
+    data: bytes
+    """Row-major uint16 little-endian image bytes."""
+
+
+@dataclass(slots=True, frozen=True)
+class ConfidenceSampleEvent(SampleEventBase):
+    """One accepted uint8 ARKit confidence image."""
+
+    width: int
+    """Image width in pixels."""
+    height: int
+    """Image height in pixels."""
+    row_stride_bytes: int
+    """Bytes between consecutive image rows."""
+    data: bytes
+    """Row-major confidence values: zero low, one medium, two high."""
+
+
+@dataclass(slots=True, frozen=True)
 class AssociatedFrame:
     """One capture with whichever independently transported sides arrived."""
 
@@ -63,3 +109,7 @@ class AssociatedFrame:
     """Encoded RGB sample, or None when it was dropped upstream."""
     pose: PoseSampleEvent | None
     """ARKit pose sample, or None for unposed or dropped-pose video."""
+    depth: DepthSampleEvent | None = None
+    """Depth image from this capture, or None when absent."""
+    confidence: ConfidenceSampleEvent | None = None
+    """Confidence image sharing the depth capture identifier, or None."""

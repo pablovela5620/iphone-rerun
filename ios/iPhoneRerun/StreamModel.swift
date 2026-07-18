@@ -1,4 +1,5 @@
 import AVFoundation
+import ARKit
 import Foundation
 import Observation
 import StreamCore
@@ -31,7 +32,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     /// ARKit picks its own camera (wide on every current iPhone), so the
     /// advertised video stream must be named for what actually captures.
     var videoStreamID: String {
-        self == .ultraWide ? "video/ultrawide" : ARKitSource.videoStreamID
+        self == .ultraWide ? NodeRuntimeStream.videoUltraWide : ARKitSource.videoStreamID
     }
 }
 
@@ -66,6 +67,7 @@ final class StreamModel {
     private let codecConfigIDs: CodecConfigIDAllocator
     private let ultraWideSource: CaptureEncoder
     private let arkitSource: ARKitSource
+    private let imuSource: ImuSource
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
     private var sourceRetryPending = false
@@ -75,10 +77,12 @@ final class StreamModel {
         self.codecConfigIDs = codecConfigIDs
         ultraWideSource = CaptureEncoder(codecConfigIDs: codecConfigIDs)
         arkitSource = ARKitSource(codecConfigIDs: codecConfigIDs)
+        imuSource = ImuSource()
     }
 
     func start() async {
         guard discovery == nil else { return }
+        UIDevice.current.isBatteryMonitoringEnabled = true
         if let override = Self.launchModeOverride() { mode = override }
 
         let granted = await AVCaptureDevice.requestAccess(for: .video)
@@ -125,6 +129,33 @@ final class StreamModel {
 
         let source = activeSource()
         let selectedMode = mode
+        let supportsDepth = selectedMode == .arkit
+            && ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+        let supportsImu = imuSource.isAvailable
+        let unavailableDepth = "no LiDAR/sceneDepth on this device"
+        let capabilities = NodeCapabilities(streams: [
+            NodeStreamCapability(streamID: selectedMode.videoStreamID, supported: true),
+            NodeStreamCapability(
+                streamID: NodeRuntimeStream.pose,
+                supported: selectedMode == .arkit,
+                detail: selectedMode == .arkit ? "" : "requires ARKit capture mode"
+            ),
+            NodeStreamCapability(
+                streamID: NodeRuntimeStream.imu,
+                supported: supportsImu,
+                detail: supportsImu ? "" : "accelerometer or gyroscope unavailable"
+            ),
+            NodeStreamCapability(
+                streamID: NodeRuntimeStream.depth,
+                supported: supportsDepth,
+                detail: supportsDepth ? "" : unavailableDepth
+            ),
+            NodeStreamCapability(
+                streamID: NodeRuntimeStream.confidence,
+                supported: supportsDepth,
+                detail: supportsDepth ? "" : unavailableDepth
+            ),
+        ])
         let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
         let runtime = NetworkNodeRuntime(
             target: target,
@@ -133,15 +164,28 @@ final class StreamModel {
                 model: UIDevice.current.model,
                 camera: selectedMode.cameraName
             ),
-            videoStreamID: selectedMode.videoStreamID,
+            capabilities: capabilities,
             callbacks: NodeRuntimeCallbacks(
-                onStartCapture: { try await source.start() },
-                onStopCapture: { await source.stop() },
+                onStartCapture: { [imuSource] in
+                    try await source.start()
+                    imuSource.start()
+                },
+                onStopCapture: { [imuSource] in
+                    imuSource.stop()
+                    await source.stop()
+                },
                 onStateChange: { [weak self] snapshot in
                     Task { @MainActor in
                         guard self?.transitionGeneration == generation else { return }
                         self?.apply(snapshot)
                     }
+                },
+                onConfigurationChange: { [weak self] applied in
+                    guard selectedMode == .arkit else { return }
+                    let enabled = applied.streams.first {
+                        $0.streamID == NodeRuntimeStream.depth
+                    }?.enabled == true
+                    await self?.arkitSource.setDepthEnabled(enabled)
                 }
             )
         )
@@ -149,6 +193,10 @@ final class StreamModel {
         self.runtime = runtime
         currentTarget = target
         configureCaptureCallbacks(runtime: runtime, mode: selectedMode, generation: generation)
+        runtime.updateHealth(
+            thermalState: Self.currentThermalState(),
+            batteryLevel: UIDevice.current.batteryLevel
+        )
         appLog.info(
             "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(selectedMode.videoStreamID)"
         )
@@ -185,7 +233,8 @@ final class StreamModel {
                 codecConfigId: config,
                 payload: data,
                 pose: metadata.pose,
-                intrinsics: metadata.intrinsics
+                intrinsics: metadata.intrinsics,
+                depth: metadata.depth
             )
             Task { @MainActor in
                 guard self?.transitionGeneration == generation else { return }
@@ -201,6 +250,13 @@ final class StreamModel {
         }
         ultraWideSource.onError = onError
         arkitSource.onError = onError
+        imuSource.onSample = { [weak runtime] timestampNs, accel, gyro in
+            runtime?.submitImuSample(
+                sourceTimestampNs: timestampNs,
+                accel: accel,
+                gyro: gyro
+            )
+        }
     }
 
     private func restartForModeChange() async {
@@ -242,6 +298,10 @@ final class StreamModel {
     }
 
     private func apply(_ snapshot: NodeRuntimeSnapshot) {
+        runtime?.updateHealth(
+            thermalState: Self.currentThermalState(),
+            batteryLevel: UIDevice.current.batteryLevel
+        )
         if case .reconnecting = snapshot.state, previousState != snapshot.state {
             reconnectCount += 1
         }
@@ -273,6 +333,16 @@ final class StreamModel {
         case "arkit": .arkit
         case "ultrawide", "ultra-wide": .ultraWide
         default: nil
+        }
+    }
+
+    private static func currentThermalState() -> NodeThermalState {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: .nominal
+        case .fair: .fair
+        case .serious: .serious
+        case .critical: .critical
+        @unknown default: .serious
         }
     }
 }

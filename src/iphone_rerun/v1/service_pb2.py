@@ -23,17 +23,19 @@ _sym_db = _symbol_database.Default()
 
 
 from iphone_rerun.v1 import control_pb2 as iphone__rerun_dot_v1_dot_control__pb2
+from iphone_rerun.v1 import depth_pb2 as iphone__rerun_dot_v1_dot_depth__pb2
+from iphone_rerun.v1 import imu_pb2 as iphone__rerun_dot_v1_dot_imu__pb2
 from iphone_rerun.v1 import pose_pb2 as iphone__rerun_dot_v1_dot_pose__pb2
 from iphone_rerun.v1 import video_pb2 as iphone__rerun_dot_v1_dot_video__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1diphone_rerun/v1/service.proto\x12\x0fiphone_rerun.v1\x1a\x1diphone_rerun/v1/control.proto\x1a\x1aiphone_rerun/v1/pose.proto\x1a\x1biphone_rerun/v1/video.proto2\x8c\x02\n\x12\x43oordinatorService\x12P\n\x07\x43ontrol\x12\x1c.iphone_rerun.v1.NodeMessage\x1a#.iphone_rerun.v1.CoordinatorMessage(\x01\x30\x01\x12R\n\x0bStreamVideo\x12\x1c.iphone_rerun.v1.VideoSample\x1a#.iphone_rerun.v1.VideoStreamSummary(\x01\x12P\n\x0bStreamPoses\x12\x1b.iphone_rerun.v1.PoseSample\x1a\".iphone_rerun.v1.PoseStreamSummary(\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1diphone_rerun/v1/service.proto\x12\x0fiphone_rerun.v1\x1a\x1diphone_rerun/v1/control.proto\x1a\x1biphone_rerun/v1/depth.proto\x1a\x19iphone_rerun/v1/imu.proto\x1a\x1aiphone_rerun/v1/pose.proto\x1a\x1biphone_rerun/v1/video.proto2\x91\x04\n\x12\x43oordinatorService\x12P\n\x07\x43ontrol\x12\x1c.iphone_rerun.v1.NodeMessage\x1a#.iphone_rerun.v1.CoordinatorMessage(\x01\x30\x01\x12R\n\x0bStreamVideo\x12\x1c.iphone_rerun.v1.VideoSample\x1a#.iphone_rerun.v1.VideoStreamSummary(\x01\x12P\n\x0bStreamPoses\x12\x1b.iphone_rerun.v1.PoseSample\x1a\".iphone_rerun.v1.PoseStreamSummary(\x01\x12L\n\tStreamImu\x12\x1a.iphone_rerun.v1.ImuSample\x1a!.iphone_rerun.v1.ImuStreamSummary(\x01\x12R\n\x0bStreamDepth\x12\x1c.iphone_rerun.v1.DepthSample\x1a#.iphone_rerun.v1.DepthStreamSummary(\x01\x12\x61\n\x10StreamConfidence\x12!.iphone_rerun.v1.ConfidenceSample\x1a(.iphone_rerun.v1.ConfidenceStreamSummary(\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'iphone_rerun.v1.service_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_COORDINATORSERVICE']._serialized_start=139
-  _globals['_COORDINATORSERVICE']._serialized_end=407
+  _globals['_COORDINATORSERVICE']._serialized_start=195
+  _globals['_COORDINATORSERVICE']._serialized_end=724
 # @@protoc_insertion_point(module_scope)

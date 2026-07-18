@@ -54,6 +54,13 @@ apply 1:1 to decoded video pixels. Autofocus jitters fx/fy by sub-pixel
 amounts every frame; the coordinator deduplicates Pinhole logging on
 whole-pixel-rounded values.
 
+## Depth millimeter rounding
+
+Float32 depth meters are multiplied by Float32 `1000`. The result rounds to
+the nearest integer with exact half-millimeter ties going to the even integer
+(IEEE nearest-even, Swift's native `.toNearestOrEven`). Rounded values outside
+`1...65535`, along with nonpositive and nonfinite inputs, encode as invalid zero.
+
 ## Association
 
 RGB, pose, and intrinsics from the **same `ARFrame`** share one

@@ -28,6 +28,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var capturedCount = 0
     private var encodedCount = 0
     private var generation: UInt64 = 0
+    private var depthEnabled = false
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -68,6 +69,27 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         }
     }
 
+    func setDepthEnabled(_ enabled: Bool) async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard self.depthEnabled != enabled else {
+                    continuation.resume()
+                    return
+                }
+                self.depthEnabled = enabled
+                guard let session = self.session else {
+                    continuation.resume()
+                    return
+                }
+                self.generation &+= 1
+                self.encoder?.invalidate()
+                self.encoder = nil
+                session.run(self.makeConfiguration())
+                continuation.resume()
+            }
+        }
+    }
+
     private func startLocked() throws {
         guard session == nil else { return }
         encoder?.invalidate()
@@ -78,11 +100,7 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
             throw ARKitSourceError.unsupported
         }
         generation &+= 1
-        let configuration = ARWorldTrackingConfiguration()
-        configuration.worldAlignment = .gravity
-        if let format = Self.selectedVideoFormat() {
-            configuration.videoFormat = format
-        }
+        let configuration = makeConfiguration()
         let session = ARSession()
         session.delegateQueue = queue
         session.delegate = self
@@ -94,6 +112,19 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         appLog.info(
             "arkit: started \(Int(resolution.width))x\(Int(resolution.height))@\(configuration.videoFormat.framesPerSecond) device=\(configuration.videoFormat.captureDeviceType.rawValue)"
         )
+    }
+
+    private func makeConfiguration() -> ARWorldTrackingConfiguration {
+        let configuration = ARWorldTrackingConfiguration()
+        configuration.worldAlignment = .gravity
+        if let format = Self.selectedVideoFormat() {
+            configuration.videoFormat = format
+        }
+        if depthEnabled,
+           ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            configuration.frameSemantics.insert(.sceneDepth)
+        }
+        return configuration
     }
 
     private func stopLocked() {
@@ -155,11 +186,13 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
 
         capturedCount += 1
         let camera = frame.camera
+        let depth = depthEnabled ? Self.extractDepth(from: frame.sceneDepth) : nil
         let metadata = ARKitFrameMetadata(
             transform: camera.transform,
             intrinsics: camera.intrinsics,
             width: UInt32(camera.imageResolution.width),
-            height: UInt32(camera.imageResolution.height)
+            height: UInt32(camera.imageResolution.height),
+            depth: depth
         )
         encoder.encode(
             imageBuffer: pixelBuffer,
@@ -181,6 +214,46 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         if capturedCount % 150 == 0 {
             callbacks.withLock { $0.counters }?(capturedCount)
         }
+    }
+
+    private static func extractDepth(from sceneDepth: ARDepthData?) -> ArkitDepthFrame? {
+        guard let sceneDepth else { return nil }
+        let depthMap = sceneDepth.depthMap
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        guard CVPixelBufferGetPixelFormatType(depthMap) == kCVPixelFormatType_DepthFloat32,
+              let base = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+        let width = CVPixelBufferGetWidth(depthMap)
+        let height = CVPixelBufferGetHeight(depthMap)
+        let sourceStride = CVPixelBufferGetBytesPerRow(depthMap) / MemoryLayout<Float>.size
+        let floats = base.assumingMemoryBound(to: Float.self)
+        let values = UnsafeBufferPointer(start: floats, count: sourceStride * height)
+        let converted = DepthConversion.uint16MillimetersLE(
+            values: values,
+            width: width,
+            height: height,
+            sourceRowStride: sourceStride
+        )
+        let confidence = sceneDepth.confidenceMap.flatMap { map -> Data? in
+            CVPixelBufferLockBaseAddress(map, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+            guard CVPixelBufferGetWidth(map) == width,
+                  CVPixelBufferGetHeight(map) == height,
+                  let base = CVPixelBufferGetBaseAddress(map) else { return nil }
+            let rowStride = CVPixelBufferGetBytesPerRow(map)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            var packed = Data(capacity: width * height)
+            for row in 0..<height {
+                packed.append(bytes.advanced(by: row * rowStride), count: width)
+            }
+            return packed
+        }
+        return ArkitDepthFrame(
+            width: UInt32(width),
+            height: UInt32(height),
+            depthMillimetersLE: converted.data,
+            confidence: confidence
+        )
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {

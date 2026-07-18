@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import TypeAlias
 
-from iphone_rerun.samples import AssociatedFrame, PoseSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import (
+    AssociatedFrame,
+    ConfidenceSampleEvent,
+    DepthSampleEvent,
+    PoseSampleEvent,
+    VideoSampleEvent,
+)
 
 AssociationKey: TypeAlias = tuple[str, int, int]
 
@@ -44,11 +50,15 @@ class FrameAssociator:
         self._poses: OrderedDict[AssociationKey, PoseSampleEvent] = OrderedDict()
         self._seen_videos: OrderedDict[AssociationKey, None] = OrderedDict()
         self._seen_poses: OrderedDict[AssociationKey, None] = OrderedDict()
+        self._depths: OrderedDict[AssociationKey, DepthSampleEvent] = OrderedDict()
+        self._confidences: OrderedDict[AssociationKey, ConfidenceSampleEvent] = OrderedDict()
+        self._associated: OrderedDict[AssociationKey, AssociatedFrame] = OrderedDict()
         self.matched_count: int = 0
         self.evicted_video_count: int = 0
         self.evicted_pose_count: int = 0
         self.duplicate_video_count: int = 0
         self.duplicate_pose_count: int = 0
+        self.orphan_confidence_count: int = 0
         self.last_match: AssociatedFrame | None = None
 
     @property
@@ -90,12 +100,86 @@ class FrameAssociator:
             self._remember(self._seen_poses, key)
             video: VideoSampleEvent | None = self._videos.pop(key, None)
             if video is not None:
-                self._record_match(video, pose)
+                self._record_match(video, pose, key)
+                return
+            existing: AssociatedFrame | None = self._associated.get(key)
+            if existing is not None:
+                self._record_associated(
+                    key,
+                    AssociatedFrame(
+                        existing.video,
+                        pose,
+                        existing.depth,
+                        existing.confidence,
+                    ),
+                )
                 return
             self._poses[key] = pose
+            depth: DepthSampleEvent | None = self._depths.pop(key, None)
+            if depth is not None:
+                confidence: ConfidenceSampleEvent | None = self._matching_confidence(
+                    key, depth
+                )
+                self._record_associated(key, AssociatedFrame(None, pose, depth, confidence))
             if len(self._poses) > self._max_pending:
                 self._poses.popitem(last=False)
                 self.evicted_pose_count += 1
+
+    def add_depth(self, depth: DepthSampleEvent) -> AssociatedFrame | None:
+        """Associate depth with an exact-key pose without waiting for RGB."""
+        key: AssociationKey = self._key(depth)
+        with self._lock:
+            existing: AssociatedFrame | None = self._associated.get(key)
+            pose: PoseSampleEvent | None = self._poses.get(key)
+            confidence: ConfidenceSampleEvent | None = self._matching_confidence(
+                key, depth
+            )
+            if existing is not None or pose is not None or confidence is not None:
+                associated: AssociatedFrame = AssociatedFrame(
+                    existing.video if existing is not None else None,
+                    existing.pose if existing is not None else pose,
+                    depth,
+                    confidence,
+                )
+                self._record_associated(key, associated)
+                return associated
+            self._depths[key] = depth
+            if len(self._depths) > self._max_pending:
+                self._depths.popitem(last=False)
+            return None
+
+    def add_confidence(self, confidence: ConfidenceSampleEvent) -> AssociatedFrame | None:
+        """Attach confidence only to depth with the same node, epoch, and capture."""
+        key: AssociationKey = self._key(confidence)
+        with self._lock:
+            associated: AssociatedFrame | None = self._associated.get(key)
+            if associated is not None and associated.depth is not None:
+                if not self._same_dimensions(associated.depth, confidence):
+                    self.orphan_confidence_count += 1
+                    return None
+                updated: AssociatedFrame = AssociatedFrame(
+                    associated.video,
+                    associated.pose,
+                    associated.depth,
+                    confidence,
+                )
+                self._record_associated(key, updated)
+                return updated
+            depth: DepthSampleEvent | None = self._depths.pop(key, None)
+            if depth is not None:
+                if not self._same_dimensions(depth, confidence):
+                    self.orphan_confidence_count += 1
+                    return None
+                updated: AssociatedFrame = AssociatedFrame(
+                    None, None, depth, confidence
+                )
+                self._record_associated(key, updated)
+                return updated
+            self._confidences[key] = confidence
+            if len(self._confidences) > self._max_pending:
+                self._confidences.popitem(last=False)
+                self.orphan_confidence_count += 1
+            return None
 
     def snapshot(self) -> AssociationStats:
         """Return one internally consistent accounting snapshot."""
@@ -108,10 +192,57 @@ class FrameAssociator:
                 pose_evictions=self.evicted_pose_count,
             )
 
-    def _record_match(self, video: VideoSampleEvent, pose: PoseSampleEvent) -> None:
+    def _record_match(
+        self,
+        video: VideoSampleEvent,
+        pose: PoseSampleEvent,
+        key: AssociationKey | None = None,
+    ) -> None:
         """Record one exact-key match while holding the accounting lock."""
         self.matched_count += 1
-        self.last_match = AssociatedFrame(video=video, pose=pose)
+        match_key: AssociationKey = self._key(video) if key is None else key
+        existing: AssociatedFrame | None = self._associated.get(match_key)
+        depth: DepthSampleEvent | None = self._depths.pop(match_key, None)
+        if depth is None and existing is not None:
+            depth = existing.depth
+        confidence: ConfidenceSampleEvent | None = (
+            self._matching_confidence(match_key, depth) if depth is not None else None
+        )
+        if confidence is None and existing is not None:
+            confidence = existing.confidence
+        self._record_associated(
+            match_key,
+            AssociatedFrame(video, pose, depth, confidence),
+        )
+
+    def _record_associated(self, key: AssociationKey, frame: AssociatedFrame) -> None:
+        """Remember the latest exact-key multimodal association."""
+        self._associated[key] = frame
+        self.last_match = frame
+        if len(self._associated) > self._max_pending * 2:
+            self._associated.popitem(last=False)
+
+    def _matching_confidence(
+        self,
+        key: AssociationKey,
+        depth: DepthSampleEvent,
+    ) -> ConfidenceSampleEvent | None:
+        """Pop matching confidence, counting a dimension mismatch as orphaned."""
+        confidence: ConfidenceSampleEvent | None = self._confidences.pop(key, None)
+        if confidence is None:
+            return None
+        if self._same_dimensions(depth, confidence):
+            return confidence
+        self.orphan_confidence_count += 1
+        return None
+
+    @staticmethod
+    def _same_dimensions(
+        depth: DepthSampleEvent,
+        confidence: ConfidenceSampleEvent,
+    ) -> bool:
+        """Return whether depth and confidence describe the same pixel grid."""
+        return depth.width == confidence.width and depth.height == confidence.height
 
     def _remember(
         self,
@@ -124,6 +255,8 @@ class FrameAssociator:
             seen.popitem(last=False)
 
     @staticmethod
-    def _key(sample: VideoSampleEvent | PoseSampleEvent) -> AssociationKey:
+    def _key(
+        sample: VideoSampleEvent | PoseSampleEvent | DepthSampleEvent | ConfidenceSampleEvent,
+    ) -> AssociationKey:
         """Return the protocol's exclusive cross-stream association key."""
         return (sample.node_id, sample.stream_epoch, sample.capture_id)

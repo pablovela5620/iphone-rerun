@@ -117,7 +117,7 @@ flowchart LR
   SEG --> SEAL["seal at ~30 s / 256 MiB:<br/>fsync · magic check · SHA-256"]
   SEAL --> UP["TransferAgent: resume from<br/>durable offset, yields to live"]
   UP --> VER["coordinator verifies size,<br/>SHA-256, MCAP structure"]
-  VER --> OK["accepted/&lt;recording_id&gt;/"]
+  VER --> OK["accepted recording store"]
   OK --> REP["pixi run replay"]
   REP --> RRD["derived .rrd"]
   REP --> RECON["reconciliation.json:<br/>authoritative vs live"]

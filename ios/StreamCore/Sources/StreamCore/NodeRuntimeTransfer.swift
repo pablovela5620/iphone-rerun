@@ -7,23 +7,43 @@ extension NodeRuntime {
     func startTransfer(client: GRPCClient<Transport>) {
         let previous = transferTask
         previous?.cancel()
-        guard let recorder else { return }
+        let recorder = recorder
         transferTask = Task {
             _ = await previous?.result
-            try? await self.transfer(recorder: recorder, client: client)
+            for attempt in 0..<5 {
+                do {
+                    try await self.transfer(recorder: recorder, client: client)
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.metrics.withLock { $0.lastError = String(describing: error) }
+                    guard attempt < 4 else { return }
+                    do {
+                        try await Task.sleep(for: .seconds(min(1 << attempt, 8)))
+                    } catch {
+                        return
+                    }
+                }
+            }
         }
     }
 
-    func transfer(recorder: RecorderActor, client: GRPCClient<Transport>) async throws {
-        let currentManifest = await recorder.currentManifest()
-        let currentDirectory = await recorder.directory
-        var recordings: [(RecordingManifest, URL)] = [(currentManifest, currentDirectory)]
+    func transfer(recorder: RecorderActor?, client: GRPCClient<Transport>) async throws {
+        try Task.checkCancellation()
+        var recordings: [(RecordingManifest, URL)] = []
+        var currentDirectory: URL?
+        if let recorder {
+            let directory = await recorder.directory
+            recordings.append((await recorder.currentManifest(), directory))
+            currentDirectory = directory
+        }
         if let root = recordingStorageRoot,
            let directories = try? FileManager.default.contentsOfDirectory(
                at: root, includingPropertiesForKeys: [.isDirectoryKey]
            ) {
             for directory in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-            where directory.standardizedFileURL != currentDirectory.standardizedFileURL {
+            where currentDirectory == nil
+                || directory.standardizedFileURL != currentDirectory?.standardizedFileURL {
                 let manifestURL = directory.appendingPathComponent("manifest.json")
                 guard let data = try? Data(contentsOf: manifestURL),
                       let manifest = try? JSONDecoder().decode(RecordingManifest.self, from: data)
@@ -34,10 +54,12 @@ extension NodeRuntime {
         var firstError: (any Error)?
         for (manifest, recordingDirectory) in recordings {
             do {
+                try Task.checkCancellation()
                 try await synchronize(
                     manifest: manifest, recordingDirectory: recordingDirectory, client: client
                 )
             } catch {
+                guard !Task.isCancelled else { throw CancellationError() }
                 if firstError == nil { firstError = error }
             }
         }

@@ -562,9 +562,8 @@ public actor NodeRuntime<Transport: ClientTransport> {
                 )
                 return
             }
-            // The welcome-time transfer kick is a no-op on a fresh launch
-            // (no recorder yet), so segments pending from a previous run
-            // start uploading here, once the resumed recorder exists.
+            // Include a freshly created or resumed recorder in the transfer
+            // after the welcome-time storage scan.
             if !hadRecorder, recorder != nil { startTransfer(client: client) }
             if !streaming {
                 let captureAlreadyActive = captureState.withLock { $0.active }

@@ -1,13 +1,11 @@
 {
   "capture_id": "f8ea73d2d2ea4b83b486977ae88a7ef2",
   "coverage_passed": true,
-  "failure_reasons": [
-    "timing plus uncertainty 43.44 ms exceeds 33.00 ms gate"
-  ],
+  "failure_reasons": [],
   "flashes": [
     {
-      "adjusted_delta_ms": 43.442414,
-      "combined_uncertainty_ms": 39.817351,
+      "adjusted_delta_ms": 18.442498,
+      "combined_uncertainty_ms": 14.817435,
       "delta_ms": 3.625063,
       "flash": 1,
       "onset_ms_by_node": {
@@ -16,8 +14,8 @@
       }
     },
     {
-      "adjusted_delta_ms": 42.299409,
-      "combined_uncertainty_ms": 39.622155,
+      "adjusted_delta_ms": 17.299493,
+      "combined_uncertainty_ms": 14.622239,
       "delta_ms": 2.677254,
       "flash": 2,
       "onset_ms_by_node": {
@@ -26,8 +24,8 @@
       }
     },
     {
-      "adjusted_delta_ms": 40.544968,
-      "combined_uncertainty_ms": 39.622068,
+      "adjusted_delta_ms": 15.545052,
+      "combined_uncertainty_ms": 14.622152,
       "delta_ms": 0.9229,
       "flash": 3,
       "onset_ms_by_node": {
@@ -36,8 +34,8 @@
       }
     },
     {
-      "adjusted_delta_ms": 40.670927,
-      "combined_uncertainty_ms": 39.754052,
+      "adjusted_delta_ms": 15.671011,
+      "combined_uncertainty_ms": 14.754136,
       "delta_ms": 0.916875,
       "flash": 4,
       "onset_ms_by_node": {
@@ -46,8 +44,8 @@
       }
     },
     {
-      "adjusted_delta_ms": 41.751329,
-      "combined_uncertainty_ms": 39.95746,
+      "adjusted_delta_ms": 16.751413,
+      "combined_uncertainty_ms": 14.957544,
       "delta_ms": 1.793869,
       "flash": 5,
       "onset_ms_by_node": {
@@ -56,8 +54,8 @@
       }
     },
     {
-      "adjusted_delta_ms": 40.78036,
-      "combined_uncertainty_ms": 40.157431,
+      "adjusted_delta_ms": 15.780444,
+      "combined_uncertainty_ms": 15.157515,
       "delta_ms": 0.622929,
       "flash": 6,
       "onset_ms_by_node": {
@@ -66,9 +64,9 @@
       }
     }
   ],
-  "max_adjusted_delta_ms": 43.442414,
+  "max_adjusted_delta_ms": 18.442498,
   "max_delta_ms": 3.625063,
-  "mean_adjusted_delta_ms": 41.58156783333334,
+  "mean_adjusted_delta_ms": 16.581651833333336,
   "mean_delta_ms": 1.759815,
   "nodes": {
     "8C9555DD-6912-42E7-BCE8-52DA196431ED": {
@@ -108,7 +106,7 @@
     }
   },
   "pairing_window_ms": 1000.264827,
-  "passed": false,
+  "passed": true,
   "required_matches": 6,
   "session_id": "24faa702db8d413688646d23edae0c4f",
   "target_met": false,

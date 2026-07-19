@@ -1,0 +1,8 @@
+✨ Pixi task (soak): python scripts/soak.py --cycles 2
+soak: 2 cycles on E9766329-FF80-5DA2-84E6-DF305155E0C5, waiting for initial stream
+soak: baseline streaming, node=8C9555DD-6912-42E7-BCE8-52DA196431ED, epoch=291
+soak: cycle 1/2 [coordinator-restart]
+soak: recovered in 14.2s (session=5dd0e7e9e99e40e49f3d3269c1681a22 epoch=292 samples=118)
+soak: cycle 2/2 [app-relaunch]
+soak: recovered in 7.5s (session=5dd0e7e9e99e40e49f3d3269c1681a22 epoch=293 samples=71)
+soak: PASS

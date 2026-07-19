@@ -362,6 +362,7 @@ class VideoLogger:
         )
         with self._lock:
             self._set_time(sample)
+            self._blueprints.send(sample.node_id, CameraMode.ARKIT, has_depth=True)
             if pose is not None:
                 self._arkit.ensure_lowres_pinhole(sample, pose)
             self._log_depth_image(sample, entity_path)

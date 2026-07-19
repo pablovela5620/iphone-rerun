@@ -3,7 +3,6 @@
 import concurrent.futures
 from _thread import LockType, RLock as RLockType
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Lock
@@ -29,12 +28,13 @@ from iphone_rerun.apriltag.solve import (
 from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.board import AprilTagBoardSpec, TagFamily, TagRotationDeg
 from iphone_rerun.camera_geometry import quaternion_rotation_matrix
-from iphone_rerun.samples import ArkitPoseEvent, CalibrationEvent, DepthSampleEvent, VideoSampleEvent
+from iphone_rerun.samples import ArkitPoseEvent, CalibrationEvent, VideoSampleEvent
 from iphone_rerun.streams import CameraMode
 
 Mat4: TypeAlias = ndarray
 ALIGNMENT_SCHEMA_VERSION: Final[str] = "iphone-rerun-alignment:v1"
-DEPTH_PROBE_MAX_AGE_NS: Final[int] = 250_000_000
+FLAT_VIEW_HINT_REJECTIONS: Final[int] = 30
+"""Solve-gate rejection count that triggers the one-time repositioning hint."""
 RUB_T_RDF: Final[Mat4] = np.diag(np.asarray([1.0, -1.0, -1.0, 1.0], dtype=np.float64))
 
 
@@ -230,7 +230,6 @@ class AlignmentCoordinator:
     _capture_id: str | None = None
     _board: AprilTagBoardSpec = field(init=False)
     _poses_by_node: dict[str, deque[ArkitPoseEvent]] = field(default_factory=dict)
-    _depth_by_node: dict[str, DepthSampleEvent] = field(default_factory=dict)
     _calibrations: dict[tuple[str, int, str], CalibrationEvent] = field(default_factory=dict)
     _states: dict[tuple[str, str], _NodeAlignmentState] = field(default_factory=dict)
     _executor: concurrent.futures.ThreadPoolExecutor = field(init=False)
@@ -275,7 +274,6 @@ class AlignmentCoordinator:
             with self._lock:
                 self._capture_id = capture_id
                 self._poses_by_node.clear()
-                self._depth_by_node.clear()
                 self._calibrations.clear()
                 self._states.clear()
                 self._taps.clear()
@@ -293,11 +291,6 @@ class AlignmentCoordinator:
         with self._lock:
             poses: deque[ArkitPoseEvent] = self._poses_by_node.setdefault(pose.node_id, deque(maxlen=240))
             poses.append(pose)
-
-    def observe_depth(self, event: DepthSampleEvent) -> None:
-        """Retain only the latest depth event reference for one node."""
-        with self._lock:
-            self._depth_by_node[event.node_id] = event
 
     def observe_calibration(self, calibration: CalibrationEvent) -> None:
         """Retain one exact epoch-and-stream camera calibration."""
@@ -345,6 +338,24 @@ class AlignmentCoordinator:
         self.wait_idle()
         self.persist()
         self._executor.shutdown(wait=True, cancel_futures=False)
+
+    def _maybe_hint_flat_view(
+        self, node_id: str, lens: str, snapshot: PoseConvergenceSnapshot
+    ) -> None:
+        """Print one repositioning hint when solves keep failing without progress.
+
+        A stream of gate rejections with few accepted solves means the board is
+        viewed too flat (mirror-ambiguous) or too poorly to trust; no amount of
+        waiting fixes physics, only the operator can.
+        """
+        rejections: int = snapshot.rejected_counts.get("solve_or_reprojection_gate", 0)
+        if rejections != FLAT_VIEW_HINT_REJECTIONS or snapshot.accepted_count >= self.config.min_solves:
+            return
+        print(
+            f"alignment: {node_id} {lens} keeps seeing the board too flat to solve"
+            " a trustworthy pose — angle the phone (or board) ~15 degrees.",
+            flush=True,
+        )
 
     def reject(self, node_id: str, lens: str, mode: CameraMode | str, reason: str) -> PoseConvergenceSnapshot:
         """Record one stable rejection reason for a node before freeze."""
@@ -506,28 +517,15 @@ class AlignmentCoordinator:
                     self._board = replace(self._board, tag_rotation_deg=rotation)
                     self._rotation_resolved = True
                     board = self._board
-        with self._lock:
-            previous_solve: BoardPoseSolve | None = self._state(
-                frame.node_id, lens, mode
-            ).last_solve
-            depth: DepthSampleEvent | None = self._depth_by_node.get(frame.node_id)
-        depth_probe: Callable[[Mat4], float | None] | None = None
-        if (
-            mode == CameraMode.ARKIT
-            and depth is not None
-            and abs(depth.source_timestamp_ns - frame.source_timestamp_ns) <= DEPTH_PROBE_MAX_AGE_NS
-        ):
-            depth_probe = self._make_depth_probe(detections, board, frame, depth)
         solve: BoardPoseSolve | None = solve_board_pose(
             detections,
             board,
             intrinsics,
             max_reproj_rmse_px=self.config.max_reproj_rmse_px,
-            prior_cam_T_board=None if previous_solve is None else previous_solve.cam_T_board,
-            depth_probe=depth_probe,
         )
         if solve is None:
-            self.reject(frame.node_id, lens, mode, "solve_or_reprojection_gate")
+            snapshot = self.reject(frame.node_id, lens, mode, "solve_or_reprojection_gate")
+            self._maybe_hint_flat_view(frame.node_id, lens, snapshot)
             return
         cam_T_rig: Mat4 | None = None
         if mode == CameraMode.DUAL:
@@ -563,52 +561,6 @@ class AlignmentCoordinator:
                         solve=solve,
                     )
                 )
-
-    def _make_depth_probe(
-        self,
-        detections: CameraDetections,
-        board: AprilTagBoardSpec,
-        frame: DecodedVideoFrame,
-        depth: DepthSampleEvent,
-    ) -> Callable[[Mat4], float | None]:
-        """Build a registered-depth residual scorer for detected board corners."""
-        frame_height: int
-        frame_width: int
-        frame_height, frame_width = frame.gray_hw.shape
-        depth_intrinsics_scale_xy: ndarray = np.asarray(
-            [depth.width / frame_width, depth.height / frame_height], dtype=np.float64
-        )
-        depth_pixels_xy: ndarray = np.rint(
-            detections.corners_px.reshape(-1, 2) * depth_intrinsics_scale_xy
-        ).astype(np.int64)
-        object_points_m: ndarray = np.vstack(
-            [board.tag_corners_board(tag_id) for tag_id in detections.tag_ids]
-        )
-
-        def probe(candidate_cam_T_board: Mat4) -> float | None:
-            depth_bytes_hw: ndarray = np.frombuffer(depth.data, dtype=np.uint8).reshape(
-                depth.height, depth.row_stride_bytes
-            )
-            depth_hw: ndarray = depth_bytes_hw[:, : depth.width * 2].view("<u2")
-            predicted_points_camera_m: ndarray = (
-                np.asarray(candidate_cam_T_board[:3, :3], dtype=np.float64)
-                @ object_points_m.T
-                + np.asarray(candidate_cam_T_board[:3, 3], dtype=np.float64).reshape(3, 1)
-            )
-            residuals_m: list[float] = []
-            for index, (depth_x, depth_y) in enumerate(depth_pixels_xy):
-                if not (0 <= depth_x < depth.width and 0 <= depth_y < depth.height):
-                    continue
-                measured_value: int = int(depth_hw[depth_y, depth_x])
-                if measured_value == 0 or measured_value == depth.invalid_value:
-                    continue
-                measured_m: float = measured_value * depth.unit_scale
-                residuals_m.append(abs(float(predicted_points_camera_m[2, index]) - measured_m))
-            if len(residuals_m) < 8:
-                return None
-            return float(np.median(np.asarray(residuals_m, dtype=np.float64)))
-
-        return probe
 
     def _frame_intrinsics(self, frame: DecodedVideoFrame, mode: CameraMode | str) -> Intrinsics | None:
         """Return RDF intrinsics scaled to the decoded frame resolution."""

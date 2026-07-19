@@ -435,9 +435,6 @@ class CoordinatorRuntime:
 
     def _on_depth(self, event: DepthSampleEvent) -> None:
         """Admit accepted depth to the disposable live-logging queue."""
-        alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
-        if alignment is not None:
-            alignment.observe_depth(event)
         self._admit_logging(event)
 
     def _on_confidence(self, event: ConfidenceSampleEvent) -> None:

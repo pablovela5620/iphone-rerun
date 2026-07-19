@@ -295,28 +295,6 @@ def test_arkit_depth_and_confidence_log_once_on_posed_paths(pose_first: bool) ->
     assert logger.confidence_calls == [True]
 
 
-def test_depth_admission_updates_alignment_before_queueing() -> None:
-    """The alignment cache sees the same depth event admitted for logging."""
-    observed_depths: list[DepthSampleEvent] = []
-
-    class RecordingDepthAlignment(AlignmentCoordinator):
-        def __init__(self) -> None:
-            pass
-
-        def observe_depth(self, event: DepthSampleEvent) -> None:
-            observed_depths.append(event)
-
-    runtime: CoordinatorRuntime = make_runtime(alignment=RecordingDepthAlignment())
-    _pose, depth, _confidence = multimodal_events()
-
-    runtime._on_depth(depth)
-
-    envelope: LoggingEnvelope | None = runtime._logging_queue.get(timeout=0.0)
-    assert observed_depths == [depth]
-    assert envelope is not None
-    assert envelope.event is depth
-
-
 def test_orphaned_confidence_is_counted_and_never_logged() -> None:
     """Confidence needs exact, same-sized depth before reaching Rerun."""
     logger: RecordingLogger = RecordingLogger()

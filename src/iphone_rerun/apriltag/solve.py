@@ -85,11 +85,11 @@ class PoseConvergence:
 
     min_solves: int = 10
     """Accepted candidate count required before freezing."""
-    window_size: int = 10
+    window_size: int = 14
     """Maximum and required convergence-window length."""
-    max_translation_spread_m: float = 0.005
+    max_translation_spread_m: float = 0.02
     """Largest allowed pairwise translation spread at freeze."""
-    max_rotation_spread_deg: float = 0.5
+    max_rotation_spread_deg: float = 1.5
     """Largest allowed pairwise rotation spread at freeze."""
     _poses: deque[Mat4] = field(init=False)
     """Bounded candidate poses."""
@@ -139,16 +139,36 @@ class PoseConvergence:
         self._weights.append(weight)
         self._rmses_px.append(reproj_rmse_px)
         self._accepted_count += 1
-        current_pose: Mat4 = fuse_poses(list(self._poses), list(self._weights))
-        spread: PoseSpread = self._spread()
-        if (
-            self._accepted_count >= self.min_solves
-            and len(self._poses) == self.window_size
-            and spread.translation_m <= self.max_translation_spread_m
-            and spread.rotation_deg <= self.max_rotation_spread_deg
-        ):
-            self._frozen_pose = current_pose.copy()
+        if self._accepted_count >= self.min_solves and len(self._poses) == self.window_size:
+            # Freeze on the consensus cluster rather than the whole window:
+            # residual mirror flips and badly-conditioned near-frontal solves
+            # land far from the median and would hold max-pairwise spread above
+            # any usable gate forever.
+            consensus: list[int] = self._consensus_indices()
+            if len(consensus) >= self.min_solves:
+                poses: list[Mat4] = list(self._poses)
+                weights: list[float] = list(self._weights)
+                self._frozen_pose = fuse_poses(
+                    [poses[index] for index in consensus],
+                    [weights[index] for index in consensus],
+                )
         return self.snapshot()
+
+    def _consensus_indices(self) -> list[int]:
+        """Return window indices within the spread gates of the median pose."""
+        poses: list[Mat4] = list(self._poses)
+        translations: Float[ndarray, "n 3"] = np.stack([pose[:3, 3] for pose in poses])
+        median_translation: Float[ndarray, "3"] = np.median(translations, axis=0)
+        anchor_index: int = int(
+            np.argmin(np.linalg.norm(translations - median_translation, axis=1))
+        )
+        anchor_rotation: Float[ndarray, "3 3"] = poses[anchor_index][:3, :3]
+        return [
+            index
+            for index, pose in enumerate(poses)
+            if float(np.linalg.norm(pose[:3, 3] - median_translation)) <= self.max_translation_spread_m
+            and rotation_error_deg(pose[:3, :3], anchor_rotation) <= self.max_rotation_spread_deg
+        ]
 
     def reject(self, reason: str) -> PoseConvergenceSnapshot:
         """Count one rejected candidate before freeze."""

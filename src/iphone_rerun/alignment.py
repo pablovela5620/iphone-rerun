@@ -45,9 +45,9 @@ class AlignmentConfig:
     scale: float = 1.6
     tag_rotation_deg: TagRotationDeg | None = None
     min_solves: int = 10
-    window_size: int = 10
-    max_translation_spread_m: float = 0.005
-    max_rotation_spread_deg: float = 0.5
+    window_size: int = 14
+    max_translation_spread_m: float = 0.02
+    max_rotation_spread_deg: float = 1.5
     max_reproj_rmse_px: float = 3.0
     pose_pair_tolerance_ms: float = 50.0
     sample_hz: float = 2.0

@@ -311,3 +311,34 @@ def test_near_frontal_ambiguous_pose_is_rejected_oblique_accepted() -> None:
     assert rotation_error_deg(
         disambiguated.cam_T_board[:3, :3], frontal_cam_T_board[:3, :3]
     ) < 5.0
+
+
+def test_pose_convergence_freezes_on_consensus_despite_mirror_outliers() -> None:
+    """A minority of mirror-flip poses inside the window cannot block freezing."""
+    convergence: PoseConvergence = PoseConvergence(
+        min_solves=4,
+        window_size=6,
+        max_translation_spread_m=0.02,
+        max_rotation_spread_deg=1.5,
+    )
+    consensus_pose = lambda offset_m: _transform(  # noqa: E731
+        _rotz(np.deg2rad(0.05)), (1.0 + offset_m, 2.0, 3.0)
+    )
+    flipped: np.ndarray = _transform(_rotx(np.deg2rad(30.0)), (1.4, 2.2, 2.5))
+
+    snapshot: PoseConvergenceSnapshot | None = None
+    sequence: list[np.ndarray] = [
+        consensus_pose(-0.002),
+        flipped,
+        consensus_pose(0.001),
+        consensus_pose(0.002),
+        flipped,
+        consensus_pose(-0.001),
+    ]
+    for candidate in sequence:
+        snapshot = convergence.add(candidate, n_tags=10, reproj_rmse_px=0.3)
+
+    assert snapshot is not None
+    assert snapshot.state == "frozen"
+    # The frozen pose fuses only the consensus cluster, not the flips.
+    assert np.linalg.norm(snapshot.pose[:3, 3] - np.asarray([1.0, 2.0, 3.0])) < 0.01  # type: ignore[index]

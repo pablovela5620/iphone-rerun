@@ -105,17 +105,45 @@ class CalibrationStatus:
 
 @serde.serde
 @dataclass(frozen=True, slots=True)
-class CoordinatorStatus:
-    """Complete schema-version-seven coordinator status-file document."""
+class SyncStatus:
+    """Coordinator mapping of one node's source clock."""
 
-    schema_version: int
-    """Version of the status-file schema."""
+    offset_ns: int = 0
+    """Nanoseconds added to node source time to obtain coordinator time."""
+    uncertainty_ns: int = 0
+    """Estimated mapping uncertainty in nanoseconds."""
+    drift_ppm: float = 0.0
+    """Estimated additive-offset drift in parts per million."""
+    rtt_min_ms: float = 0.0
+    """Minimum observed network round-trip time in milliseconds."""
+    synchronized: bool = False
+    """Whether a valid time-sync exchange has completed."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class CaptureStatus:
+    """Coordinator-owned session capture boundary."""
+
+    active: bool
+    """Whether the session capture is currently active."""
+    started_at: float | None
+    """Unix timestamp at capture start, or None while inactive."""
+    capture_id: str
+    """Coordinator-generated identifier for this or the latest capture."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class NodeStatus:
+    """Complete schema-eight status entry for one persistent node."""
+
     state: str
-    """Coordinator-derived lifecycle state."""
-    session_id: str
-    """Coordinator process session identifier."""
-    node_id: str
-    """Stable sensor-node identifier."""
+    """Coordinator-derived lifecycle state for this node."""
+    model: str
+    """Device model reported during handshake."""
+    camera: str
+    """Capture source reported during handshake."""
     stream_epoch: int
     """Most recent stream epoch."""
     last_sequence: int
@@ -142,16 +170,10 @@ class CoordinatorStatus:
     """Rolling maximum receive-to-viewer handoff latency in milliseconds."""
     last_error: str
     """Latest node or protocol error."""
-    auto_start: bool
-    """Whether handshake-triggered capture is enabled."""
-    viewer_recording_id: str
-    """Rerun recording identifier receiving the current capture."""
-    written_at: float
-    """Unix time at which the status snapshot was written."""
     streams: dict[str, StreamStatus]
     """Per-logical-stream receive and sequence health."""
     capabilities: dict[str, CapabilityStatus]
-    """Capabilities advertised by the connected node."""
+    """Capabilities advertised by the node."""
     applied_configuration: dict[str, AppliedStreamStatus]
     """Latest full configuration applied by the node."""
     thermal_state: ThermalStatus
@@ -160,6 +182,8 @@ class CoordinatorStatus:
     """Battery fraction, or negative one when unavailable."""
     recording: RecordingStatus
     """Latest node-owned device-local recording state."""
+    sync: SyncStatus
+    """Latest node-source to coordinator clock mapping."""
     association_matches: int = 0
     """Exact ARKit video/pose capture-key matches."""
     association_video_orphans: int = 0
@@ -174,3 +198,26 @@ class CoordinatorStatus:
     """Disposable live-logging events dropped by the bounded worker queue."""
     calibrations: dict[str, CalibrationStatus] = field(default_factory=dict)
     """Latest camera calibrations keyed by video stream id."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class CoordinatorStatus:
+    """Complete schema-version-eight coordinator status-file document."""
+
+    schema_version: int
+    """Version of the status-file schema."""
+    state: str
+    """Coordinator aggregate: waiting, capturing, or idle."""
+    session_id: str
+    """Coordinator process session identifier."""
+    capture: CaptureStatus
+    """Coordinator-owned capture boundary."""
+    auto_start: bool
+    """Whether handshake-triggered capture is enabled."""
+    viewer_recording_id: str
+    """Rerun recording identifier receiving the current capture."""
+    written_at: float
+    """Unix time at which the status snapshot was written."""
+    nodes: dict[str, NodeStatus]
+    """Persistent per-node status entries keyed by stable node identifier."""

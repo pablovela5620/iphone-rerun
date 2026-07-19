@@ -11,6 +11,7 @@ import grpc
 import pytest
 from mcap_protobuf.writer import Writer
 
+from iphone_rerun.node_health import NodeHealth
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.transfer_server import (
     SegmentCheckpoint,
@@ -289,7 +290,7 @@ async def test_verified_segment_cannot_be_overwritten_by_changed_tuple(tmp_path:
 
 @pytest.mark.anyio
 async def test_verified_lookup_requires_matching_node(tmp_path: Path) -> None:
-    """A second node cannot claim another node's verified tuple."""
+    """A second node is rejected from another node's recording id."""
     payload: bytes = _segment(tmp_path / "source.mcap")
     digest: str = hashlib.sha256(payload).hexdigest()
     service: TransferServicer = TransferServicer(tmp_path / "store")
@@ -307,9 +308,90 @@ async def test_verified_lookup_requires_matching_node(tmp_path: Path) -> None:
         )],
     )
 
-    plan = await service.ReportInventory(inventory, object())
+    with pytest.raises(RuntimeError, match="owned by node 'phone-a'"):
+        await service.ReportInventory(inventory, object())
 
-    assert not plan.segments[0].verified
+
+@pytest.mark.anyio
+async def test_first_inventory_owns_recording_and_collision_surfaces_error(
+    tmp_path: Path,
+) -> None:
+    """Ownership is durable from inventory time and collisions call on_error."""
+    errors: list[tuple[str, str]] = []
+    service: TransferServicer = TransferServicer(
+        tmp_path / "store",
+        on_error=lambda node_id, message: errors.append((node_id, message)),
+    )
+    first = transfer_pb2.TransferInventory(node_id="phone-a", recording_id="shared")
+    second = transfer_pb2.TransferInventory(node_id="phone-b", recording_id="shared")
+
+    await service.ReportInventory(first, object())
+    with pytest.raises(RuntimeError, match="owned by node 'phone-a'"):
+        await service.ReportInventory(second, object())
+
+    assert service._load_registry().recording_owners == {"shared": "phone-a"}
+    assert errors and errors[0][0] == "phone-b"
+
+
+@pytest.mark.anyio
+async def test_cross_node_recording_collision_is_a_loud_grpc_error(
+    tmp_path: Path,
+) -> None:
+    """The network boundary returns ALREADY_EXISTS for owner collisions."""
+    service: TransferServicer = TransferServicer(tmp_path / "store")
+    server: grpc.aio.Server = grpc.aio.server()
+    transfer_pb2_grpc.add_TransferServiceServicer_to_server(service, server)
+    port: int = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+    stub: transfer_pb2_grpc.TransferServiceStub = transfer_pb2_grpc.TransferServiceStub(
+        channel
+    )
+    try:
+        await stub.ReportInventory(
+            transfer_pb2.TransferInventory(node_id="phone-a", recording_id="shared")
+        )
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await stub.ReportInventory(
+                transfer_pb2.TransferInventory(
+                    node_id="phone-b",
+                    recording_id="shared",
+                )
+            )
+        assert raised.value.code() == grpc.StatusCode.ALREADY_EXISTS
+        assert "phone-a" in raised.value.details()
+    finally:
+        await channel.close()
+        await server.stop(grace=0.0)
+
+
+@pytest.mark.anyio
+async def test_cross_node_collision_reaches_node_health_last_error(
+    tmp_path: Path,
+) -> None:
+    """The coordinator status surface retains the rejected node's error."""
+    coordinator: CoordinatorServer = CoordinatorServer(
+        transfer_root=tmp_path / "store"
+    )
+    coordinator._health_by_node["phone-b"] = NodeHealth(
+        session_id=coordinator.session_id,
+        node_id="phone-b",
+    )
+    await coordinator.transfer.ReportInventory(
+        transfer_pb2.TransferInventory(node_id="phone-a", recording_id="shared"),
+        object(),
+    )
+
+    with pytest.raises(RuntimeError, match="owned by node 'phone-a'"):
+        await coordinator.transfer.ReportInventory(
+            transfer_pb2.TransferInventory(
+                node_id="phone-b",
+                recording_id="shared",
+            ),
+            object(),
+        )
+
+    assert "phone-a" in coordinator.health.nodes["phone-b"].last_error
 
 
 @pytest.mark.anyio

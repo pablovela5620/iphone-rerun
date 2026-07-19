@@ -4,16 +4,16 @@ import asyncio
 import math
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.node_health import StreamHealth
+from iphone_rerun.node_health import NodeHealth, StreamHealth
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
-from iphone_rerun.server import CoordinatorServer
+from iphone_rerun.server import CoordinatorServer, NodeConnection
 from iphone_rerun.samples import (
     MotionAttitudeEvent,
     CalibrationEvent,
@@ -56,6 +56,27 @@ from support import (
 )
 
 
+def _install_connection(
+    coordinator: CoordinatorServer,
+    queue: asyncio.Queue[control_pb2.CoordinatorMessage] | None = None,
+) -> NodeConnection:
+    """Install one direct-test connection and its camera metadata."""
+    connection: NodeConnection = NodeConnection(
+        token="connection",
+        queue=queue or asyncio.Queue(),
+        peer="peer",
+        hello=control_pb2.NodeHello(node_id="phone-1", camera="rear-dual"),
+        generation=1,
+    )
+    coordinator._connections["phone-1"] = connection
+    coordinator._health_by_node["phone-1"] = NodeHealth(
+        session_id=coordinator.session_id,
+        node_id="phone-1",
+        camera=CameraMode.DUAL,
+    )
+    return connection
+
+
 @pytest.mark.anyio
 async def test_control_handshake_returns_process_session_and_auto_start(
     coordinator: CoordinatorServer,
@@ -86,11 +107,11 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_6
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
-    assert coordinator.health.node_id == "phone-1"
-    assert coordinator.camera == "rear"
-    assert coordinator.health.recording.recording_id == "recording-1"
-    assert coordinator.health.recording.active is True
-    assert coordinator.health.recording.segment_index == 7
+    assert coordinator.health.nodes["phone-1"].node_id == "phone-1"
+    assert coordinator.camera_for("phone-1") == "rear"
+    assert coordinator.health.nodes["phone-1"].recording.recording_id == "recording-1"
+    assert coordinator.health.nodes["phone-1"].recording.active is True
+    assert coordinator.health.nodes["phone-1"].recording.segment_index == 7
 
 
 @pytest.mark.anyio
@@ -115,20 +136,21 @@ async def test_control_handshake_does_not_start_capture_by_default() -> None:
     try:
         welcome: control_pb2.CoordinatorMessage = await anext(responses)
         assert welcome.WhichOneof("msg") == "welcome"
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(anext(responses), timeout=0.05)
-        assert coordinator.health.state != "streaming"
+        response: control_pb2.CoordinatorMessage = await anext(responses)
+        assert response.WhichOneof("msg") == "time_ping"
+        assert coordinator.health.nodes["phone-1"].state != "streaming"
+        assert coordinator.health.capture.active is False
     finally:
         requests_finished.set()
         await responses.aclose()
 
 
 @pytest.mark.anyio
-async def test_start_capture_fires_capture_start_callback_once_per_command() -> None:
-    """Every explicit START invokes its capture-boundary callback exactly once."""
-    capture_starts: list[str] = []
-    def prepare_capture(camera: str) -> bool:
-        capture_starts.append(camera)
+async def test_start_capture_callback_runs_once_for_an_idempotent_capture() -> None:
+    """Repeated START reuses one capture id and one prepared viewer boundary."""
+    capture_starts: list[Sequence[CameraMode | str]] = []
+    def prepare_capture(cameras: Sequence[CameraMode | str]) -> bool:
+        capture_starts.append(cameras)
         return True
 
     coordinator: CoordinatorServer = CoordinatorServer(on_capture_start=prepare_capture)
@@ -150,13 +172,19 @@ async def test_start_capture_fires_capture_start_callback_once_per_command() -> 
     )
     try:
         assert (await anext(responses)).WhichOneof("msg") == "welcome"
-        for expected_count in (1, 2):
+        first_capture_id: str = ""
+        for expected_count in (1, 1):
             command_id: str = await coordinator.start_capture()
+            if not first_capture_id:
+                first_capture_id = command_id
+            assert command_id == first_capture_id
             command: control_pb2.CoordinatorMessage = await anext(responses)
+            while command.WhichOneof("msg") != "command":
+                command = await anext(responses)
             assert command.command.command_id == command_id
             assert command.command.type == control_pb2.COMMAND_TYPE_START
             assert len(capture_starts) == expected_count
-            assert capture_starts[-1] == "rear-dual"
+            assert list(capture_starts[-1]) == [CameraMode.DUAL]
     finally:
         requests_finished.set()
         await responses.aclose()
@@ -168,7 +196,7 @@ async def test_slow_capture_start_callback_does_not_block_event_loop() -> None:
     callback_started: threading.Event = threading.Event()
     callback_release: threading.Event = threading.Event()
 
-    def slow_capture_start(_camera: str) -> bool:
+    def slow_capture_start(_cameras: Sequence[CameraMode | str]) -> bool:
         callback_started.set()
         callback_release.wait(timeout=1.0)
         return True
@@ -176,9 +204,7 @@ async def test_slow_capture_start_callback_does_not_block_event_loop() -> None:
     coordinator: CoordinatorServer = CoordinatorServer(
         on_capture_start=slow_capture_start
     )
-    coordinator._connection_token = "connection"
-    coordinator._command_queue = asyncio.Queue()
-    coordinator._pending_commands["connection"] = set()
+    _install_connection(coordinator)
 
     start_task: asyncio.Task[str] = asyncio.create_task(coordinator.start_capture())
     started_at: float = time.monotonic()
@@ -200,16 +226,20 @@ async def test_start_fails_retryably_when_control_changes_during_rotation() -> N
     """Manual START never enters a queue superseded during its executor await."""
     coordinator: CoordinatorServer
 
-    def supersede_connection(_camera: str) -> bool:
-        coordinator._connection_token = "new-connection"
-        coordinator._command_queue = asyncio.Queue()
+    def supersede_connection(_cameras: Sequence[CameraMode | str]) -> bool:
+        replacement: NodeConnection = NodeConnection(
+            token="new-connection",
+            queue=asyncio.Queue(),
+            peer="new-peer",
+            hello=control_pb2.NodeHello(node_id="phone-1"),
+            generation=2,
+        )
+        coordinator._connections["phone-1"] = replacement
         return True
 
     coordinator = CoordinatorServer(on_capture_start=supersede_connection)
     old_queue: asyncio.Queue[control_pb2.CoordinatorMessage] = asyncio.Queue()
-    coordinator._connection_token = "old-connection"
-    coordinator._command_queue = old_queue
-    coordinator._pending_commands["old-connection"] = set()
+    _install_connection(coordinator, old_queue)
 
     with pytest.raises(RuntimeError, match="connection changed.*retry"):
         await coordinator.start_capture()
@@ -221,19 +251,17 @@ async def test_failed_capture_preparation_does_not_enqueue_start_and_can_retry()
     """A failed recording boundary surfaces a retry and a healthy retry starts."""
     outcomes: list[bool] = [False, True]
 
-    def prepare_capture(_camera: str) -> bool:
+    def prepare_capture(_cameras: Sequence[CameraMode | str]) -> bool:
         return outcomes.pop(0)
 
     coordinator: CoordinatorServer = CoordinatorServer(on_capture_start=prepare_capture)
     command_queue: asyncio.Queue[control_pb2.CoordinatorMessage] = asyncio.Queue()
-    coordinator._connection_token = "connection"
-    coordinator._command_queue = command_queue
-    coordinator._pending_commands["connection"] = set()
+    connection: NodeConnection = _install_connection(coordinator, command_queue)
 
     with pytest.raises(RuntimeError, match="preparation failed.*retry"):
         await coordinator.start_capture()
     assert command_queue.empty()
-    assert coordinator._pending_commands["connection"] == set()
+    assert connection.pending_commands == set()
 
     command_id: str = await coordinator.start_capture()
     command: control_pb2.CoordinatorMessage = command_queue.get_nowait()
@@ -263,4 +291,7 @@ async def test_failed_auto_start_preparation_does_not_enqueue_command() -> None:
     assert (await anext(responses)).WhichOneof("msg") == "welcome"
     with pytest.raises(StopAsyncIteration):
         await anext(responses)
-    assert all(not pending for pending in coordinator._pending_commands.values())
+    assert all(
+        not connection.pending_commands
+        for connection in coordinator._connections.values()
+    )

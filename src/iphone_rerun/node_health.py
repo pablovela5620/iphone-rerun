@@ -9,8 +9,10 @@ from iphone_rerun.sample_validation import validate_camera_calibration
 from iphone_rerun.status import (
     AppliedStreamStatus,
     CalibrationStatus,
+    CaptureStatus,
     CapabilityStatus,
     RecordingStatus,
+    SyncStatus,
     ThermalStatus,
 )
 from iphone_rerun.streams import CameraMode
@@ -19,6 +21,7 @@ from iphone_rerun.v1 import calibration_pb2, capability_pb2, control_pb2
 HealthState: TypeAlias = Literal[
     "disconnected", "connected", "ready", "streaming", "stalled", "error"
 ]
+CoordinatorHealthState: TypeAlias = Literal["waiting", "capturing", "idle"]
 
 
 @dataclass(slots=True)
@@ -60,7 +63,7 @@ def _empty_recording() -> RecordingStatus:
 
 @dataclass(slots=True)
 class NodeHealth:
-    """Observable coordinator snapshot for the current or latest node."""
+    """Observable coordinator snapshot for one persistent node."""
 
     state: HealthState = "disconnected"
     """Coordinator-derived lifecycle state."""
@@ -124,12 +127,28 @@ class NodeHealth:
     """Disposable live-logging events dropped by the coordinator worker."""
     recording: RecordingStatus = field(default_factory=_empty_recording)
     """Latest node-owned device-local recording state."""
+    sync: SyncStatus = field(default_factory=SyncStatus)
+    """Latest node-source to coordinator clock mapping."""
 
     def last_frame_age_seconds(self, now: float) -> float | None:
         """Return elapsed time since the latest accepted sample."""
         if self.last_sample_monotonic is None:
             return None
         return max(0.0, now - self.last_sample_monotonic)
+
+
+@dataclass(frozen=True, slots=True)
+class CoordinatorHealth:
+    """Detached aggregate coordinator health snapshot."""
+
+    state: CoordinatorHealthState
+    """Coordinator aggregate: waiting, capturing, or idle."""
+    session_id: str
+    """Coordinator process session identifier."""
+    capture: CaptureStatus
+    """Coordinator-owned capture boundary."""
+    nodes: dict[str, NodeHealth]
+    """Persistent per-node snapshots keyed by stable node identifier."""
 
 
 def recording_from_proto(recording: control_pb2.RecordingState) -> RecordingStatus:

@@ -13,5 +13,10 @@ def test_clock_registry_stores_replaces_and_clears_sync() -> None:
     registry.set_sync("phone", offset_ns=20, uncertainty_ns=4)
     assert registry.sync("phone") == ClockSync(offset_ns=20, uncertainty_ns=4)
 
-    registry.clear()
+    registry.set_sync("other", offset_ns=30, uncertainty_ns=5)
+    registry.clear_node("phone")
     assert registry.sync("phone") is None
+    assert registry.sync("other") == ClockSync(offset_ns=30, uncertainty_ns=5)
+
+    registry.clear()
+    assert registry.sync("other") is None

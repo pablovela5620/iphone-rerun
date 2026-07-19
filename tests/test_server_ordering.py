@@ -144,7 +144,7 @@ async def test_new_epoch_cannot_replay_an_older_source_timestamp(
 
     assert summary.received_count == 2
     assert [event.source_timestamp_ns for event in events] == [200, 300]
-    assert coordinator.health.observed_drops == 1
+    assert coordinator.health.nodes["phone-1"].observed_drops == 1
 
 
 @pytest.mark.anyio
@@ -203,7 +203,7 @@ async def test_epoch_and_sequence_state_persists_across_pose_rpcs(
     assert duplicate.received_count == 0
     assert [event.sequence for event in events] == [2]
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert coordinator.health.streams[POSE_ARKIT].observed_drops == 2
+    assert coordinator.health.nodes["phone-1"].streams[POSE_ARKIT].observed_drops == 2
 
 
 @pytest.mark.anyio
@@ -223,7 +223,7 @@ async def test_zero_and_duplicate_sequences_are_dropped_and_counted(
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
     assert summary.received_count == 2
     assert [event.sequence for event in events] == [1, 2]
-    assert coordinator.health.observed_drops == 2
+    assert coordinator.health.nodes["phone-1"].observed_drops == 2
 
 
 @pytest.mark.anyio
@@ -262,4 +262,4 @@ async def test_capture_ids_must_be_nonzero_and_increase_per_stream_epoch(
     assert pose_summary.received_count == 1
     assert [event.capture_id for event in videos] == [5]
     assert [event.capture_id for event in poses] == [7]
-    assert coordinator.health.observed_drops == 3
+    assert coordinator.health.nodes["phone-1"].observed_drops == 3

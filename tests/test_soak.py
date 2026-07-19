@@ -9,8 +9,9 @@ from types import ModuleType
 import pytest
 from serde.json import to_json
 
-from iphone_rerun.app import STATUS_SCHEMA_VERSION
-from iphone_rerun.status import CoordinatorStatus, RecordingStatus
+from iphone_rerun.app import STATUS_SCHEMA_VERSION, build_status
+from iphone_rerun.node_health import CoordinatorHealth, NodeHealth
+from iphone_rerun.status import CaptureStatus, CoordinatorStatus, RecordingStatus
 
 SCRIPTS_DIR: Path = Path(__file__).parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -22,8 +23,7 @@ finally:
 
 def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
     """Build the status fields used by cycle validation."""
-    return CoordinatorStatus(
-        schema_version=STATUS_SCHEMA_VERSION,
+    node: NodeHealth = NodeHealth(
         state="streaming",
         session_id=session_id,
         node_id="phone-1",
@@ -31,18 +31,13 @@ def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
         last_sequence=100,
         sample_count=100,
         keyframe_count=4,
-        last_frame_age_seconds=0.1,
+        last_sample_monotonic=0.9,
         approx_rate_hz=30.0,
         local_drops=0,
         observed_drops=0,
         capture_to_send_ms_mean=2.0,
         capture_to_send_ms_max=3.0,
-        receive_to_viewer_ms_mean=1.0,
-        receive_to_viewer_ms_max=2.0,
         last_error="",
-        auto_start=True,
-        viewer_recording_id="viewer-recording-1",
-        written_at=1.0,
         streams={},
         capabilities={},
         applied_configuration={},
@@ -55,6 +50,20 @@ def status(session_id: str, stream_epoch: int) -> CoordinatorStatus:
             incomplete=False,
             detail="",
         ),
+    )
+    health: CoordinatorHealth = CoordinatorHealth(
+        state="capturing",
+        session_id=session_id,
+        capture=CaptureStatus(active=True, started_at=1.0, capture_id="capture-1"),
+        nodes={"phone-1": node},
+    )
+    return build_status(
+        health,
+        auto_start=True,
+        viewer_recording_id="viewer-recording-1",
+        receive_to_viewer_ms=[1.0, 2.0],
+        now_monotonic=1.0,
+        written_at=1.0,
     )
 
 

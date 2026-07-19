@@ -35,6 +35,11 @@ class ClockRegistry:
         with self._lock:
             return self._sync_by_node.get(node_id)
 
+    def clear_node(self, node_id: str) -> None:
+        """Remove one node mapping before a fresh Control synchronization."""
+        with self._lock:
+            self._sync_by_node.pop(node_id, None)
+
     def clear(self) -> None:
         """Remove all stored node mappings."""
         with self._lock:

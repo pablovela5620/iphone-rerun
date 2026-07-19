@@ -1,9 +1,10 @@
-"""Synthetic V4 gRPC sensor node for lifecycle and soak testing."""
+"""Synthetic V6 gRPC sensor node for lifecycle and soak testing."""
 
 import asyncio
 import time
 from collections.abc import AsyncIterator
 from typing import Any, Final
+from uuid import uuid4
 
 import grpc
 import numpy as np
@@ -36,7 +37,7 @@ ALL_STREAMS: Final[tuple[str, ...]] = ("video", "pose", "imu", "depth", "confide
 
 
 class SyntheticNode:
-    """Importable synthetic sensor implementing the complete V3 lifecycle."""
+    """Importable synthetic sensor implementing the complete V6 lifecycle."""
 
     def __init__(
         self,
@@ -48,6 +49,7 @@ class SyntheticNode:
         samples: list[SyntheticSample] | None = None,
         streams: str = "video,pose,imu,depth,confidence",
         imu_rate: int = 100,
+        node_id: str = NODE_ID,
     ) -> None:
         """Configure an unstarted node.
 
@@ -60,6 +62,7 @@ class SyntheticNode:
             samples: Optional pre-generated sequence for fast integration tests.
             streams: Comma-separated supported synthetic stream names.
             imu_rate: Synthetic IMU samples per second.
+            node_id: Stable synthetic node identifier.
 
         Raises:
             ValueError: If counts or frame rate are invalid.
@@ -77,10 +80,12 @@ class SyntheticNode:
         if unknown_streams:
             raise ValueError(f"unknown synthetic streams: {sorted(unknown_streams)}")
         self.imu_rate: int = imu_rate
+        self.node_id: str = node_id
         self.enabled_streams: set[str] = set(self.streams)
         self.session_id: str = ""
         self.stream_epoch: int = 0
         self.sent_count: int = 0
+        self.recording_id: str = ""
         self.ack_history: list[tuple[int, int, str]] = []
         self.max_active_senders: int = 0
         self._active_senders: int = 0
@@ -145,7 +150,7 @@ class SyntheticNode:
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
                     protocol_version=control_pb2.PROTOCOL_VERSION_6,
-                    node_id=NODE_ID,
+                    node_id=self.node_id,
                     model="synthetic",
                     camera=CameraMode.ARKIT,
                     capabilities=capability_pb2.NodeCapabilities(
@@ -157,6 +162,10 @@ class SyntheticNode:
                             )
                             for stream in ALL_STREAMS
                         ]
+                    ),
+                    recording=control_pb2.RecordingState(
+                        recording_id=self.recording_id,
+                        active=self._streaming,
                     ),
                 )
             )
@@ -174,6 +183,18 @@ class SyntheticNode:
                     await self._handle_command(response.command, stub, connection_index)
                 elif response_type == "configure":
                     await self._handle_configure(response.configure, stub, connection_index)
+                elif response_type == "time_ping":
+                    node_receive_ns: int = time.monotonic_ns()
+                    await self._send_node_message(
+                        control_pb2.NodeMessage(
+                            time_pong=control_pb2.TimePong(
+                                ping_id=response.time_ping.ping_id,
+                                coordinator_send_ns=response.time_ping.coordinator_send_ns,
+                                node_receive_ns=node_receive_ns,
+                                node_send_ns=time.monotonic_ns(),
+                            )
+                        )
+                    )
         finally:
             await self._stop_sender()
             await request_queue.put(None)
@@ -200,6 +221,7 @@ class SyntheticNode:
         """Apply and acknowledge an idempotent START or STOP."""
         if command.type == control_pb2.COMMAND_TYPE_START:
             if not self._streaming:
+                self.recording_id = uuid4().hex
                 self.stream_epoch += 1
                 self._start_senders(stub, connection_index)
                 self._streaming = True
@@ -227,7 +249,7 @@ class SyntheticNode:
         stub: service_pb2_grpc.CoordinatorServiceStub,
         connection_index: int,
     ) -> None:
-        """Apply a fixed V3 configuration truthfully and acknowledge it."""
+        """Apply a complete configuration truthfully and acknowledge it."""
         requested: dict[str, bool] = {
             self._short_stream_name(stream.stream_id): stream.enabled
             for stream in configure.request.streams
@@ -297,6 +319,10 @@ class SyntheticNode:
                     thermal_state=capability_pb2.THERMAL_STATE_NOMINAL,
                     battery_level=1.0,
                     applied_configuration=self._applied_configuration(),
+                    recording=control_pb2.RecordingState(
+                        recording_id=self.recording_id,
+                        active=self._streaming,
+                    ),
                 )
             )
         )
@@ -380,7 +406,7 @@ class SyntheticNode:
                 self.sent_count = sequence
                 yield video_pb2.VideoSample(
                     identity=common_pb2.SampleIdentity(
-                        node_id=NODE_ID,
+                        node_id=self.node_id,
                         stream_id=VIDEO_WIDE,
                         session_id=self.session_id,
                         stream_epoch=epoch,
@@ -498,9 +524,9 @@ class SyntheticNode:
         epoch: int,
         sequence: int,
     ) -> common_pb2.SampleIdentity:
-        """Build one complete synthetic V3 identity."""
+        """Build one complete synthetic V6 identity."""
         return common_pb2.SampleIdentity(
-            node_id=NODE_ID,
+            node_id=self.node_id,
             stream_id=stream_id,
             session_id=self.session_id,
             stream_epoch=epoch,

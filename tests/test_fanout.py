@@ -86,3 +86,25 @@ def test_evicted_generator_terminates() -> None:
     fanout.unsubscribe(0)
     with pytest.raises(StopIteration):
         next(generator)
+
+
+def test_idle_stream_terminates_promptly_when_stopped() -> None:
+    """An idle subscriber observes runtime shutdown without waiting for a chunk."""
+    fanout: ChunkFanout = ChunkFanout()
+    stop_event: threading.Event = threading.Event()
+    generator: Generator[bytes, None, None] = stream_from(fanout, stop_event=stop_event)
+    stopped: list[bool] = []
+
+    def run() -> None:
+        with pytest.raises(StopIteration):
+            next(generator)
+        stopped.append(True)
+
+    reader: threading.Thread = threading.Thread(target=run)
+    reader.start()
+    time.sleep(0.05)
+    stop_event.set()
+    reader.join(timeout=0.25)
+
+    assert stopped == [True]
+    assert fanout.subscriber_count() == 0

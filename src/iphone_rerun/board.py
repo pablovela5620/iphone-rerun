@@ -149,7 +149,10 @@ class AprilTagBoardSpec:
             dtype=np.float64,
         )
 
-    def board_hash(self) -> str:
-        """Return a stable SHA-256 key for physical geometry and tag correspondence."""
-        payload: str = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+    def board_hash(self, *, rotation_resolved: bool = True) -> str:
+        """Return a stable SHA-256 key including resolved or unresolved rotation."""
+        values: dict[str, object] = asdict(self)
+        if not rotation_resolved:
+            values["tag_rotation_deg"] = None
+        payload: str = json.dumps(values, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()

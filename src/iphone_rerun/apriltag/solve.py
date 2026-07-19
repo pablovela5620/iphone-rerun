@@ -1,7 +1,9 @@
 """AprilTag board pose solving, pose fusion, and convergence."""
 
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from itertools import combinations
 from typing import Literal, TypeAlias, cast
 
 import cv2
@@ -155,20 +157,25 @@ class PoseConvergence:
         return self.snapshot()
 
     def _consensus_indices(self) -> list[int]:
-        """Return window indices within the spread gates of the median pose."""
+        """Return the largest cluster whose every pair passes both spread gates."""
         poses: list[Mat4] = list(self._poses)
-        translations: Float[ndarray, "n 3"] = np.stack([pose[:3, 3] for pose in poses])
-        median_translation: Float[ndarray, "3"] = np.median(translations, axis=0)
-        anchor_index: int = int(
-            np.argmin(np.linalg.norm(translations - median_translation, axis=1))
-        )
-        anchor_rotation: Float[ndarray, "3 3"] = poses[anchor_index][:3, :3]
-        return [
-            index
-            for index, pose in enumerate(poses)
-            if float(np.linalg.norm(pose[:3, 3] - median_translation)) <= self.max_translation_spread_m
-            and rotation_error_deg(pose[:3, :3], anchor_rotation) <= self.max_rotation_spread_deg
-        ]
+        cluster_size: int
+        for cluster_size in range(len(poses), self.min_solves - 1, -1):
+            cluster: tuple[int, ...]
+            for cluster in combinations(range(len(poses)), cluster_size):
+                pairs: Iterator[tuple[int, int]] = combinations(cluster, 2)
+                if all(
+                    float(np.linalg.norm(poses[first][:3, 3] - poses[second][:3, 3]))
+                    <= self.max_translation_spread_m
+                    and rotation_error_deg(
+                        poses[first][:3, :3],
+                        poses[second][:3, :3],
+                    )
+                    <= self.max_rotation_spread_deg
+                    for first, second in pairs
+                ):
+                    return list(cluster)
+        return []
 
     def reject(self, reason: str) -> PoseConvergenceSnapshot:
         """Count one rejected candidate before freeze."""

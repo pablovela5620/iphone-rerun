@@ -9,11 +9,12 @@ import numpy as np
 
 from iphone_rerun.apriltag.frames import DecodedVideoFrame, IncrementalH264Decoder, LatestFrameTap
 from iphone_rerun.samples import VideoSampleEvent
+from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples
 from support import event, generate_test_h264_samples
 
 
-def test_frame_tap_is_offloaded_and_replaces_pending_work_with_latest() -> None:
-    """A blocked worker never blocks offer, and pending input remains size one."""
+def test_frame_tap_is_offloaded_and_replaces_only_decoded_callback_work() -> None:
+    """Offers stay nonblocking while all inputs decode and callbacks keep the latest."""
     decode_started: Event = Event()
     release_decode: Event = Event()
     emitted_capture_ids: list[int] = []
@@ -27,6 +28,8 @@ def test_frame_tap_is_offloaded_and_replaces_pending_work_with_latest() -> None:
                 DecodedVideoFrame(
                     node_id=sample.node_id,
                     stream_id=sample.stream_id,
+                    session_id=sample.session_id,
+                    control_generation=sample.control_generation,
                     stream_epoch=sample.stream_epoch,
                     capture_id=sample.capture_id,
                     source_timestamp_ns=sample.source_timestamp_ns,
@@ -55,9 +58,10 @@ def test_frame_tap_is_offloaded_and_replaces_pending_work_with_latest() -> None:
     finally:
         executor.shutdown(wait=True)
 
-    assert emitted_capture_ids == [1, 3]
+    assert emitted_capture_ids == [3]
     assert tap.stats().offered == 3
-    assert tap.stats().dropped == 1
+    assert tap.stats().decoded == 3
+    assert tap.stats().dropped == 2
 
 
 def test_frame_tap_samples_decoded_frames_at_configured_rate() -> None:
@@ -68,6 +72,8 @@ def test_frame_tap_samples_decoded_frames_at_configured_rate() -> None:
                 DecodedVideoFrame(
                     node_id=sample.node_id,
                     stream_id=sample.stream_id,
+                    session_id=sample.session_id,
+                    control_generation=sample.control_generation,
                     stream_epoch=sample.stream_epoch,
                     capture_id=sample.capture_id,
                     source_timestamp_ns=sample.source_timestamp_ns,
@@ -106,3 +112,46 @@ def test_incremental_decoder_returns_grayscale_source_timed_frames() -> None:
     assert decoded[0].gray_hw.shape == (96, 160)
     assert decoded[0].gray_hw.dtype == np.uint8
     assert decoded[0].source_timestamp_ns >= 0
+
+
+def test_frame_tap_decodes_every_dependent_access_unit_before_latest_wins() -> None:
+    """Slow detection cannot drop reference frames from an incremental H.264 stream."""
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160,
+        height=96,
+        fps=30,
+        duration_seconds=2.2,
+    )
+    emitted: list[int] = []
+
+    def slow_detection(frame: DecodedVideoFrame) -> None:
+        emitted.append(frame.source_timestamp_ns)
+        time.sleep(0.1)
+
+    executor: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=2)
+    tap: LatestFrameTap = LatestFrameTap(
+        decoder=IncrementalH264Decoder(),
+        executor=executor,
+        on_frame=slow_detection,
+        sample_interval_seconds=0.5,
+    )
+    try:
+        started_at: float = time.monotonic()
+        for index, sample in enumerate(samples, start=1):
+            tap.offer(
+                replace(
+                    event(sample, epoch=1, timestamp_ns=sample.pts_ns),
+                    sequence=index,
+                    capture_id=index,
+                )
+            )
+            deadline: float = started_at + index / 30.0
+            time.sleep(max(0.0, deadline - time.monotonic()))
+        assert tap.wait_idle(timeout=5.0)
+    finally:
+        executor.shutdown(wait=True)
+
+    stats = tap.stats()
+    assert stats.offered == len(samples)
+    assert stats.decoded == len(samples)
+    assert stats.emitted >= 4

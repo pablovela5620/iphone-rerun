@@ -35,12 +35,13 @@ class RecordingAlignmentSink:
 
     def __init__(self) -> None:
         self.freezes: list[AlignmentFreeze] = []
+        self.detections: list[AlignmentFrameObservation] = []
 
     def on_alignment_board(self, board: AprilTagBoardSpec) -> None:
         pass
 
     def on_alignment_detections(self, observation: AlignmentFrameObservation) -> None:
-        pass
+        self.detections.append(observation)
 
     def on_alignment_freeze(self, freeze: AlignmentFreeze) -> None:
         self.freezes.append(freeze)
@@ -104,6 +105,10 @@ def test_arkit_pairing_recovers_anchor_freezes_and_persists_report(tmp_path: Pat
         mode=CameraMode.ARKIT,
         solve=_solve_for_anchor(expected_anchor, first_pose),
         intrinsics=intrinsics,
+        session_id=first_pose.session_id,
+        control_generation=first_pose.control_generation,
+        stream_epoch=first_pose.stream_epoch,
+        capture_id=first_pose.capture_id,
         source_timestamp_ns=1_000_000_000,
     )
     frozen = coordinator.accept_solve(
@@ -112,6 +117,10 @@ def test_arkit_pairing_recovers_anchor_freezes_and_persists_report(tmp_path: Pat
         mode=CameraMode.ARKIT,
         solve=_solve_for_anchor(expected_anchor, second_pose),
         intrinsics=intrinsics,
+        session_id=second_pose.session_id,
+        control_generation=second_pose.control_generation,
+        stream_epoch=second_pose.stream_epoch,
+        capture_id=second_pose.capture_id,
         source_timestamp_ns=1_040_000_000,
     )
 
@@ -162,11 +171,54 @@ def test_arkit_pairing_rejects_pose_more_than_50ms_away(tmp_path: Path) -> None:
         mode=CameraMode.ARKIT,
         solve=_solve_for_anchor(np.eye(4), pose),
         intrinsics=intrinsics,
+        session_id=pose.session_id,
+        control_generation=pose.control_generation,
+        stream_epoch=pose.stream_epoch,
+        capture_id=pose.capture_id + 1,
         source_timestamp_ns=1_050_000_001,
     )
 
     assert snapshot.state == "searching"
-    assert snapshot.rejected_counts == {"pose_pair_timeout": 1}
+    assert snapshot.rejected_counts == {"pose_pair_missing": 1}
+
+
+def test_arkit_pairing_rejects_nearby_pose_from_another_capture(tmp_path: Path) -> None:
+    """A nearby pose cannot substitute for the frame's exact capture pose."""
+    coordinator: AlignmentCoordinator = AlignmentCoordinator(
+        config=AlignmentConfig(min_solves=1, window_size=1),
+        artifact_root=tmp_path,
+    )
+    coordinator.start_capture("capture-exact-pair")
+    nearby_pose: ArkitPoseEvent = replace(
+        pose_event(capture_id=2, timestamp_ns=1_033_000_000),
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+    )
+    coordinator.observe_pose(nearby_pose)
+    intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
+        camera_conventions="RDF",
+        fl_x=900.0,
+        fl_y=900.0,
+        cx=640.0,
+        cy=360.0,
+        width=1280,
+        height=720,
+    )
+
+    snapshot = coordinator.accept_solve(
+        node_id=nearby_pose.node_id,
+        lens="wide",
+        mode=CameraMode.ARKIT,
+        solve=_solve_for_anchor(np.eye(4), nearby_pose),
+        intrinsics=intrinsics,
+        session_id=nearby_pose.session_id,
+        control_generation=nearby_pose.control_generation,
+        stream_epoch=nearby_pose.stream_epoch,
+        capture_id=1,
+        source_timestamp_ns=1_000_000_000,
+    )
+
+    assert snapshot.state == "searching"
+    assert snapshot.rejected_counts == {"pose_pair_missing": 1}
 
 
 def test_dual_lens_extrinsics_recover_rig_pose_and_pairwise_distance(tmp_path: Path) -> None:
@@ -294,6 +346,174 @@ def test_logger_rebases_arkit_and_logs_dual_alignment_only_once() -> None:
     assert dual_logs[0].translation.as_arrow_array().to_pylist()[0] == [0.0, 4.0, 0.0]
 
 
+def test_arkit_run_transition_discards_anchor_and_frozen_flag() -> None:
+    """A new session/control/epoch run starts in its own unanchored VIO world."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+    first_pose: ArkitPoseEvent = replace(
+        pose_event(timestamp_ns=1_000_000_000),
+        control_generation=1,
+        translation=(0.0, 0.0, 0.0),
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+    )
+    logger.log_pose(first_pose)
+    intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
+        camera_conventions="RDF",
+        fl_x=900.0,
+        fl_y=900.0,
+        cx=640.0,
+        cy=360.0,
+        width=1280,
+        height=720,
+    )
+    solve: BoardPoseSolve = BoardPoseSolve(
+        cam_T_board=np.eye(4, dtype=np.float64),
+        reproj_rmse_px=0.2,
+        n_tags=10,
+    )
+    old_anchor: np.ndarray = np.eye(4, dtype=np.float64)
+    old_anchor[0, 3] = 10.0
+    logger.on_alignment_freeze(
+        AlignmentFreeze(
+            node_id=first_pose.node_id,
+            lens="wide",
+            mode=CameraMode.ARKIT,
+            frozen_transform=old_anchor,
+            world_T_rig_at_freeze=old_anchor,
+            source_timestamp_ns=first_pose.source_timestamp_ns,
+            paired_pose_timestamp_ns=first_pose.source_timestamp_ns,
+            intrinsics=intrinsics,
+            solve=solve,
+        )
+    )
+
+    next_pose: ArkitPoseEvent = replace(
+        first_pose,
+        control_generation=2,
+        sequence=1,
+        capture_id=1,
+        source_timestamp_ns=2_000_000_000,
+    )
+    logger.log_pose(next_pose)
+
+    transforms: list[rr.Transform3D] = [
+        archetype
+        for path, archetype, _static in recording.logs
+        if path == "world/rig_00" and isinstance(archetype, rr.Transform3D)
+    ]
+    assert transforms[-1].translation.as_arrow_array().to_pylist()[0] == [0.0, 0.0, 0.0]
+    assert first_pose.node_id not in logger._arkit._anchor_by_node
+    assert first_pose.node_id not in logger._alignment_frozen_nodes
+
+
+def test_alignment_run_transition_resets_convergence_pose_and_calibration(tmp_path: Path) -> None:
+    """Alignment state from a superseded Control run cannot seed its successor."""
+    coordinator: AlignmentCoordinator = AlignmentCoordinator(
+        config=AlignmentConfig(min_solves=1, window_size=1),
+        artifact_root=tmp_path,
+    )
+    coordinator.start_capture("run-transition")
+    first_pose: ArkitPoseEvent = replace(
+        pose_event(timestamp_ns=1_000_000_000),
+        control_generation=1,
+        quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+    )
+    coordinator.observe_pose(first_pose)
+    calibration: CalibrationEvent = replace(
+        calibration_event(
+            node_id=first_pose.node_id,
+            session_id=first_pose.session_id,
+            stream_epoch=first_pose.stream_epoch,
+        ),
+        control_generation=first_pose.control_generation,
+    )
+    coordinator.observe_calibration(calibration)
+    intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
+        camera_conventions="RDF",
+        fl_x=900.0,
+        fl_y=900.0,
+        cx=640.0,
+        cy=360.0,
+        width=1280,
+        height=720,
+    )
+    frozen = coordinator.accept_solve(
+        node_id=first_pose.node_id,
+        lens="wide",
+        mode=CameraMode.ARKIT,
+        solve=_solve_for_anchor(np.eye(4), first_pose),
+        intrinsics=intrinsics,
+        session_id=first_pose.session_id,
+        control_generation=first_pose.control_generation,
+        stream_epoch=first_pose.stream_epoch,
+        capture_id=first_pose.capture_id,
+        source_timestamp_ns=first_pose.source_timestamp_ns,
+    )
+    assert frozen.state == "frozen"
+
+    next_pose: ArkitPoseEvent = replace(first_pose, control_generation=2)
+    coordinator.observe_pose(next_pose)
+
+    assert coordinator.snapshot(first_pose.node_id, "wide") is None
+    assert coordinator.calibration(
+        calibration.node_id,
+        calibration.session_id,
+        calibration.control_generation,
+        calibration.stream_epoch,
+        calibration.stream_id,
+    ) is None
+
+
+def test_stale_alignment_generation_cannot_mutate_new_capture(tmp_path: Path) -> None:
+    """A frame job offered before capture rotation is inert after generation retirement."""
+    sink: RecordingAlignmentSink = RecordingAlignmentSink()
+    coordinator: AlignmentCoordinator = AlignmentCoordinator(
+        config=AlignmentConfig(tag_rotation_deg=0, min_solves=1, window_size=1),
+        artifact_root=tmp_path,
+        sink=sink,
+    )
+    coordinator.start_capture("before-rotation")
+    stale_generation: int = coordinator.generation
+    coordinator.start_capture("after-rotation")
+    calibration: CalibrationEvent = replace(
+        calibration_event(stream_id="video/ultrawide"),
+        control_generation=1,
+    )
+    coordinator.observe_calibration(calibration)
+    frame: DecodedVideoFrame = DecodedVideoFrame(
+        node_id=calibration.node_id,
+        stream_id=calibration.stream_id,
+        session_id=calibration.session_id,
+        control_generation=calibration.control_generation,
+        stream_epoch=calibration.stream_epoch,
+        capture_id=1,
+        source_timestamp_ns=1_000_000_000,
+        gray_hw=np.zeros((96, 160), dtype=np.uint8),
+    )
+
+    coordinator._process_frame(frame, CameraMode.DUAL, stale_generation)
+
+    assert sink.detections == []
+    assert coordinator.snapshot(calibration.node_id, "ultrawide") is None
+
+
+def test_unresolved_rotation_artifact_differs_from_measured_zero(tmp_path: Path) -> None:
+    """Auto-rotation startup cannot claim that an unresolved board measured 0 degrees."""
+    coordinator: AlignmentCoordinator = AlignmentCoordinator(
+        config=AlignmentConfig(tag_rotation_deg=None),
+        artifact_root=tmp_path,
+    )
+    coordinator.start_capture("unresolved-rotation")
+
+    artifact: AlignmentArtifact = load_alignment(
+        tmp_path / "unresolved-rotation" / "alignment.json"
+    )
+
+    assert artifact.board.tag_rotation_deg is None
+    assert artifact.board.board_hash != coordinator.board.board_hash()
+
+
 def test_alignment_viz_logs_board_detection_and_projection_paths() -> None:
     """Operator QA geometry remains under the rig pinhole and shared board."""
     logger: VideoLogger
@@ -304,6 +524,8 @@ def test_alignment_viz_logs_board_detection_and_projection_paths() -> None:
     frame: DecodedVideoFrame = DecodedVideoFrame(
         node_id="phone",
         stream_id="video/wide",
+        session_id="session",
+        control_generation=1,
         stream_epoch=1,
         capture_id=1,
         source_timestamp_ns=1,

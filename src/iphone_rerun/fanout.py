@@ -3,7 +3,7 @@
 import queue
 from _thread import LockType
 from collections.abc import Callable, Generator
-from threading import Lock
+from threading import Event, Lock
 from typing import Final
 
 VIEWER_QUEUE_MAX_CHUNKS: Final[int] = 256
@@ -75,8 +75,9 @@ class ChunkFanout:
 def stream_from(
     fanout: ChunkFanout,
     on_subscribed: Callable[[], None] | None = None,
+    stop_event: Event | None = None,
 ) -> Generator[bytes, None, None]:
-    """Yield chunks until the viewer closes or is evicted."""
+    """Yield chunks until the viewer closes, is evicted, or is stopped."""
     viewer_id: int
     viewer_queue: queue.Queue[bytes]
     viewer_id, viewer_queue = fanout.subscribe()
@@ -84,10 +85,13 @@ def stream_from(
         if on_subscribed is not None:
             on_subscribed()
         while True:
+            if stop_event is not None and stop_event.is_set():
+                return
             if not fanout.is_subscribed(viewer_id):
                 return
             try:
-                yield viewer_queue.get(timeout=1.0)
+                timeout_seconds: float = 0.05 if stop_event is not None else 1.0
+                yield viewer_queue.get(timeout=timeout_seconds)
             except queue.Empty:
                 continue
     finally:

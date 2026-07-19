@@ -310,7 +310,11 @@ class VideoLogger:
                 if depth is not None:
                     self._set_node_time(calibration.node_id, depth.source_timestamp_ns)
                     self._dual.ensure_lowres_pinhole(
-                        calibration.node_id, calibration.session_id, calibration.stream_epoch, depth
+                        calibration.node_id,
+                        calibration.session_id,
+                        calibration.control_generation,
+                        calibration.stream_epoch,
+                        depth,
                     )
                 return
             self._dual.log_calibration_if_active(calibration, self._mode_by_node)
@@ -481,7 +485,13 @@ class VideoLogger:
             self._set_time(sample)
             depth: DepthMapSnapshot = self._dual.remember_depth(sample)
             self._blueprints.observe_depth(sample.node_id, descriptor.entity_id, CameraMode.DUAL)
-            self._dual.ensure_lowres_pinhole(sample.node_id, sample.session_id, sample.stream_epoch, depth)
+            self._dual.ensure_lowres_pinhole(
+                sample.node_id,
+                sample.session_id,
+                sample.control_generation,
+                sample.stream_epoch,
+                depth,
+            )
             self._log_depth_image(sample, dual_depth_entity(descriptor.entity_id))
 
     def _log_depth_image(self, sample: DepthSampleEvent, entity_path: str) -> None:
@@ -556,20 +566,34 @@ class VideoLogger:
         self._node_color(sample.node_id)
         self._register_node_locked(sample.node_id, camera)
         previous: NodeMode | None = self._mode_by_node.get(sample.node_id)
+        run_changed: bool = previous is not None and not previous.matches_run(
+            sample.session_id,
+            sample.control_generation,
+            sample.stream_epoch,
+        )
+        if run_changed:
+            self._arkit.reset_run(sample.node_id)
+            self._dual.reset_run(sample.node_id)
+            self._alignment_frozen_nodes.discard(sample.node_id)
         match camera:
             case CameraMode.DUAL:
                 self._arkit.clear_replay(sample.node_id)
-                if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
+                if run_changed:
                     self._dual.clear_motion_replay(sample.node_id)
             case CameraMode.ARKIT | CameraMode.ULTRAWIDE:
                 self._dual.clear_motion_replay(sample.node_id)
-                if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
+                if run_changed:
                     self._arkit.clear_replay(sample.node_id)
             case _:
                 self._dual.clear_motion_replay(sample.node_id)
-                if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
+                if run_changed:
                     self._arkit.clear_replay(sample.node_id)
-        self._mode_by_node[sample.node_id] = NodeMode(sample.session_id, sample.stream_epoch, camera)
+        self._mode_by_node[sample.node_id] = NodeMode(
+            sample.session_id,
+            sample.stream_epoch,
+            sample.control_generation,
+            camera,
+        )
         descriptor: RigDescriptor = self.rigs.descriptor(sample.node_id)
         self._blueprints.observe_camera(sample.node_id, descriptor.entity_id, camera)
 

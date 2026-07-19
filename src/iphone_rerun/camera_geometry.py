@@ -32,8 +32,22 @@ class StreamKey:
     """Capture session containing the stream."""
     stream_epoch: int
     """Epoch within the capture session."""
+    control_generation: int
+    """Control connection generation owning the stream."""
     stream_id: str
     """Protocol stream identifier."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunIdentity:
+    """Identity of one continuous node capture run."""
+
+    session_id: str
+    """Coordinator session owning the run."""
+    control_generation: int
+    """Control connection generation owning the run."""
+    stream_epoch: int
+    """Capture epoch within the session and connection."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +58,18 @@ class NodeMode:
     """Capture session containing the mode."""
     stream_epoch: int
     """Epoch within the capture session."""
+    control_generation: int
+    """Control connection generation owning the mode."""
     camera: CameraMode | str
     """Active camera mode."""
 
-    def matches_run(self, session_id: str, stream_epoch: int) -> bool:
-        """Return whether the supplied session and epoch identify this run."""
-        return self.session_id == session_id and self.stream_epoch == stream_epoch
+    def matches_run(self, session_id: str, control_generation: int, stream_epoch: int) -> bool:
+        """Return whether the supplied identity names this exact run."""
+        return (
+            self.session_id == session_id
+            and self.control_generation == control_generation
+            and self.stream_epoch == stream_epoch
+        )
 
 
 @dataclass(frozen=True, slots=True)

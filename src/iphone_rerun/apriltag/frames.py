@@ -2,6 +2,7 @@
 
 import concurrent.futures
 from _thread import LockType
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -25,6 +26,10 @@ class DecodedVideoFrame:
     """Stable phone identity."""
     stream_id: str
     """Logical source lens stream."""
+    session_id: str
+    """Coordinator session owning the frame."""
+    control_generation: int
+    """Control connection generation that admitted the frame."""
     stream_epoch: int
     """Capture epoch owning the frame."""
     capture_id: int
@@ -76,6 +81,8 @@ class IncrementalH264Decoder:
                 DecodedVideoFrame(
                     node_id=sample.node_id,
                     stream_id=sample.stream_id,
+                    session_id=sample.session_id,
+                    control_generation=sample.control_generation,
                     stream_epoch=sample.stream_epoch,
                     capture_id=sample.capture_id,
                     source_timestamp_ns=timestamp_ns,
@@ -92,7 +99,7 @@ class FrameTapStats:
     offered: int
     """Input access units offered by the logging path."""
     dropped: int
-    """Pending access units replaced before decode."""
+    """Decoded callback candidates replaced by a newer decoded frame."""
     decoded: int
     """Frames returned by the incremental decoder."""
     emitted: int
@@ -103,7 +110,7 @@ class FrameTapStats:
 
 @dataclass(slots=True)
 class LatestFrameTap:
-    """Offloaded, size-one frame handoff with low-rate decoded callbacks."""
+    """Ordered decode followed by a size-one decoded-frame callback handoff."""
 
     decoder: FrameDecoder
     """Incremental decoder used only by the executor worker."""
@@ -119,10 +126,16 @@ class LatestFrameTap:
     """Small state lock never held during decode or callbacks."""
     _idle: Event = field(default_factory=Event)
     """Signals that no worker or pending sample remains."""
-    _pending: VideoSampleEvent | None = None
-    """Latest access unit waiting for the worker."""
-    _worker_running: bool = False
-    """Whether one executor drain owns this tap."""
+    _samples: deque[VideoSampleEvent] = field(default_factory=deque)
+    """Every compressed access unit waiting for ordered decode."""
+    _pending_frame: DecodedVideoFrame | None = None
+    """Latest sampled decoded frame waiting for the callback worker."""
+    _decode_running: bool = False
+    """Whether one executor worker owns ordered compressed decode."""
+    _callback_running: bool = False
+    """Whether one executor worker owns decoded-frame callbacks."""
+    _retired: bool = False
+    """Whether this tap rejects new work after run transition or freeze."""
     _last_emitted_key: tuple[int, int] | None = None
     """Last emitted epoch and node timestamp."""
     _offered: int = 0
@@ -145,15 +158,23 @@ class LatestFrameTap:
     def offer(self, sample: VideoSampleEvent) -> None:
         """Offer an access unit in constant time without decoding inline."""
         with self._lock:
-            self._offered += 1
-            if self._pending is not None:
-                self._dropped += 1
-            self._pending = sample
-            self._idle.clear()
-            if self._worker_running:
+            if self._retired:
                 return
-            self._worker_running = True
-            self.executor.submit(self._drain)
+            self._offered += 1
+            self._samples.append(sample)
+            self._idle.clear()
+            if self._decode_running:
+                return
+            self._decode_running = True
+            self.executor.submit(self._drain_decode)
+
+    def retire(self) -> None:
+        """Stop accepting work and discard queued callback work."""
+        with self._lock:
+            self._retired = True
+            self._samples.clear()
+            self._pending_frame = None
+            self._set_idle_if_drained()
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         """Wait until all currently offered work has drained."""
@@ -170,19 +191,15 @@ class LatestFrameTap:
                 errors=self._errors,
             )
 
-    def _drain(self) -> None:
-        """Decode the latest pending sample until the size-one handoff is empty."""
+    def _drain_decode(self) -> None:
+        """Feed every queued compressed access unit to one decoder in order."""
         while True:
             with self._lock:
-                sample: VideoSampleEvent | None = self._pending
-                self._pending = None
-            if sample is None:
-                with self._lock:
-                    if self._pending is not None:
-                        continue
-                    self._worker_running = False
-                    self._idle.set()
-                return
+                if not self._samples:
+                    self._decode_running = False
+                    self._set_idle_if_drained()
+                    return
+                sample: VideoSampleEvent = self._samples.popleft()
             try:
                 frames: list[DecodedVideoFrame] = self.decoder.decode(sample)
                 with self._lock:
@@ -190,16 +207,61 @@ class LatestFrameTap:
                 for frame in frames:
                     if not self._should_emit(frame):
                         continue
-                    self.on_frame(frame)
-                    with self._lock:
-                        self._emitted += 1
+                    self._offer_decoded(frame)
             except BeartypeException:
                 raise
             except Exception as error:
+                self._report_error(error)
+
+    def _offer_decoded(self, frame: DecodedVideoFrame) -> None:
+        """Apply latest-wins only after ordered incremental decoding."""
+        with self._lock:
+            if self._retired:
+                return
+            if self._pending_frame is not None:
+                self._dropped += 1
+            self._pending_frame = frame
+            self._idle.clear()
+            if self._callback_running:
+                return
+            self._callback_running = True
+            self.executor.submit(self._drain_callbacks)
+
+    def _drain_callbacks(self) -> None:
+        """Invoke detection callbacks from a size-one decoded-frame handoff."""
+        while True:
+            with self._lock:
+                frame: DecodedVideoFrame | None = self._pending_frame
+                self._pending_frame = None
+                if frame is None:
+                    self._callback_running = False
+                    self._set_idle_if_drained()
+                    return
+            try:
+                self.on_frame(frame)
                 with self._lock:
-                    self._errors += 1
-                if self.on_error is not None:
-                    self.on_error(error)
+                    self._emitted += 1
+            except BeartypeException:
+                raise
+            except Exception as error:
+                self._report_error(error)
+
+    def _report_error(self, error: Exception) -> None:
+        """Count and report one contained decode or callback failure."""
+        with self._lock:
+            self._errors += 1
+        if self.on_error is not None:
+            self.on_error(error)
+
+    def _set_idle_if_drained(self) -> None:
+        """Set the idle event when neither stage owns or queues work."""
+        if (
+            not self._decode_running
+            and not self._callback_running
+            and not self._samples
+            and self._pending_frame is None
+        ):
+            self._idle.set()
 
     def _should_emit(self, frame: DecodedVideoFrame) -> bool:
         """Apply the node-clock low-rate sampling interval."""

@@ -41,10 +41,16 @@ class DepthMapSnapshot:
     """Capture session owning the map."""
     stream_epoch: int
     """Stream epoch owning the map."""
+    control_generation: int
+    """Control connection generation owning the map."""
 
-    def matches_run(self, session_id: str, stream_epoch: int) -> bool:
+    def matches_run(self, session_id: str, control_generation: int, stream_epoch: int) -> bool:
         """Return whether calibration and depth metadata share a run."""
-        return self.session_id == session_id and self.stream_epoch == stream_epoch
+        return (
+            self.session_id == session_id
+            and self.control_generation == control_generation
+            and self.stream_epoch == stream_epoch
+        )
 
 
 @dataclass(slots=True)
@@ -81,16 +87,35 @@ class DualRigLogger:
     def log_motion_pose(self, sample: MotionAttitudeEvent, time_seconds: float) -> None:
         """Ignore CoreMotion attitude because dual rigs are static before alignment."""
 
+    def reset_run(self, node_id: str) -> None:
+        """Discard calibrations and depth state owned by a superseded node run."""
+        self.calibrations_by_stream = {
+            key: value for key, value in self.calibrations_by_stream.items() if key.node_id != node_id
+        }
+        self._logged_calibrations_by_stream = {
+            key: value for key, value in self._logged_calibrations_by_stream.items() if key.node_id != node_id
+        }
+        self.lowres_pinhole_by_node.pop(node_id, None)
+        self.last_depth_by_node.pop(node_id, None)
+
     def cache_calibration(self, calibration: CalibrationEvent) -> DepthMapSnapshot | None:
         """Cache calibration and return matching depth metadata for backfill."""
         key: StreamKey = StreamKey(
-            calibration.node_id, calibration.session_id, calibration.stream_epoch, calibration.stream_id
+            calibration.node_id,
+            calibration.session_id,
+            calibration.stream_epoch,
+            calibration.control_generation,
+            calibration.stream_id,
         )
         self.calibrations_by_stream[key] = calibration
         if calibration.stream_id != DEPTH_LIDAR:
             return None
         depth: DepthMapSnapshot | None = self.last_depth_by_node.get(calibration.node_id)
-        if depth is not None and depth.matches_run(calibration.session_id, calibration.stream_epoch):
+        if depth is not None and depth.matches_run(
+            calibration.session_id,
+            calibration.control_generation,
+            calibration.stream_epoch,
+        ):
             return depth
         return None
 
@@ -99,17 +124,31 @@ class DualRigLogger:
         if calibration.stream_id == DEPTH_LIDAR:
             return
         key: StreamKey = StreamKey(
-            calibration.node_id, calibration.session_id, calibration.stream_epoch, calibration.stream_id
+            calibration.node_id,
+            calibration.session_id,
+            calibration.stream_epoch,
+            calibration.control_generation,
+            calibration.stream_id,
         )
         mode: NodeMode | None = mode_by_node.get(calibration.node_id)
-        if mode is not None and mode.matches_run(calibration.session_id, calibration.stream_epoch):
+        if mode is not None and mode.matches_run(
+            calibration.session_id,
+            calibration.control_generation,
+            calibration.stream_epoch,
+        ):
             if self._logged_calibrations_by_stream.get(key) != calibration:
                 self._log_stream_calibration(calibration)
                 self._logged_calibrations_by_stream[key] = calibration
 
     def log_video_calibration(self, sample: VideoSampleEvent) -> None:
         """Emit calibration immediately before its first matching video sample."""
-        key: StreamKey = StreamKey(sample.node_id, sample.session_id, sample.stream_epoch, sample.stream_id)
+        key: StreamKey = StreamKey(
+            sample.node_id,
+            sample.session_id,
+            sample.stream_epoch,
+            sample.control_generation,
+            sample.stream_id,
+        )
         calibration: CalibrationEvent | None = self.calibrations_by_stream.get(key)
         if calibration is not None and self._logged_calibrations_by_stream.get(key) != calibration:
             self._log_stream_calibration(calibration)
@@ -123,6 +162,7 @@ class DualRigLogger:
             source_timestamp_ns=sample.source_timestamp_ns,
             session_id=sample.session_id,
             stream_epoch=sample.stream_epoch,
+            control_generation=sample.control_generation,
         )
         self.last_depth_by_node[sample.node_id] = depth
         return depth
@@ -131,11 +171,12 @@ class DualRigLogger:
         self,
         node_id: str,
         session_id: str,
+        control_generation: int,
         stream_epoch: int,
         depth: DepthMapSnapshot,
     ) -> None:
         """Scale reported LiDAR reference intrinsics to one delivered map."""
-        key: StreamKey = StreamKey(node_id, session_id, stream_epoch, DEPTH_LIDAR)
+        key: StreamKey = StreamKey(node_id, session_id, stream_epoch, control_generation, DEPTH_LIDAR)
         calibration: CalibrationEvent | None = self.calibrations_by_stream.get(key)
         if calibration is None:
             return
@@ -162,7 +203,11 @@ class DualRigLogger:
         for calibration in self.calibrations_by_stream.values():
             if calibration.stream_id.startswith("video/"):
                 mode: NodeMode | None = mode_by_node.get(calibration.node_id)
-                if mode is not None and mode.matches_run(calibration.session_id, calibration.stream_epoch):
+                if mode is not None and mode.matches_run(
+                    calibration.session_id,
+                    calibration.control_generation,
+                    calibration.stream_epoch,
+                ):
                     self._log_stream_calibration(calibration)
 
     def _log_stream_calibration(self, calibration: CalibrationEvent) -> None:

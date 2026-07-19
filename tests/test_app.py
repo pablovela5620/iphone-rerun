@@ -1,6 +1,7 @@
 """Lifecycle tests for the coordinator application runtime."""
 
 import asyncio
+from pathlib import Path
 import threading
 import time
 from dataclasses import replace
@@ -12,6 +13,7 @@ import iphone_rerun.app as app_module
 from iphone_rerun.alignment import AlignmentCoordinator
 from iphone_rerun.app import MODE_POLICIES, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
+from iphone_rerun.fanout import ChunkFanout
 from iphone_rerun.logging_queue import LoggingEnvelope
 from iphone_rerun.node_health import CoordinatorHealth, NodeHealth
 from iphone_rerun.samples import (
@@ -530,6 +532,39 @@ def test_rotation_failure_keeps_current_recording(
     assert "rotation failed" in capsys.readouterr().out
 
 
+def test_rotation_retires_alignment_generation_after_failed_drain() -> None:
+    """A wedged alignment worker is fenced before the viewer recording rotates."""
+    calls: list[str] = []
+
+    class BoundaryLogger(RecordingLogger):
+        def rotate_recording(self, _camera_mode: str | None = None) -> str:
+            calls.append("rotate")
+            self.recording_id = "recording-2"
+            return self.recording_id
+
+    class StuckAlignment(AlignmentCoordinator):
+        def __init__(self) -> None:
+            pass
+
+        def wait_idle(self) -> bool:
+            calls.append("wait")
+            return False
+
+        def retire_generation(self) -> None:
+            calls.append("retire")
+
+        def persist(self) -> None:
+            calls.append("persist")
+
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=BoundaryLogger(),
+        alignment=StuckAlignment(),
+    )
+
+    assert runtime._rotate_recording([CameraMode.ARKIT])
+    assert calls == ["wait", "retire", "persist", "rotate"]
+
+
 def test_stale_dispatch_updates_association_through_one_generation_gate() -> None:
     """A stale direct dispatch keeps association state but emits no logger calls."""
     logger: RecordingLogger = RecordingLogger()
@@ -591,7 +626,7 @@ def test_calibration_is_generation_stamped_and_logged_by_worker() -> None:
     envelope: LoggingEnvelope | None = runtime._logging_queue.get(timeout=0.0)
     assert envelope is not None and envelope.recording_generation == 4
     assert envelope.camera is None
-    assert envelope.control_generation is None
+    assert envelope.control_generation == calibration.control_generation
     runtime._log_event(envelope)
     assert logger.calibrations == [calibration]
 
@@ -647,6 +682,33 @@ def test_receive_latency_tracks_only_oldest_sample_since_drain() -> None:
     runtime._track_receive(5.0)
 
     assert runtime._oldest_pending_receive_monotonic == 4.0
+
+
+def test_rrd_tee_enforces_cap_against_existing_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Append-mode tee accounting includes existing bytes and never crosses the cap."""
+    class ReplayLogger(RecordingLogger):
+        def replay_static_state(self) -> None:
+            pass
+
+    path: Path = tmp_path / "evidence.rrd"
+    path.write_bytes(b"1234")
+    fanout: ChunkFanout = ChunkFanout()
+    runtime: CoordinatorRuntime = make_runtime(logger=ReplayLogger(), fanout=fanout)
+    monkeypatch.setattr(app_module, "RRD_TEE_MAX_BYTES", 5)
+    tee_thread: threading.Thread = threading.Thread(target=runtime._tee_rrd_forever, args=(path,))
+    tee_thread.start()
+    deadline: float = time.monotonic() + 1.0
+    while fanout.subscriber_count() == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    fanout.publish(b"abcd")
+    runtime._stop_event.set()
+    tee_thread.join(timeout=1.5)
+
+    assert not tee_thread.is_alive()
+    assert path.read_bytes() == b"1234a"
 
 
 def test_imu_admission_returns_promptly_while_depth_logging_is_slow() -> None:

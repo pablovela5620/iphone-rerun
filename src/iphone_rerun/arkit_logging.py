@@ -100,6 +100,23 @@ class ArkitNodeLogger:
         """Discard replay state invalidated by a mode or run transition."""
         self.replay_by_node.pop(node_id, None)
 
+    def reset_run(self, node_id: str) -> None:
+        """Discard every ARKit state value owned by a superseded node run."""
+        self.replay_by_node.pop(node_id, None)
+        self._anchor_by_node.pop(node_id, None)
+        self._last_calibration_by_world = {
+            key: value for key, value in self._last_calibration_by_world.items() if key[0] != node_id
+        }
+        self._last_lowres_calibration_by_world = {
+            key: value for key, value in self._last_lowres_calibration_by_world.items() if key[0] != node_id
+        }
+        self._trajectory_by_world = {
+            key: value for key, value in self._trajectory_by_world.items() if key[0] != node_id
+        }
+        self._trajectory_pose_count_by_world = {
+            key: value for key, value in self._trajectory_pose_count_by_world.items() if key[0] != node_id
+        }
+
     def update_replay_time(self, node_id: str, stream_epoch: int, time_seconds: float) -> None:
         """Advance a current snapshot to the time of a matching video sample."""
         snapshot: ReplaySnapshot | None = self.replay_by_node.get(node_id)

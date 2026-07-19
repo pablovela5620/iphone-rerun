@@ -3,6 +3,7 @@
 import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -236,7 +237,7 @@ class ControlSession:
             elif message_type == "calibration":
                 event: CalibrationEvent
                 for event in self.health.apply_calibration(node_id, message.calibration):
-                    self.on_calibration(event)
+                    self.on_calibration(replace(event, control_generation=connection.generation))
             elif message_type == "time_pong" and connection.time_sync is not None:
                 connection.time_sync.handle_pong(message.time_pong, coordinator_receive_ns)
 

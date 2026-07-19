@@ -330,3 +330,24 @@ def test_pose_convergence_freezes_on_consensus_despite_mirror_outliers() -> None
     assert snapshot.state == "frozen"
     # The frozen pose fuses only the consensus cluster, not the flips.
     assert np.linalg.norm(snapshot.pose[:3, 3] - np.asarray([1.0, 2.0, 3.0])) < 0.01  # type: ignore[index]
+
+
+def test_pose_convergence_requires_pairwise_translation_consensus() -> None:
+    """Median-near poses cannot freeze when opposite members exceed the pair gate."""
+    convergence: PoseConvergence = PoseConvergence(
+        min_solves=3,
+        window_size=3,
+        max_translation_spread_m=0.02,
+        max_rotation_spread_deg=1.5,
+    )
+    snapshot: PoseConvergenceSnapshot | None = None
+    for offset_m in (-0.019, 0.0, 0.019):
+        snapshot = convergence.add(
+            _transform(np.eye(3, dtype=np.float64), (offset_m, 0.0, 0.0)),
+            n_tags=10,
+            reproj_rmse_px=0.3,
+        )
+
+    assert snapshot is not None
+    assert snapshot.state == "converging"
+    assert snapshot.spread.translation_m == 0.038

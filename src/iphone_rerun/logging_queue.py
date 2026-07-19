@@ -67,11 +67,11 @@ class LoggingEnvelope:
         event: CalibrationEvent,
         recording_generation: int,
     ) -> "LoggingEnvelope":
-        """Build an envelope whose sample-only admission context is absent."""
+        """Build an envelope with the calibration's Control ownership."""
         return cls(
             event=event,
             camera=None,
-            control_generation=None,
+            control_generation=event.control_generation,
             recording_generation=recording_generation,
         )
 

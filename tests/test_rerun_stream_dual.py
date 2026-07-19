@@ -124,6 +124,7 @@ def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layo
         source_timestamp_ns=10_000_000_000,
         session_id="session",
         stream_epoch=1,
+        control_generation=0,
     )
 
     recording.logs.clear()

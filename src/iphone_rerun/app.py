@@ -301,6 +301,7 @@ class CoordinatorRuntime:
         self._closing: bool = False
         self._closed: bool = False
         self._worker_threads: list[threading.Thread] = []
+        self._tee_thread: threading.Thread | None = None
         self._latency_lock: LockType = threading.Lock()
         self._oldest_pending_receive_monotonic: float | None = None
         self._receive_to_viewer_ms: deque[float] = deque(maxlen=LATENCY_WINDOW)
@@ -377,6 +378,7 @@ class CoordinatorRuntime:
                 daemon=True,
             )
             self._worker_threads.append(tee_thread)
+            self._tee_thread = tee_thread
             tee_thread.start()
 
     def _run_event_loop(self) -> None:
@@ -405,7 +407,9 @@ class CoordinatorRuntime:
                 try:
                     alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
                     if alignment is not None:
-                        alignment.wait_idle()
+                        alignment_drained: bool = alignment.wait_idle()
+                        if not alignment_drained:
+                            alignment.retire_generation()
                         alignment.persist()
                     recording_id: str = self.logger.rotate_recording(camera_modes)
                 except Exception as error:
@@ -657,21 +661,28 @@ class CoordinatorRuntime:
         unbounded tee once filled the coordinator's disk mid-capture.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
-        written: int = 0
+        written: int = path.stat().st_size if path.exists() else 0
+        if written >= RRD_TEE_MAX_BYTES:
+            print(
+                f"rrd tee: stopped at {written / 1e9:.1f} GB cap ({path})",
+                flush=True,
+            )
+            return
         with path.open("ab") as sink:
             for chunk in stream_from(
                 self.fanout,
                 on_subscribed=self.logger.replay_static_state,
+                stop_event=self._stop_event,
             ):
-                sink.write(chunk)
-                written += len(chunk)
+                remaining: int = RRD_TEE_MAX_BYTES - written
+                accepted: bytes = chunk[:remaining]
+                sink.write(accepted)
+                written += len(accepted)
                 if written >= RRD_TEE_MAX_BYTES:
                     print(
                         f"rrd tee: stopped at {written / 1e9:.1f} GB cap ({path})",
                         flush=True,
                     )
-                    return
-                if self._stop_event.is_set():
                     return
 
     def start_capture(self) -> str:
@@ -753,6 +764,9 @@ class CoordinatorRuntime:
                     self.thread.join(timeout=10.0)
                     for worker_thread in self._worker_threads:
                         worker_thread.join(timeout=2.0)
+                    tee_thread: threading.Thread | None = getattr(self, "_tee_thread", None)
+                    if tee_thread is not None:
+                        tee_thread.join()
                     alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
                     if alignment is not None:
                         alignment.close()

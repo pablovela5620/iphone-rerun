@@ -29,6 +29,8 @@ class CalibrationEvent:
     """Column-major 4x4 camera-to-parent transform, or empty when absent."""
     calibration_id: int
     """Node-owned calibration revision within the session."""
+    control_generation: int = 0
+    """Control connection generation that admitted the calibration."""
 
     @classmethod
     def from_camera_proto(
@@ -38,6 +40,7 @@ class CalibrationEvent:
         node_id: str = "",
         session_id: str = "",
         stream_epoch: int = 0,
+        control_generation: int = 0,
     ) -> "CalibrationEvent":
         """Build a domain calibration from one camera protobuf."""
         return cls(
@@ -59,6 +62,7 @@ class CalibrationEvent:
                 else ()
             ),
             calibration_id=camera.calibration_id,
+            control_generation=control_generation,
         )
 
 

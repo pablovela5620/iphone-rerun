@@ -98,12 +98,10 @@ async def test_control_handshake_returns_process_session_and_auto_start(
 
     call = coordinator_stub.Control(messages())
     welcome_message: control_pb2.CoordinatorMessage = await call.read()
-    stop_message: control_pb2.CoordinatorMessage = await call.read()
     command_message: control_pb2.CoordinatorMessage = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
     assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_6
-    assert stop_message.command.type == control_pb2.COMMAND_TYPE_STOP
     assert command_message.command.type == control_pb2.COMMAND_TYPE_START
     assert command_message.command.command_id
     assert coordinator.health.nodes["phone-1"].node_id == "phone-1"
@@ -220,8 +218,8 @@ async def test_sync_history_survives_disconnect_before_capture_report(
 
 
 @pytest.mark.anyio
-async def test_inactive_capture_stops_recording_replayed_by_reconnecting_node() -> None:
-    """A fresh welcome reconciles a still-recording node to inactive state."""
+async def test_welcome_adopts_active_recording_after_coordinator_restart() -> None:
+    """A fresh session reattaches to recording work that it did not stop."""
     coordinator: CoordinatorServer = CoordinatorServer()
     requests_finished: asyncio.Event = asyncio.Event()
 
@@ -231,7 +229,7 @@ async def test_inactive_capture_stops_recording_replayed_by_reconnecting_node() 
                 protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
                 recording=control_pb2.RecordingState(
-                    recording_id="orphaned-recording",
+                    recording_id="surviving-recording",
                     active=True,
                 ),
             )
@@ -239,13 +237,65 @@ async def test_inactive_capture_stops_recording_replayed_by_reconnecting_node() 
         await requests_finished.wait()
 
     responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
-        messages(), PeerContext("peer-reconnect-stop")
+        messages(), PeerContext("peer-restart-adopt")
+    )
+    try:
+        assert (await anext(responses)).WhichOneof("msg") == "welcome"
+        command: control_pb2.CoordinatorMessage = await anext(responses)
+        assert command.command.type == control_pb2.COMMAND_TYPE_START
+        assert command.command.command_id == coordinator.health.capture.capture_id
+        assert coordinator.health.capture.active
+    finally:
+        requests_finished.set()
+        await responses.aclose()
+
+
+@pytest.mark.anyio
+async def test_welcome_replays_stop_for_recording_stopped_in_current_session() -> None:
+    """A superseding welcome still receives a STOP lost by its predecessor."""
+    coordinator: CoordinatorServer = CoordinatorServer()
+    original: NodeConnection = NodeConnection(
+        token="original",
+        queue=asyncio.Queue(),
+        peer="original-peer",
+        hello=control_pb2.NodeHello(
+            node_id="phone-1",
+            recording=control_pb2.RecordingState(
+                recording_id="session-recording",
+                active=True,
+            ),
+        ),
+        generation=1,
+    )
+    coordinator._register_node(original)
+    await coordinator.start_capture()
+    original.queue.get_nowait()
+    stop_id: str = await coordinator.stop_capture()
+    original.queue.get_nowait()
+    requests_finished: asyncio.Event = asyncio.Event()
+
+    async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
+        yield control_pb2.NodeMessage(
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
+                node_id="phone-1",
+                recording=control_pb2.RecordingState(
+                    recording_id="session-recording",
+                    active=True,
+                ),
+            )
+        )
+        await requests_finished.wait()
+
+    responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
+        messages(), PeerContext("peer-superseding-stop")
     )
     try:
         assert (await anext(responses)).WhichOneof("msg") == "welcome"
         command: control_pb2.CoordinatorMessage = await anext(responses)
         assert command.command.type == control_pb2.COMMAND_TYPE_STOP
-        assert command.command.command_id
+        assert command.command.command_id == stop_id
+        assert not coordinator.health.capture.active
     finally:
         requests_finished.set()
         await responses.aclose()

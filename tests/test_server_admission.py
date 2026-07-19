@@ -489,9 +489,7 @@ async def test_unknown_camera_auto_start_admits_and_logs_advertised_video(
         camera="vendor-camera",
         video_stream_id="video/vendor-camera",
     ) as control:
-        stop: control_pb2.CoordinatorMessage = await control.read()
         command: control_pb2.CoordinatorMessage = await control.read()
-        assert stop.command.type == control_pb2.COMMAND_TYPE_STOP
         assert command.command.type == control_pb2.COMMAND_TYPE_START
 
         async def samples() -> AsyncIterator[video_pb2.VideoSample]:

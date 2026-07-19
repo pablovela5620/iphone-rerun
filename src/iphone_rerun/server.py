@@ -267,6 +267,8 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Single capture preparation shared by concurrent START callers."""
         self._inactive_stop_command_id: str = ""
         """Idempotent STOP replayed while the desired capture state is inactive."""
+        self._session_stopped_recordings: set[tuple[str, str]] = set()
+        """Node/recording pairs explicitly stopped by this coordinator session."""
         self._capture_recording_ids: set[str] = set()
         self._capture_node_ids: set[str] = set()
         self._capture_sync_by_node: dict[str, CaptureSyncStats] = {}
@@ -574,6 +576,16 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 raise RuntimeError("capture is not active")
             stopped_capture: CaptureStatus = self._capture
             self._inactive_stop_command_id = command_id
+            for node_id in self._connections:
+                health: NodeHealth | None = self._health_by_node.get(node_id)
+                if (
+                    health is not None
+                    and health.recording.active
+                    and health.recording.recording_id
+                ):
+                    self._session_stopped_recordings.add(
+                        (node_id, health.recording.recording_id)
+                    )
             self._capture = CaptureStatus(
                 active=False,
                 started_at=None,
@@ -765,15 +777,23 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                         command_id=self._capture.capture_id,
                     )
             else:
-                if hello.recording.active:
-                    if not self._inactive_stop_command_id:
-                        self._inactive_stop_command_id = uuid4().hex
+                recording_was_stopped: bool = (
+                    hello.recording.active
+                    and (node_id, hello.recording.recording_id)
+                    in self._session_stopped_recordings
+                )
+                if recording_was_stopped:
                     self._enqueue_command(
                         control_pb2.COMMAND_TYPE_STOP,
                         connection,
                         command_id=self._inactive_stop_command_id,
                     )
-                if self.auto_start:
+                elif hello.recording.active:
+                    try:
+                        await self.start_capture()
+                    except RuntimeError:
+                        return
+                elif self.auto_start:
                     try:
                         await self.start_capture()
                     except RuntimeError:

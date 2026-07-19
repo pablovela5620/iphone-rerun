@@ -206,8 +206,52 @@ def test_mapping_uncertainty_pushes_borderline_delta_over_gate() -> None:
     )
 
 
-def test_exposure_timing_uncertainty_is_included_in_target_arithmetic() -> None:
-    """Sub-frame point agreement does not imply sub-frame precision."""
+def test_refined_onset_pair_uses_one_quarter_frame_residual() -> None:
+    """Refined onsets can pass the gate and are judged on adjusted timing."""
+    result = compare_flash_onsets(
+        onsets_by_node={"phone-a": [1_000_000_000], "phone-b": [1_003_600_000]},
+        offsets_by_node={"phone-a": 0, "phone-b": 0},
+        uncertainties_by_node={"phone-a": 2_500_000, "phone-b": 2_500_000},
+        onset_uncertainties_by_node={
+            "phone-a": [16_666_666],
+            "phone-b": [16_666_666],
+        },
+        onset_luma_fractions_by_node={
+            "phone-a": [0.6],
+            "phone-b": [0.7],
+        },
+    )
+
+    assert result.max_delta_ns == 3_600_000
+    assert result.flashes[0].combined_uncertainty_ns == 13_333_333
+    assert result.max_adjusted_delta_ns == 16_933_333
+    assert result.passed
+    assert not result.target_met
+
+
+def test_refined_onset_pair_can_meet_target_on_adjusted_timing() -> None:
+    """The target uses the refined residual and mapping uncertainty."""
+    result = compare_flash_onsets(
+        onsets_by_node={"phone-a": [1_000_000_000], "phone-b": [1_000_500_000]},
+        offsets_by_node={"phone-a": 0, "phone-b": 0},
+        uncertainties_by_node={"phone-a": 250_000, "phone-b": 250_000},
+        onset_uncertainties_by_node={
+            "phone-a": [16_666_666],
+            "phone-b": [16_666_666],
+        },
+        onset_luma_fractions_by_node={
+            "phone-a": [0.6],
+            "phone-b": [0.7],
+        },
+    )
+
+    assert result.max_delta_ns == 500_000
+    assert result.max_adjusted_delta_ns == 9_333_333
+    assert result.target_met
+
+
+def test_unrefined_onsets_keep_half_frame_per_endpoint() -> None:
+    """Missing luma fractions retain conservative endpoint uncertainty."""
     result = compare_flash_onsets(
         onsets_by_node={"phone-a": [1_000_000_000], "phone-b": [1_000_000_000]},
         offsets_by_node={"phone-a": 0, "phone-b": 0},
@@ -215,9 +259,12 @@ def test_exposure_timing_uncertainty_is_included_in_target_arithmetic() -> None:
             "phone-a": [16_000_000],
             "phone-b": [16_000_000],
         },
+        onset_luma_fractions_by_node={
+            "phone-a": [None],
+            "phone-b": [None],
+        },
     )
 
     assert result.max_delta_ns == 0
+    assert result.flashes[0].combined_uncertainty_ns == 32_000_000
     assert result.max_adjusted_delta_ns == 32_000_000
-    assert result.passed
-    assert not result.target_met

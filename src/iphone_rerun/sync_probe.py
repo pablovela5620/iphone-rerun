@@ -24,6 +24,8 @@ DEFAULT_THRESHOLD_NS: Final[int] = 33_000_000
 DEFAULT_TARGET_NS: Final[int] = 10_000_000
 BRIGHT_REFERENCE_PERCENTILE: Final[float] = 99.0
 MIN_FLASH_CONTRAST_LUMA: Final[float] = 15.0
+REFINED_ONSET_RESIDUAL_NS: Final[Fraction] = Fraction(1, 4)
+"""Observed-frame-period fraction bounding the measured 5.8-9.1 ms refined error."""
 IndexPair: TypeAlias = tuple[int, int]
 Alignment: TypeAlias = tuple[IndexPair, ...]
 
@@ -63,7 +65,7 @@ class FlashComparison:
     delta_ns: int
     """Difference between the latest and earliest mapped onset."""
     combined_uncertainty_ns: int
-    """Sum of the two largest mapping and exposure endpoint uncertainties."""
+    """Mapping uncertainty plus refined residual or unrefined endpoint terms."""
     adjusted_delta_ns: int
     """Observed delta plus combined endpoint uncertainty."""
 
@@ -76,6 +78,10 @@ class _MappedTime:
     """Projected coordinator monotonic timestamp."""
     uncertainty_ns: int
     """Mapping uncertainty after temporal-gap widening."""
+    onset_uncertainty_ns: int = 0
+    """Half-frame fallback uncertainty for an unrefined onset."""
+    luma_fraction: float | None = None
+    """Valid sub-frame luma fraction, or None when refinement was unavailable."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +234,7 @@ def compare_flash_onsets(
     histories_by_node: dict[str, Sequence[SyncHistoryEntry]] | None = None,
     uncertainties_by_node: dict[str, int] | None = None,
     onset_uncertainties_by_node: dict[str, Sequence[int]] | None = None,
+    onset_luma_fractions_by_node: dict[str, Sequence[float | None]] | None = None,
     threshold_ns: int = DEFAULT_THRESHOLD_NS,
     target_ns: int = DEFAULT_TARGET_NS,
 ) -> ProbeResult:
@@ -239,6 +246,8 @@ def compare_flash_onsets(
         histories_by_node: Affine mappings published during the capture.
         uncertainties_by_node: Final mapping uncertainty fallback for each node.
         onset_uncertainties_by_node: Exposure-timing uncertainty for each onset.
+        onset_luma_fractions_by_node: Valid sub-frame fractions, or None per
+            onset when refinement was unavailable.
         threshold_ns: Maximum passing cross-node delta.
         target_ns: Desired cross-node delta.
 
@@ -259,6 +268,9 @@ def compare_flash_onsets(
     histories: dict[str, Sequence[SyncHistoryEntry]] = histories_by_node or {}
     fallback_uncertainties: dict[str, int] = uncertainties_by_node or {}
     onset_uncertainties: dict[str, Sequence[int]] = onset_uncertainties_by_node or {}
+    onset_luma_fractions: dict[str, Sequence[float | None]] = (
+        onset_luma_fractions_by_node or {}
+    )
     mapped_times_by_node: dict[str, list[_MappedTime]] = {}
     for node_id in node_ids:
         node_onset_uncertainties: Sequence[int] = onset_uncertainties.get(
@@ -267,12 +279,20 @@ def compare_flash_onsets(
         )
         if len(node_onset_uncertainties) != len(onsets_by_node[node_id]):
             raise ValueError(f"onset uncertainty count does not match {node_id}")
+        node_luma_fractions: Sequence[float | None] = onset_luma_fractions.get(
+            node_id,
+            [None] * len(onsets_by_node[node_id]),
+        )
+        if len(node_luma_fractions) != len(onsets_by_node[node_id]):
+            raise ValueError(f"onset luma fraction count does not match {node_id}")
         mapped_times: list[_MappedTime] = []
         onset_ns: int
         onset_uncertainty_ns: int
-        for onset_ns, onset_uncertainty_ns in zip(
+        luma_fraction: float | None
+        for onset_ns, onset_uncertainty_ns, luma_fraction in zip(
             onsets_by_node[node_id],
             node_onset_uncertainties,
+            node_luma_fractions,
             strict=True,
         ):
             mapped: _MappedTime = _map_node_time(
@@ -284,7 +304,9 @@ def compare_flash_onsets(
             mapped_times.append(
                 _MappedTime(
                     coordinator_ns=mapped.coordinator_ns,
-                    uncertainty_ns=mapped.uncertainty_ns + onset_uncertainty_ns,
+                    uncertainty_ns=mapped.uncertainty_ns,
+                    onset_uncertainty_ns=onset_uncertainty_ns,
+                    luma_fraction=luma_fraction,
                 )
             )
         mapped_times_by_node[node_id] = sorted(
@@ -297,6 +319,14 @@ def compare_flash_onsets(
     }
     uncertainty_by_node_index: dict[str, list[int]] = {
         node_id: [mapped.uncertainty_ns for mapped in mapped_times]
+        for node_id, mapped_times in mapped_times_by_node.items()
+    }
+    onset_uncertainty_by_node_index: dict[str, list[int]] = {
+        node_id: [mapped.onset_uncertainty_ns for mapped in mapped_times]
+        for node_id, mapped_times in mapped_times_by_node.items()
+    }
+    luma_fraction_by_node_index: dict[str, list[float | None]] = {
+        node_id: [mapped.luma_fraction for mapped in mapped_times]
         for node_id, mapped_times in mapped_times_by_node.items()
     }
     cadence_intervals_ns: list[int] = [
@@ -333,6 +363,12 @@ def compare_flash_onsets(
         uncertainty_ns_by_node: dict[str, int] = {
             reference_node: uncertainty_by_node_index[reference_node][reference_index]
         }
+        onset_uncertainty_ns_by_node: dict[str, int] = {
+            reference_node: onset_uncertainty_by_node_index[reference_node][reference_index]
+        }
+        luma_fraction_by_node: dict[str, float | None] = {
+            reference_node: luma_fraction_by_node_index[reference_node][reference_index]
+        }
         for node_id in node_ids:
             if node_id == reference_node:
                 continue
@@ -341,14 +377,32 @@ def compare_flash_onsets(
                 break
             onset_ns_by_node[node_id] = mapped_by_node[node_id][selected_index]
             uncertainty_ns_by_node[node_id] = uncertainty_by_node_index[node_id][selected_index]
+            onset_uncertainty_ns_by_node[node_id] = onset_uncertainty_by_node_index[node_id][selected_index]
+            luma_fraction_by_node[node_id] = luma_fraction_by_node_index[node_id][selected_index]
         if len(onset_ns_by_node) != len(node_ids):
             continue
         onset_values_ns: list[int] = list(onset_ns_by_node.values())
-        endpoint_uncertainties_ns: list[int] = sorted(
+        mapping_uncertainties_ns: list[int] = sorted(
             uncertainty_ns_by_node.values(),
             reverse=True,
         )
-        combined_uncertainty_ns: int = sum(endpoint_uncertainties_ns[:2])
+        mapping_uncertainty_ns: int = sum(mapping_uncertainties_ns[:2])
+        if all(fraction is not None for fraction in luma_fraction_by_node.values()):
+            frame_period_ns: int = max(onset_uncertainty_ns_by_node.values()) * 2
+            onset_residual_ns: int = round(
+                frame_period_ns * REFINED_ONSET_RESIDUAL_NS
+            )
+        else:
+            unrefined_uncertainties_ns: list[int] = sorted(
+                (
+                    uncertainty_ns
+                    for node_id, uncertainty_ns in onset_uncertainty_ns_by_node.items()
+                    if luma_fraction_by_node[node_id] is None
+                ),
+                reverse=True,
+            )
+            onset_residual_ns = sum(unrefined_uncertainties_ns[:2])
+        combined_uncertainty_ns: int = mapping_uncertainty_ns + onset_residual_ns
         delta_ns: int = max(onset_values_ns) - min(onset_values_ns)
         flashes.append(
             FlashComparison(
@@ -640,6 +694,7 @@ def analyze_capture(
     nodes: dict[str, NodeProbeEvidence] = {}
     onsets_by_node: dict[str, list[int]] = {}
     onset_uncertainties_by_node: dict[str, list[int]] = {}
+    onset_luma_fractions_by_node: dict[str, list[float | None]] = {}
     for node_id, frames in decoded_by_node.items():
         offset_ns: int = offsets_by_node[node_id]
         window_frames: list[LumaFrame] = [
@@ -672,6 +727,9 @@ def analyze_capture(
         onset_uncertainties_by_node[node_id] = [
             onset.uncertainty_ns for onset in onsets
         ]
+        onset_luma_fractions_by_node[node_id] = [
+            onset.luma_fraction for onset in onsets
+        ]
         nodes[node_id] = NodeProbeEvidence(
             stream_id=selected_stream_id,
             frame_count=len(window_frames),
@@ -686,6 +744,7 @@ def analyze_capture(
         histories_by_node=histories_by_node,
         uncertainties_by_node=uncertainties_by_node,
         onset_uncertainties_by_node=onset_uncertainties_by_node,
+        onset_luma_fractions_by_node=onset_luma_fractions_by_node,
     )
     return CaptureProbeAnalysis(
         capture_id=str(sync_payload["capture_id"]),

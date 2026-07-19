@@ -25,7 +25,7 @@ from iphone_rerun.apriltag.viz import (
 from iphone_rerun.arkit_logging import ArkitNodeLogger
 from iphone_rerun.board import AprilTagBoardSpec
 from iphone_rerun.blueprint import BlueprintSender
-from iphone_rerun.camera_geometry import NodeMode
+from iphone_rerun.camera_geometry import NodeMode, gravity_alignment_rotation
 from iphone_rerun.clock_map import (
     ClockRegistry,
     ClockSync,
@@ -159,6 +159,8 @@ class VideoLogger:
     """Whether shared-world coordinates were emitted for this recording."""
     _alignment_frozen_nodes: set[str] = field(default_factory=set)
     """Nodes whose capture-scoped alignment callback was already applied."""
+    _gravity_aligned: bool = False
+    """Whether the world was already rotated onto measured gravity up."""
     _arkit: ArkitNodeLogger = field(init=False)
     """ARKit state owner, always called under ``_lock``."""
     _dual: DualRigLogger = field(init=False)
@@ -219,6 +221,7 @@ class VideoLogger:
         self.rigs.clear()
         self._world_logged = False
         self._alignment_frozen_nodes.clear()
+        self._gravity_aligned = False
         self._arkit.reset(self.recording)
         self._dual.reset(self.recording)
         self._blueprints.reset(self.recording)
@@ -400,6 +403,20 @@ class VideoLogger:
                     freeze.world_T_rig_at_freeze,
                     relative_seconds,
                 )
+                if not self._gravity_aligned:
+                    # frozen_transform is world_T_vioworld; ARKit's vioworld +Y
+                    # is gravity up, so its image in board coordinates levels
+                    # the whole scene regardless of how the board is mounted.
+                    up_world: np.ndarray = freeze.frozen_transform[:3, :3] @ np.asarray(
+                        [0.0, 1.0, 0.0], dtype=np.float64
+                    )
+                    self.recording.log(
+                        "world",
+                        rr.Transform3D(mat3x3=gravity_alignment_rotation(up_world)),
+                        static=True,
+                    )
+                    self.recording.log("/", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+                    self._gravity_aligned = True
             else:
                 self.recording.log(
                     descriptor.path,

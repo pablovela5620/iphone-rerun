@@ -154,7 +154,9 @@ def make_composed_blueprint(layouts: Sequence[BlueprintLayout]) -> rrb.Blueprint
     return rrb.Blueprint(
         rrb.Vertical(
             rrb.Horizontal(
-                rrb.Spatial3DView(name="world", origin="/world", contents=world_contents),
+                # Rooted above /world so the gravity-alignment rotation logged
+                # ON world applies inside the view.
+                rrb.Spatial3DView(name="world", origin="/", contents=world_contents),
                 cameras,
                 column_shares=[2.0, 3.0],
             ),

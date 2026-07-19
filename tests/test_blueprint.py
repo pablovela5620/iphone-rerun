@@ -17,7 +17,7 @@ def test_single_node_blueprint_has_shared_world_camera_column_and_imu() -> None:
     imu: rrb.Horizontal = root.contents[1]
 
     assert world.name == "world"
-    assert world.origin == "/world"
+    assert world.origin == "/"
     assert world.contents == ["+ /world/**"]
     assert [view.name for view in camera_column.contents] == ["camera"]
     assert [view.name for view in imu.contents] == ["gyro", "accel"]
@@ -38,7 +38,7 @@ def test_two_nodes_use_side_by_side_camera_columns_and_one_world() -> None:
     cameras: rrb.Horizontal = top.contents[1]
 
     assert isinstance(top.contents[0], rrb.Spatial3DView)
-    assert top.contents[0].origin == "/world"
+    assert top.contents[0].origin == "/"
     assert top.contents[0].contents == ["+ /world/**"]
     assert isinstance(cameras, rrb.Horizontal)
     assert [column.name for column in cameras.contents] == ["phone-a", "phone-b"]

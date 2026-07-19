@@ -583,3 +583,40 @@ def test_flat_view_hint_prints_once_at_rejection_threshold(capsys, tmp_path: Pat
     printed: str = capsys.readouterr().out
     assert printed.count("too flat") == 1
     assert "angle the phone" in printed
+
+
+def test_arkit_freeze_gravity_aligns_world_once(tmp_path: Path) -> None:
+    """The first ARKit freeze rotates /world so measured gravity-up becomes +Y."""
+    import rerun as rr
+
+    from iphone_rerun.camera_geometry import gravity_alignment_rotation
+
+    logger, recording = fake_logger()
+    # Anchor whose vioworld +Y lands on board +X (a sideways-mounted board).
+    anchor = np.eye(4)
+    anchor[:3, :3] = np.asarray([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]).T
+    freeze = AlignmentFreeze(
+        node_id="phone-1",
+        lens="wide",
+        mode="arkit-rgb",
+        frozen_transform=anchor,
+        world_T_rig_at_freeze=np.eye(4),
+        source_timestamp_ns=1_000,
+        paired_pose_timestamp_ns=1_000,
+        intrinsics=Intrinsics.from_focal_principal_point(
+            camera_conventions="RDF", fl_x=900.0, fl_y=900.0, cx=640.0, cy=360.0,
+            width=1280, height=720,
+        ),
+        solve=BoardPoseSolve(cam_T_board=np.eye(4), reproj_rmse_px=0.2, n_tags=8),
+    )
+    logger.on_alignment_freeze(freeze)
+
+    world_transforms = [
+        archetype
+        for path, archetype, static in recording.logs
+        if path == "world" and isinstance(archetype, rr.Transform3D) and static
+    ]
+    assert len(world_transforms) == 1
+    up_world = anchor[:3, :3] @ np.asarray([0.0, 1.0, 0.0])
+    rotation = gravity_alignment_rotation(up_world)
+    np.testing.assert_allclose(rotation @ up_world, [0.0, 1.0, 0.0], atol=1e-9)

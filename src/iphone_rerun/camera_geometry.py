@@ -115,6 +115,32 @@ def pose_matrix(
     return transform_4x4
 
 
+def gravity_alignment_rotation(up_world: np.ndarray) -> np.ndarray:
+    """Return the minimal rotation mapping a measured up direction onto +Y.
+
+    The AprilTag board defines the world axes from its printed grid, which says
+    nothing about gravity — a sideways-mounted or leaning board tips the whole
+    (correct) scene over in the viewer. ARKit's VIO world is gravity-aligned,
+    so its +Y expressed in board coordinates is true physical up.
+    """
+    up: np.ndarray = np.asarray(up_world, dtype=np.float64)
+    norm: float = float(np.linalg.norm(up))
+    if not np.isfinite(norm) or norm <= 0.0:
+        raise ValueError("up_world must be a finite nonzero vector")
+    up = up / norm
+    target: np.ndarray = np.asarray([0.0, 1.0, 0.0], dtype=np.float64)
+    axis: np.ndarray = np.cross(up, target)
+    sine: float = float(np.linalg.norm(axis))
+    cosine: float = float(up @ target)
+    if sine < 1e-9:
+        return np.eye(3) if cosine > 0.0 else np.diag([1.0, -1.0, -1.0])
+    skew: np.ndarray = np.asarray(
+        [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3) + skew + skew @ skew * ((1.0 - cosine) / (sine * sine))
+
+
 def pinhole_parameters(
     name: str,
     fx: float,

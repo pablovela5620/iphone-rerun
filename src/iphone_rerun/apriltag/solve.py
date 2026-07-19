@@ -1,6 +1,7 @@
 """AprilTag board pose solving, pose fusion, and convergence."""
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Literal, TypeAlias, cast
 
@@ -244,11 +245,13 @@ def solve_board_pose(
     *,
     max_reproj_rmse_px: float = 3.0,
     prior_cam_T_board: Mat4 | None = None,
+    depth_probe: Callable[[Mat4], float | None] | None = None,
 ) -> BoardPoseSolve | None:
     """Solve ``cam_T_board`` with planar IPPE and a zero-distortion residual gate.
 
-    ``prior_cam_T_board`` resolves the planar mirror ambiguity by proximity when
-    the residuals alone cannot; without a prior, ambiguous frames are rejected.
+    ``depth_probe`` resolves the planar mirror ambiguity from registered depth.
+    When depth is unusable, ``prior_cam_T_board`` resolves it by proximity;
+    without either signal, ambiguous frames are rejected.
     """
     if not detections.tag_ids:
         return None
@@ -288,27 +291,45 @@ def solve_board_pose(
         # Planar IPPE has a two-fold mirror ambiguity near frontal viewing where
         # BOTH poses reproject almost perfectly; a flip between them moves the
         # camera by metres while staying under any residual gate. Accept only a
-        # decisive residual gap — or, given a prior pose, the solution closer to
-        # it (both mirror poses stay well under the gate, so residuals cannot
-        # break the tie but pose proximity can).
+        # decisive residual gap, registered-depth agreement, or (when depth is
+        # unusable) proximity to a prior pose.
         if runner_up_rmse_px < POSE_AMBIGUITY_RATIO * reproj_rmse_px:
-            if prior_cam_T_board is None:
-                return None
             candidate_indices: list[int] = [
                 index
                 for index, rmse_px in enumerate(rmse_by_solution)
                 if np.isfinite(rmse_px) and rmse_px <= max_reproj_rmse_px
             ]
-            prior_rotation_3x3: Float[ndarray, "3 3"] = np.asarray(
-                prior_cam_T_board[:3, :3], dtype=np.float64
-            )
-            best_index = min(
-                candidate_indices,
-                key=lambda index: rotation_error_deg(
-                    cv2.Rodrigues(np.asarray(rotation_vectors[index], dtype=np.float64))[0],
-                    prior_rotation_3x3,
-                ),
-            )
+            depth_residuals_m: list[tuple[float, int]] = []
+            if depth_probe is not None:
+                for candidate_index in candidate_indices:
+                    candidate_cam_T_board: Mat4 = np.eye(4, dtype=np.float64)
+                    candidate_cam_T_board[:3, :3] = cv2.Rodrigues(
+                        np.asarray(rotation_vectors[candidate_index], dtype=np.float64)
+                    )[0]
+                    candidate_cam_T_board[:3, 3] = np.asarray(
+                        translation_vectors[candidate_index], dtype=np.float64
+                    ).reshape(3)
+                    depth_residual_m: float | None = depth_probe(candidate_cam_T_board)
+                    if depth_residual_m is not None and np.isfinite(depth_residual_m):
+                        depth_residuals_m.append((depth_residual_m, candidate_index))
+            if depth_residuals_m:
+                winning_depth_residual_m: float
+                winning_depth_residual_m, best_index = min(depth_residuals_m)
+                if winning_depth_residual_m > 0.10:
+                    return None
+            else:
+                if prior_cam_T_board is None:
+                    return None
+                prior_rotation_3x3: Float[ndarray, "3 3"] = np.asarray(
+                    prior_cam_T_board[:3, :3], dtype=np.float64
+                )
+                best_index = min(
+                    candidate_indices,
+                    key=lambda index: rotation_error_deg(
+                        cv2.Rodrigues(np.asarray(rotation_vectors[index], dtype=np.float64))[0],
+                        prior_rotation_3x3,
+                    ),
+                )
             reproj_rmse_px = rmse_by_solution[best_index]
     rotation_3x3: Float[ndarray, "3 3"] = cv2.Rodrigues(
         np.asarray(rotation_vectors[best_index], dtype=np.float64)

@@ -1,12 +1,16 @@
 """Coordinator-side live spatial alignment tests."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+import cv2
 import numpy as np
+import pytest
 import rerun as rr
 from simplecv.camera_parameters import Intrinsics
 
+import iphone_rerun.alignment as alignment_module
 from iphone_rerun.alignment import (
     AlignmentArtifact,
     AlignmentConfig,
@@ -24,9 +28,9 @@ from iphone_rerun.apriltag.solve import BoardPoseSolve
 from iphone_rerun.board import AprilTagBoardSpec
 from iphone_rerun.camera_geometry import quaternion_rotation_matrix
 from iphone_rerun.rerun_stream import VideoLogger
-from iphone_rerun.samples import ArkitPoseEvent, CalibrationEvent
+from iphone_rerun.samples import ArkitPoseEvent, CalibrationEvent, DepthSampleEvent
 from iphone_rerun.streams import CameraMode
-from support import FakeRecording, calibration_event, fake_logger, pose_event
+from support import FakeRecording, calibration_event, depth_event, fake_logger, pose_event
 
 
 class RecordingAlignmentSink:
@@ -51,6 +55,167 @@ def _solve_for_anchor(anchor: np.ndarray, pose: ArkitPoseEvent) -> BoardPoseSolv
     rub_T_board: np.ndarray = np.linalg.inv(anchor @ _pose_matrix(pose))
     rdf_T_board: np.ndarray = rub_T_rdf @ rub_T_board
     return BoardPoseSolve(cam_T_board=rdf_T_board, reproj_rmse_px=0.25, n_tags=12)
+
+
+def test_fresh_arkit_depth_probe_honors_stride_and_invalid_pixels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh registered depth scores board corners across padded rows."""
+    coordinator: AlignmentCoordinator = AlignmentCoordinator(
+        config=AlignmentConfig(tag_rotation_deg=0, min_solves=1, window_size=1)
+    )
+    timestamp_ns: int = 10_000_000_000
+    coordinator.observe_pose(
+        pose_event(
+            timestamp_ns=timestamp_ns,
+            intrinsics=(900.0, 900.0, 640.0, 360.0),
+        )
+    )
+    board: AprilTagBoardSpec = coordinator.board
+    true_cam_T_board: np.ndarray = np.eye(4, dtype=np.float64)
+    true_cam_T_board[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    true_cam_T_board[2, 3] = 0.6
+    tag_ids: list[int] = [14, 15, 20]
+    object_points_m: np.ndarray = np.vstack(
+        [board.tag_corners_board(tag_id) for tag_id in tag_ids]
+    )
+    rotation_vector: np.ndarray = cv2.Rodrigues(true_cam_T_board[:3, :3])[0]
+    corners_px: np.ndarray = np.stack(
+        [
+            cv2.projectPoints(
+                board.tag_corners_board(tag_id),
+                rotation_vector,
+                true_cam_T_board[:3, 3],
+                np.asarray(
+                    [[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]],
+                    dtype=np.float64,
+                ),
+                None,
+            )[0].reshape(4, 2)
+            for tag_id in tag_ids
+        ]
+    )
+    detections: CameraDetections = CameraDetections(
+        label="synthetic-depth",
+        tag_ids=tag_ids,
+        corners_px=corners_px,
+    )
+    depth_width: int = 320
+    depth_height: int = 180
+    row_stride_bytes: int = depth_width * 2 + 12
+    invalid_value: int = 65_535
+    padded_depth_hw: np.ndarray = np.full(
+        (depth_height, row_stride_bytes // 2), invalid_value, dtype="<u2"
+    )
+    true_points_camera_m: np.ndarray = (
+        true_cam_T_board
+        @ np.column_stack((object_points_m, np.ones(len(object_points_m)))).T
+    ).T
+    depth_pixels_xy: np.ndarray = np.rint(
+        corners_px.reshape(-1, 2) * np.asarray([0.25, 0.25])
+    ).astype(np.int64)
+    for index, (depth_x, depth_y) in enumerate(depth_pixels_xy):
+        padded_depth_hw[depth_y, depth_x] = round(true_points_camera_m[index, 2] / 0.001)
+    padded_depth_hw[depth_pixels_xy[0, 1], depth_pixels_xy[0, 0]] = invalid_value
+    padded_depth_hw[depth_pixels_xy[1, 1], depth_pixels_xy[1, 0]] = 0
+    depth: DepthSampleEvent = replace(
+        depth_event(width=depth_width, height=depth_height, timestamp_ns=timestamp_ns),
+        row_stride_bytes=row_stride_bytes,
+        invalid_value=invalid_value,
+        data=padded_depth_hw.tobytes(),
+    )
+    coordinator.observe_depth(depth)
+    measured_residuals_m: list[float] = []
+
+    def fake_solve_board_pose(
+        observed: CameraDetections,
+        observed_board: AprilTagBoardSpec,
+        _intrinsics: Intrinsics,
+        *,
+        max_reproj_rmse_px: float,
+        prior_cam_T_board: np.ndarray | None,
+        depth_probe: Callable[[np.ndarray], float | None] | None,
+    ) -> BoardPoseSolve:
+        assert observed is detections
+        assert observed_board is board
+        assert max_reproj_rmse_px == 3.0
+        assert prior_cam_T_board is None
+        assert depth_probe is not None
+        residual_m: float | None = depth_probe(true_cam_T_board)
+        assert residual_m is not None
+        measured_residuals_m.append(residual_m)
+        return BoardPoseSolve(cam_T_board=true_cam_T_board, reproj_rmse_px=0.2, n_tags=3)
+
+    monkeypatch.setattr(alignment_module, "detect_tags", lambda *_args, **_kwargs: detections)
+    monkeypatch.setattr(alignment_module, "solve_board_pose", fake_solve_board_pose)
+    frame: DecodedVideoFrame = DecodedVideoFrame(
+        node_id="synthetic-cam",
+        stream_id="video/wide",
+        stream_epoch=1,
+        capture_id=1,
+        source_timestamp_ns=timestamp_ns,
+        gray_hw=np.zeros((720, 1280), dtype=np.uint8),
+    )
+
+    coordinator._process_frame(frame, CameraMode.ARKIT)
+
+    assert measured_residuals_m == pytest.approx([0.0], abs=0.00051)
+
+
+def test_stale_arkit_depth_preserves_ambiguous_solve_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Depth more than 250 ms from video is not offered to the pose solver."""
+    coordinator: AlignmentCoordinator = AlignmentCoordinator(
+        config=AlignmentConfig(tag_rotation_deg=0)
+    )
+    frame_timestamp_ns: int = 10_000_000_000
+    coordinator.observe_pose(
+        pose_event(
+            timestamp_ns=frame_timestamp_ns,
+            intrinsics=(900.0, 900.0, 640.0, 360.0),
+        )
+    )
+    coordinator.observe_depth(depth_event(timestamp_ns=frame_timestamp_ns - 250_000_001))
+    detections: CameraDetections = CameraDetections(
+        label="stale-depth",
+        tag_ids=[14],
+        corners_px=np.asarray(
+            [[[650.0, 350.0], [650.0, 370.0], [630.0, 370.0], [630.0, 350.0]]],
+            dtype=np.float64,
+        ),
+    )
+
+    def reject_ambiguous_solve(
+        _observed: CameraDetections,
+        _board: AprilTagBoardSpec,
+        _intrinsics: Intrinsics,
+        *,
+        max_reproj_rmse_px: float,
+        prior_cam_T_board: np.ndarray | None,
+        depth_probe: Callable[[np.ndarray], float | None] | None,
+    ) -> None:
+        assert max_reproj_rmse_px == 3.0
+        assert prior_cam_T_board is None
+        assert depth_probe is None
+        return None
+
+    monkeypatch.setattr(alignment_module, "detect_tags", lambda *_args, **_kwargs: detections)
+    monkeypatch.setattr(alignment_module, "solve_board_pose", reject_ambiguous_solve)
+    frame: DecodedVideoFrame = DecodedVideoFrame(
+        node_id="synthetic-cam",
+        stream_id="video/wide",
+        stream_epoch=1,
+        capture_id=1,
+        source_timestamp_ns=frame_timestamp_ns,
+        gray_hw=np.zeros((720, 1280), dtype=np.uint8),
+    )
+
+    coordinator._process_frame(frame, CameraMode.ARKIT)
+
+    snapshot = coordinator.snapshot("synthetic-cam", "wide")
+    assert snapshot is not None
+    assert snapshot.rejected_counts == {"solve_or_reprojection_gate": 1}
 
 
 def test_arkit_pairing_recovers_anchor_freezes_and_persists_report(tmp_path: Path) -> None:

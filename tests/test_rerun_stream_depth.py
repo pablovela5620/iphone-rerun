@@ -35,8 +35,8 @@ from support import (
 )
 
 
-def test_imu_depth_and_confidence_map_to_v45_entity_paths() -> None:
-    """Multimodal domain events use the specified scalar and camera paths."""
+def test_imu_depth_and_confidence_map_to_rig_schema_entity_paths() -> None:
+    """Multimodal events use peer IMU and low-resolution camera paths."""
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
@@ -73,8 +73,8 @@ def test_imu_depth_and_confidence_map_to_v45_entity_paths() -> None:
         path for path, archetype, _static in recording.logs if isinstance(archetype, rr.Scalars)
     ]
     assert scalar_paths[:6] == [
-        "imu/phone/accel/x", "imu/phone/accel/y", "imu/phone/accel/z",
-        "imu/phone/gyro/x", "imu/phone/gyro/y", "imu/phone/gyro/z",
+        "world/rig_00/imu_00/accel/x", "world/rig_00/imu_00/accel/y", "world/rig_00/imu_00/accel/z",
+        "world/rig_00/imu_00/gyro/x", "world/rig_00/imu_00/gyro/y", "world/rig_00/imu_00/gyro/z",
     ]
     series_styles: list[tuple[str, rr.SeriesLines, bool]] = [
         (path, archetype, static)
@@ -85,8 +85,8 @@ def test_imu_depth_and_confidence_map_to_v45_entity_paths() -> None:
     assert all(static for _path, _archetype, static in series_styles)
     assert len({style.colors.as_arrow_array().to_pylist()[0] for _path, style, _static in series_styles}) == 1
     paths: list[str] = [path for path, _archetype, _static in recording.logs]
-    assert "phone/world/camera/pinhole_lowres/depth" in paths
-    assert "phone/world/camera/pinhole_lowres/confidence" in paths
+    assert "world/rig_00/cam_00/pinhole_lowres/depth" in paths
+    assert "world/rig_00/cam_00/pinhole_lowres/confidence" in paths
 
 
 def test_depth_logs_deduplicated_scaled_lowres_pinhole() -> None:
@@ -105,7 +105,7 @@ def test_depth_logs_deduplicated_scaled_lowres_pinhole() -> None:
     lowres_logs: list[rr.Pinhole] = [
         archetype
         for path, archetype, _static in recording.logs
-        if path == "synthetic-cam/world/camera/pinhole_lowres"
+        if path == "world/rig_00/cam_00/pinhole_lowres"
     ]
     assert len(lowres_logs) == 1
     assert lowres_logs[0].image_from_camera.as_arrow_array().to_pylist() == [
@@ -125,7 +125,7 @@ def test_depth_logs_deduplicated_scaled_lowres_pinhole() -> None:
     lowres_logs = [
         archetype
         for path, archetype, _static in recording.logs
-        if path == "synthetic-cam/world/camera/pinhole_lowres"
+        if path == "world/rig_00/cam_00/pinhole_lowres"
     ]
     assert len(lowres_logs) == 2
 
@@ -156,7 +156,7 @@ def test_delayed_depth_uses_capture_matched_pose_without_regressing_replay_time(
     lowres_logs: list[rr.Pinhole] = [
         archetype
         for path, archetype, _static in recording.logs
-        if path == "synthetic-cam/world/camera/pinhole_lowres"
+        if path == "world/rig_00/cam_00/pinhole_lowres"
     ]
     assert lowres_logs[-1].image_from_camera.as_arrow_array().to_pylist() == [
         [
@@ -183,14 +183,14 @@ def test_depth_before_pose_backfills_pinhole_at_depth_time() -> None:
     pose: PoseSampleEvent = pose_event(timestamp_ns=10_100_000_000)
     logger.log_arkit_depth(depth, None)
     assert not any(
-        path == "synthetic-cam/world/camera/pinhole_lowres"
+            path == "world/rig_00/cam_00/pinhole_lowres"
         for path, _archetype, _static in recording.logs
     )
     logger.log_pose(pose)
 
     logger.log_depth_pinhole(depth, pose)
 
-    assert recording.logs[-1][0] == "synthetic-cam/world/camera/pinhole_lowres"
+    assert recording.logs[-1][0] == "world/rig_00/cam_00/pinhole_lowres"
     assert recording.times[-1] == ("video", 0.0)
     assert logger._arkit.replay_by_node["synthetic-cam"].time_seconds == pytest.approx(0.1)
 
@@ -211,12 +211,12 @@ def test_rotate_recording_clears_lowres_pinhole_dedupe_state() -> None:
     assert [
         path
         for path, _archetype, _static in rotated_recording.logs
-        if path == "synthetic-cam/world/camera/pinhole_lowres"
-    ] == ["synthetic-cam/world/camera/pinhole_lowres"]
+            if path == "world/rig_00/cam_00/pinhole_lowres"
+        ] == ["world/rig_00/cam_00/pinhole_lowres"]
 
 
-def test_unassociated_depth_uses_standalone_node_path() -> None:
-    """Depth without an exact pose association remains outside the camera tree."""
+def test_unassociated_depth_stays_under_lowres_camera_path() -> None:
+    """Depth can precede geometry without leaving the rig camera tree."""
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
@@ -241,7 +241,7 @@ def test_unassociated_depth_uses_standalone_node_path() -> None:
         ),
         None,
     )
-    assert recording.logs[0][0] == "depth/phone"
+    assert recording.logs[-1][0] == "world/rig_01/cam_00/pinhole_lowres/depth"
 
 
 def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
@@ -261,10 +261,10 @@ def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
     logged: dict[str, tuple[Any, bool]] = {
         path: (archetype, static) for path, archetype, static in recording.logs
     }
-    world: rr.ViewCoordinates = logged["synthetic-cam/world"][0]
-    transform: rr.Transform3D = logged["synthetic-cam/world/camera"][0]
-    pinhole: rr.Pinhole = logged["synthetic-cam/world/camera/pinhole"][0]
-    assert logged["synthetic-cam/world"][1] is True
+    world: rr.ViewCoordinates = logged["world"][0]
+    transform: rr.Transform3D = logged["world/rig_00"][0]
+    pinhole: rr.Pinhole = logged["world/rig_00/cam_00/pinhole"][0]
+    assert logged["world"][1] is True
     assert world.coordinates.tolist() == rr.ViewCoordinates.RIGHT_HAND_Y_UP.coordinates.tolist()
     assert transform.translation.as_arrow_array().to_pylist() == [[1.0, 2.0, 3.0]]
     assert transform.quaternion.as_arrow_array().to_pylist()[0] == pytest.approx(
@@ -279,6 +279,6 @@ def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
         [0.3]
     )
     assert isinstance(
-        logged["synthetic-cam/world/camera/pinhole/video"][0],
+        logged["world/rig_00/cam_00/pinhole/video"][0],
         rr.VideoStream,
     )

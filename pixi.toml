@@ -8,6 +8,8 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 iphone_rerun = { path = ".", editable = true }
 mcap = ">=1.3.0"
 mcap-protobuf-support = ">=0.5.3"
+kornia-rs = ">=0.1.14, <0.2"
+simplecv = { git = "https://github.com/rerun-io/examples-monorepo", subdirectory = "packages/simplecv" }
 
 # Values shared by tasks and scripts. The dev-phone UDID is discovered at
 # task time (scripts/select_device.py); export IPHONE_RERUN_DEVICE_UDID to
@@ -79,3 +81,4 @@ grpcio = ">=1.71,<2"
 grpcio-tools = ">=1.71,<2"
 protobuf = ">=5.28"
 pyserde = ">=0.24"
+opencv = ">=5.0.0,<6"

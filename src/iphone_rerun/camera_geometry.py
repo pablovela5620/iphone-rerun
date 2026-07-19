@@ -4,13 +4,16 @@ from dataclasses import dataclass
 import math
 from typing import Final, TypeAlias
 
+import numpy as np
 import rerun as rr
+from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters, rescale_intri
+from simplecv.rig import identity_extrinsics
 
 from iphone_rerun.streams import CameraMode
 
 CalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int]]
 LowresCalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int], tuple[int, int]]
-Pinhole: TypeAlias = tuple[float, float, float, float, int, int]
+Pinhole: TypeAlias = PinholeParameters
 WorldKey: TypeAlias = tuple[str, int]
 
 C_DEVICE_FROM_RIG_XYZW: Final[tuple[float, float, float, float]] = (0.0, 0.0, -(2**-0.5), 2**-0.5)
@@ -55,6 +58,8 @@ class BlueprintLayout:
 
     node_id: str
     """Node whose entities are represented by the layout."""
+    rig_id: str
+    """Recording-local rig entity identifier."""
     camera: CameraMode | str
     """Camera mode represented by the layout."""
     has_depth: bool
@@ -100,31 +105,90 @@ def motion_rig_quaternion(attitude_xyzw: tuple[float, float, float, float]) -> t
     )
 
 
+def quaternion_rotation_matrix(quaternion_xyzw: tuple[float, float, float, float]) -> np.ndarray:
+    """Return a normalized 3x3 rotation matrix for an xyzw quaternion."""
+    x: float = quaternion_xyzw[0]
+    y: float = quaternion_xyzw[1]
+    z: float = quaternion_xyzw[2]
+    w: float = quaternion_xyzw[3]
+    norm: float = math.sqrt(x * x + y * y + z * z + w * w)
+    if not math.isfinite(norm) or norm == 0.0:
+        raise ValueError("pose quaternion must be finite and non-zero")
+    x /= norm
+    y /= norm
+    z /= norm
+    w /= norm
+    return np.asarray(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def pinhole_parameters(
+    name: str,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+    *,
+    extrinsics: Extrinsics | None = None,
+) -> PinholeParameters:
+    """Build canonical simplecv pinhole parameters from on-wire calibration."""
+    intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
+        camera_conventions="RUB",
+        fl_x=fx,
+        fl_y=fy,
+        cx=cx,
+        cy=cy,
+        width=width,
+        height=height,
+    )
+    return PinholeParameters(
+        name=name,
+        extrinsics=identity_extrinsics() if extrinsics is None else extrinsics,
+        intrinsics=intrinsics,
+    )
+
+
 def calibration_key(pinhole: Pinhole) -> CalibrationKey:
     """Return the rounded intrinsics and exact resolution dedupe key."""
+    intrinsics: Intrinsics = pinhole.intrinsics
+    assert intrinsics.fl_x is not None
+    assert intrinsics.fl_y is not None
+    assert intrinsics.cx is not None
+    assert intrinsics.cy is not None
     rounded_intrinsics: tuple[int, int, int, int] = (
-        round(pinhole[0]),
-        round(pinhole[1]),
-        round(pinhole[2]),
-        round(pinhole[3]),
+        round(intrinsics.fl_x),
+        round(intrinsics.fl_y),
+        round(intrinsics.cx),
+        round(intrinsics.cy),
     )
-    return (rounded_intrinsics, (pinhole[4], pinhole[5]))
+    return (rounded_intrinsics, (intrinsics.width, intrinsics.height))
 
 
-def pinhole_archetype(fx: float, fy: float, cx: float, cy: float, width: int, height: int) -> rr.Pinhole:
-    """Build the shared camera pinhole archetype."""
+def pinhole_archetype(pinhole: PinholeParameters) -> rr.Pinhole:
+    """Build a Rerun archetype from canonical simplecv camera parameters."""
+    intrinsics: Intrinsics = pinhole.intrinsics
     return rr.Pinhole(
-        image_from_camera=[[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
-        resolution=[width, height],
+        image_from_camera=intrinsics.k_matrix,
+        resolution=[intrinsics.width, intrinsics.height],
         camera_xyz=rr.ViewCoordinates.RUB,
         image_plane_distance=0.3,
     )
 
 
-def scaled_pinhole(
-    fx: float, fy: float, cx: float, cy: float, src_w: int, src_h: int, dst_w: int, dst_h: int
-) -> Pinhole:
+def scaled_pinhole(pinhole: PinholeParameters, dst_w: int, dst_h: int) -> PinholeParameters:
     """Scale camera intrinsics from one image resolution to another."""
-    scale_x: float = dst_w / src_w
-    scale_y: float = dst_h / src_h
-    return (fx * scale_x, fy * scale_y, cx * scale_x, cy * scale_y, dst_w, dst_h)
+    intrinsics: Intrinsics = rescale_intri(pinhole.intrinsics, target_width=dst_w, target_height=dst_h)
+    return PinholeParameters(
+        name=pinhole.name,
+        extrinsics=pinhole.extrinsics,
+        intrinsics=intrinsics,
+        distortion=pinhole.distortion,
+    )

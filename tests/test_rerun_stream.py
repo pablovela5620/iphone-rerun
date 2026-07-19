@@ -8,6 +8,8 @@ from threading import Lock
 from typing import Any
 
 import rerun as rr
+from simplecv.camera_parameters import PinholeParameters
+from simplecv.rig import CameraSensor, Rig, RigPoseStream
 
 from iphone_rerun.camera_geometry import BlueprintLayout
 from iphone_rerun.clock_map import ClockRegistry, ClockSync
@@ -50,6 +52,60 @@ from support import (
 )
 
 
+def test_rig_registration_uses_join_order_and_static_identity_metadata() -> None:
+    """Joined phones receive stable rig indices while metadata retains identity."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+
+    first_rig: str = logger.register_node("phone-b", CameraMode.DUAL)
+    second_rig: str = logger.register_node("phone-a", CameraMode.ARKIT)
+
+    assert first_rig == "rig_00"
+    assert second_rig == "rig_01"
+    assert logger.register_node("phone-b", CameraMode.DUAL) == first_rig
+    assert isinstance(logger.rigs.descriptor("phone-b").rig, Rig)
+    assert logger.rigs.descriptor("phone-b").rig.index == 0
+    assert [path for path, _archetype, _static in recording.logs] == [
+        "world",
+        "world/rig_00",
+        "world/rig_01",
+    ]
+    assert all(static for _path, _archetype, static in recording.logs)
+    metadata: rr.AnyValues = recording.logs[1][1]
+    fields: dict[str, object] = {
+        str(batch.component_descriptor()): batch.as_arrow_array().to_pylist()[0]
+        for batch in metadata.as_component_batches()
+    }
+    assert fields == {
+        "schema_version": "iphone-rerun-rig:v1",
+        "node_id": "phone-b",
+        "mode": "rear-dual",
+        "reference": "cam_00",
+        "num_cameras": 2,
+    }
+
+
+def test_arkit_pose_populates_simplecv_camera_and_pose_surfaces() -> None:
+    """On-wire ARKit calibration and motion populate the canonical rig types."""
+    logger: VideoLogger
+    recording: FakeRecording
+    logger, recording = fake_logger()
+
+    logger.log_pose(pose_event(translation=(1.0, 2.0, 3.0)))
+
+    rig: Rig = logger.rigs.descriptor("synthetic-cam").rig
+    camera: CameraSensor = rig.calibration.cameras[0]
+    assert isinstance(camera, CameraSensor)
+    assert isinstance(camera.pinhole, PinholeParameters)
+    assert camera.index == 0
+    assert camera.name == "arkit"
+    assert camera.pinhole.intrinsics.width == 1920
+    assert camera.pinhole.intrinsics.height == 1080
+    assert isinstance(rig.pose_stream, RigPoseStream)
+    assert rig.pose_stream.world_t_rig.tolist() == [[1.0, 2.0, 3.0]]
+
+
 def test_dropped_pose_never_delays_or_reroutes_arkit_video() -> None:
     """Every ARKit access unit logs immediately to one mode-stable entity."""
     logger: VideoLogger
@@ -76,8 +132,8 @@ def test_dropped_pose_never_delays_or_reroutes_arkit_video() -> None:
         if isinstance(archetype, rr.VideoStream)
     ]
     assert video_paths == [
-        "synthetic-cam/world/camera/pinhole/video",
-        "synthetic-cam/world/camera/pinhole/video",
+        "world/rig_00/cam_00/pinhole/video",
+        "world/rig_00/cam_00/pinhole/video",
     ]
 
 
@@ -94,11 +150,12 @@ def test_late_join_replays_complete_node_snapshot_at_latest_time() -> None:
     logger.replay_static_state()
 
     assert [path for path, _archetype, _static in recording.logs] == [
-        "synthetic-cam/world",
-        "synthetic-cam/world/camera",
-        "synthetic-cam/world/camera/pinhole",
-        "synthetic-cam/world/camera/pinhole_lowres",
-        "synthetic-cam/world/trajectory",
+        "world",
+        "world/rig_00",
+        "world/rig_00",
+        "world/rig_00/cam_00/pinhole",
+        "world/rig_00/cam_00/pinhole_lowres",
+        "world/rig_00/trajectory",
     ]
     assert recording.logs[0][2] is True
     assert recording.times == [("video", 0.0)]
@@ -120,7 +177,7 @@ def test_ultrawide_mode_clears_stale_arkit_replay() -> None:
 
     logger.replay_static_state()
 
-    assert recording.logs == []
+    assert [path for path, _archetype, _static in recording.logs] == ["world", "world/rig_00"]
     assert recording.times == []
 
 
@@ -145,7 +202,7 @@ def test_trajectory_is_capped_and_relogged_every_sixth_pose() -> None:
     trajectory_logs: list[rr.LineStrips3D] = [
         archetype
         for path, archetype, _static in recording.logs
-        if path == "synthetic-cam/world/trajectory"
+        if path == "world/rig_00/trajectory"
     ]
     assert len(trajectory_logs) == 3
     assert trajectory_logs[-1].strips.as_arrow_array().to_pylist() == [
@@ -197,7 +254,7 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
     )
     original_recording_id: str = logger.recording_id
     assert logger._blueprints.layouts_by_node == {
-        "synthetic-cam": BlueprintLayout("synthetic-cam", CameraMode.ULTRAWIDE, False)
+        "synthetic-cam": BlueprintLayout("synthetic-cam", "rig_00", CameraMode.ULTRAWIDE, False)
     }
 
     rotated_recording_id: str = logger.rotate_recording()
@@ -212,7 +269,7 @@ def test_rotate_recording_preserves_old_tail_and_rebuilds_viewer_state() -> None
         camera=CameraMode.ULTRAWIDE,
     )
     assert logger._blueprints.layouts_by_node == {
-        "synthetic-cam": BlueprintLayout("synthetic-cam", CameraMode.ULTRAWIDE, False)
+        "synthetic-cam": BlueprintLayout("synthetic-cam", "rig_00", CameraMode.ULTRAWIDE, False)
     }
     assert logger.drain()
 
@@ -246,10 +303,10 @@ def test_unknown_mode_uses_legacy_video_entity_and_fallback_blueprint() -> None:
     )
 
     assert logger._blueprints.layouts_by_node == {
-        "synthetic-cam": BlueprintLayout("synthetic-cam", "vendor-camera", False)
+        "synthetic-cam": BlueprintLayout("synthetic-cam", "rig_00", "vendor-camera", False)
     }
     assert len(recording.blueprints) == 1
-    assert recording.logs[-1][0] == "video/synthetic-cam/ultrawide/pinhole/video"
+    assert recording.logs[-1][0] == "world/rig_00/cam_00/pinhole/video"
 
 
 def test_rotations_in_same_mode_share_application_id_with_fresh_recording_ids() -> None:
@@ -355,12 +412,12 @@ def test_sync_scalars_log_once_per_mapping_update() -> None:
     registry.set_sync("phone", ClockSync(offset_ns=3_000_000, uncertainty_ns=4_000_000))
     logger.log_pose(replace(sample, sequence=3, capture_id=3))
 
-    sync_paths: list[str] = [path for path, _archetype, _static in recording.logs if path.startswith("sync/")]
+    sync_paths: list[str] = [path for path, _archetype, _static in recording.logs if "/sync/" in path]
     assert sync_paths == [
-        "sync/phone/offset_ms",
-        "sync/phone/uncertainty_ms",
-        "sync/phone/offset_ms",
-        "sync/phone/uncertainty_ms",
+        "world/rig_00/sync/offset_ms",
+        "world/rig_00/sync/uncertainty_ms",
+        "world/rig_00/sync/offset_ms",
+        "world/rig_00/sync/uncertainty_ms",
     ]
 
 

@@ -112,8 +112,8 @@ def test_motion_attitude_rejects_invalid_quaternion(
         motion_rig_quaternion(attitude_xyzw)
 
 
-def test_motion_pose_logs_rotation_only_coordinates_once_and_replays() -> None:
-    """Dual attitude poses the rig without claiming translation or trajectory."""
+def test_motion_pose_leaves_dual_rig_implicitly_static() -> None:
+    """CoreMotion attitude never becomes a dual rig transform before alignment."""
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
@@ -140,25 +140,20 @@ def test_motion_pose_logs_rotation_only_coordinates_once_and_replays() -> None:
         log for log in recording.logs
         if type(log[1]) is type(rr.ViewCoordinates.RIGHT_HAND_Y_UP)
     ]
-    transforms: list[rr.Transform3D] = [
-        archetype for path, archetype, _static in recording.logs
-        if path == "video/phone" and isinstance(archetype, rr.Transform3D)
-    ]
     assert len(coordinate_logs) == 1
-    assert coordinate_logs[0][0] == "video"
+    assert coordinate_logs[0][0] == "world"
     assert coordinate_logs[0][2] is True
-    assert len(transforms) == 2
-    assert transforms[-1].translation is None
+    assert not any(isinstance(log[1], rr.Transform3D) for log in recording.logs)
     assert not any(isinstance(log[1], rr.LineStrips3D) for log in recording.logs)
 
     recording.logs.clear()
     logger.replay_static_state()
     replay_paths: list[str] = [path for path, _archetype, _static in recording.logs]
-    assert replay_paths == ["video", "video/phone", "video/tablet"]
+    assert replay_paths == ["world", "world/rig_00", "world/rig_01"]
 
 
-def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -> None:
-    """Dual attitude replay never survives a fallback mode transition."""
+def test_motion_pose_remains_unlogged_across_same_epoch_mode_changes() -> None:
+    """Mode transitions never create a CoreMotion-derived rig transform."""
     logger: VideoLogger
     recording: FakeRecording
     logger, recording = fake_logger()
@@ -173,9 +168,8 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
     fallback_video: VideoSampleEvent = event(encoded[0], epoch=1, timestamp_ns=2_000_000_000)
 
     logger.log_pose(motion)
-    assert "synthetic-cam" in logger._dual.motion_replay_by_node
+    assert not any(isinstance(log[1], rr.Transform3D) for log in recording.logs)
     logger.log_video(fallback_video, camera=CameraMode.ULTRAWIDE)
-    assert "synthetic-cam" not in logger._dual.motion_replay_by_node
 
     logger.log_pose(replace(
         motion,
@@ -184,7 +178,4 @@ def test_motion_replay_is_cleared_and_rebuilt_across_same_epoch_mode_changes() -
         source_timestamp_ns=3_000_000_000,
         quaternion_xyzw=(0.0, 0.0, 2**-0.5, 2**-0.5),
     ))
-    rebuilt: tuple[float, float, float, float] = logger._dual.motion_replay_by_node[
-        "synthetic-cam"
-    ].quaternion_xyzw
-    assert rebuilt == pytest.approx(motion_rig_quaternion((0.0, 0.0, 2**-0.5, 2**-0.5)))
+    assert not any(isinstance(log[1], rr.Transform3D) for log in recording.logs)

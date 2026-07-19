@@ -371,6 +371,10 @@ class CoordinatorRuntime:
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
                     return False
+                if isinstance(self.logger, VideoLogger):
+                    for connection in self.server.node_registry.connections():
+                        node_id: str = connection.hello.node_id
+                        self.logger.register_node(node_id, self.server.camera_for(node_id))
                 self._logging_generation += 1
                 self._logging_queue.discard_all()
             finally:

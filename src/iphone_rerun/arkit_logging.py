@@ -14,9 +14,11 @@ from iphone_rerun.camera_geometry import (
     WorldKey,
     calibration_key,
     pinhole_archetype,
+    pinhole_parameters,
     scaled_pinhole,
 )
 from iphone_rerun.samples import ArkitPoseEvent, ConfidenceSampleEvent, DepthSampleEvent
+from iphone_rerun.rig_schema import RigRegistry
 from iphone_rerun.streams import arkit_pinhole_entity, arkit_pinhole_lowres_entity
 
 TRAJECTORY_LOG_STRIDE: Final[int] = 6
@@ -53,8 +55,8 @@ class ArkitNodeLogger:
     """Recording receiving ARKit archetypes."""
     trajectory_capacity: int
     """Maximum positions retained per node-local world."""
-    _world_logged_by_node: set[str] = field(default_factory=set)
-    """Nodes whose static Y-up coordinates were logged."""
+    rigs: RigRegistry
+    """Recording-local node-to-rig path mapping."""
     _last_calibration_by_world: dict[WorldKey, CalibrationKey] = field(default_factory=dict)
     """Last full-resolution calibration per world."""
     _last_lowres_calibration_by_world: dict[WorldKey, LowresCalibrationKey] = field(default_factory=dict)
@@ -78,7 +80,6 @@ class ArkitNodeLogger:
     def reset(self, recording: Any) -> None:
         """Reset recording-scoped state and switch the recording sink."""
         self.recording = recording
-        self._world_logged_by_node.clear()
         self._last_calibration_by_world.clear()
         self._last_lowres_calibration_by_world.clear()
         self._trajectory_by_world.clear()
@@ -104,16 +105,20 @@ class ArkitNodeLogger:
     def log_pose(self, sample: ArkitPoseEvent, time_seconds: float) -> None:
         """Log one camera transform, calibration, and bounded trajectory."""
         previous_snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
-        prefix: str = f"{sample.node_id}/world"
-        if sample.node_id not in self._world_logged_by_node:
-            self.recording.log(prefix, rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
-            self._world_logged_by_node.add(sample.node_id)
+        rig_id: str = self.rigs.descriptor(sample.node_id).entity_id
+        prefix: str = f"world/{rig_id}"
         self._log_transform(prefix, sample.translation, sample.quaternion_xyzw)
-        pinhole: Pinhole = (*sample.intrinsics_fx_fy_cx_cy, *sample.resolution_wh)
+        pinhole: Pinhole = pinhole_parameters(
+            "arkit",
+            *sample.intrinsics_fx_fy_cx_cy,
+            *sample.resolution_wh,
+        )
+        self.rigs.set_camera(sample.node_id, 0, "arkit", pinhole)
+        self.rigs.set_pose(sample.node_id, sample.translation, sample.quaternion_xyzw)
         calibration: CalibrationKey = calibration_key(pinhole)
         world_key: WorldKey = (sample.node_id, sample.stream_epoch)
         if self._last_calibration_by_world.get(world_key) != calibration:
-            self.recording.log(arkit_pinhole_entity(sample.node_id), pinhole_archetype(*pinhole))
+            self.recording.log(arkit_pinhole_entity(rig_id), pinhole_archetype(pinhole))
             self._last_calibration_by_world[world_key] = calibration
         trajectory: deque[tuple[float, float, float]] = self._trajectory_by_world.setdefault(
             world_key, deque(maxlen=self.trajectory_capacity)
@@ -146,12 +151,17 @@ class ArkitNodeLogger:
             or pose.capture_id != sample.capture_id
         ):
             raise ValueError("depth and pose association identities differ")
-        source_pinhole: Pinhole = (*pose.intrinsics_fx_fy_cx_cy, *pose.resolution_wh)
+        source_pinhole: Pinhole = pinhole_parameters(
+            "arkit",
+            *pose.intrinsics_fx_fy_cx_cy,
+            *pose.resolution_wh,
+        )
         dedupe_value: LowresCalibrationKey = (*calibration_key(source_pinhole), (sample.width, sample.height))
         world_key: WorldKey = (sample.node_id, sample.stream_epoch)
-        lowres_pinhole: Pinhole = scaled_pinhole(*source_pinhole, sample.width, sample.height)
+        lowres_pinhole: Pinhole = scaled_pinhole(source_pinhole, sample.width, sample.height)
         if self._last_lowres_calibration_by_world.get(world_key) != dedupe_value:
-            self.recording.log(arkit_pinhole_lowres_entity(sample.node_id), pinhole_archetype(*lowres_pinhole))
+            rig_id: str = self.rigs.descriptor(sample.node_id).entity_id
+            self.recording.log(arkit_pinhole_lowres_entity(rig_id), pinhole_archetype(lowres_pinhole))
             self._last_lowres_calibration_by_world[world_key] = dedupe_value
         snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
         if snapshot is not None and snapshot.epoch == sample.stream_epoch:
@@ -160,7 +170,7 @@ class ArkitNodeLogger:
     def log_confidence(self, sample: ConfidenceSampleEvent, associated_with_depth: bool) -> None:
         """Log categorical ARKit confidence with static annotations."""
         entity_path: str = (
-            f"{arkit_pinhole_lowres_entity(sample.node_id)}/confidence"
+            f"{arkit_pinhole_lowres_entity(self.rigs.descriptor(sample.node_id).entity_id)}/confidence"
             if associated_with_depth
             else f"confidence/{sample.node_id}"
         )
@@ -177,13 +187,13 @@ class ArkitNodeLogger:
     def replay_static_state(self) -> None:
         """Re-log complete current ARKit state for every node."""
         for node_id, snapshot in sorted(self.replay_by_node.items()):
-            prefix: str = f"{node_id}/world"
+            rig_id: str = self.rigs.descriptor(node_id).entity_id
+            prefix: str = f"world/{rig_id}"
             self.recording.set_time("video", duration=snapshot.time_seconds)
-            self.recording.log(prefix, rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
             self._log_transform(prefix, snapshot.translation, snapshot.quaternion_xyzw)
-            self.recording.log(arkit_pinhole_entity(node_id), pinhole_archetype(*snapshot.pinhole))
+            self.recording.log(arkit_pinhole_entity(rig_id), pinhole_archetype(snapshot.pinhole))
             if snapshot.lowres_pinhole is not None:
-                self.recording.log(arkit_pinhole_lowres_entity(node_id), pinhole_archetype(*snapshot.lowres_pinhole))
+                self.recording.log(arkit_pinhole_lowres_entity(rig_id), pinhole_archetype(snapshot.lowres_pinhole))
             self._log_trajectory(prefix, snapshot.trajectory)
 
     def _log_transform(
@@ -191,13 +201,15 @@ class ArkitNodeLogger:
     ) -> None:
         """Log one camera transform below a node-local world prefix."""
         self.recording.log(
-            f"{prefix}/camera",
+            prefix,
             rr.Transform3D(translation=translation, quaternion=rr.Quaternion(xyzw=list(quaternion_xyzw))),
         )
 
     def _log_trajectory(self, prefix: str, trajectory: tuple[tuple[float, float, float], ...]) -> None:
         """Log one current bounded trajectory below a node-local world."""
-        node_id: str = prefix.removesuffix("/world")
+        node_id: str = next(
+            descriptor.node_id for descriptor in self.rigs.descriptors() if descriptor.path == prefix
+        )
         color_rgb: tuple[int, int, int] | None = self._color_by_node.get(node_id)
         self.recording.log(
             f"{prefix}/trajectory",

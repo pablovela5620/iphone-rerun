@@ -1,0 +1,126 @@
+== Phase B: idle drain proof — 2026-07-18 16:40:10
+== BEFORE: accepted/ on coordinator (post phase-A, pre-relaunch)
+total 1741160
+drwxr-xr-x@ 29 pablo  staff       928 Jul 18 16:39 .
+drwxr-xr-x@  3 pablo  staff        96 Jul 18 16:38 ..
+-rw-r--r--@  1 pablo  staff  32557958 Jul 18 16:38 segment-000000.mcap
+-rw-r--r--@  1 pablo  staff  32466222 Jul 18 16:38 segment-000001.mcap
+-rw-r--r--@  1 pablo  staff  32394108 Jul 18 16:38 segment-000002.mcap
+-rw-r--r--@  1 pablo  staff  32347127 Jul 18 16:38 segment-000003.mcap
+-rw-r--r--@  1 pablo  staff  32364567 Jul 18 16:39 segment-000004.mcap
+-rw-r--r--@  1 pablo  staff  32412350 Jul 18 16:39 segment-000005.mcap
+-rw-r--r--@  1 pablo  staff  32389267 Jul 18 16:39 segment-000006.mcap
+-rw-r--r--@  1 pablo  staff  32445530 Jul 18 16:39 segment-000008.mcap
+-rw-r--r--@  1 pablo  staff  32380076 Jul 18 16:39 segment-000009.mcap
+-rw-r--r--@  1 pablo  staff  31993492 Jul 18 16:39 segment-000010.mcap
+-rw-r--r--@  1 pablo  staff  32455418 Jul 18 16:39 segment-000011.mcap
+-rw-r--r--@  1 pablo  staff  33653643 Jul 18 16:39 segment-000012.mcap
+-rw-r--r--@  1 pablo  staff  34675558 Jul 18 16:39 segment-000013.mcap
+-rw-r--r--@  1 pablo  staff  34344219 Jul 18 16:39 segment-000014.mcap
+-rw-r--r--@  1 pablo  staff  34914359 Jul 18 16:39 segment-000015.mcap
+-rw-r--r--@  1 pablo  staff  34934176 Jul 18 16:39 segment-000016.mcap
+-rw-r--r--@  1 pablo  staff  34286707 Jul 18 16:39 segment-000017.mcap
+-rw-r--r--@  1 pablo  staff  34290113 Jul 18 16:39 segment-000018.mcap
+-rw-r--r--@  1 pablo  staff  34772369 Jul 18 16:39 segment-000019.mcap
+-rw-r--r--@  1 pablo  staff  32470123 Jul 18 16:39 segment-000023.mcap
+-rw-r--r--@  1 pablo  staff  32341298 Jul 18 16:39 segment-000024.mcap
+-rw-r--r--@  1 pablo  staff  32424842 Jul 18 16:39 segment-000025.mcap
+-rw-r--r--@  1 pablo  staff  32408789 Jul 18 16:39 segment-000026.mcap
+-rw-r--r--@  1 pablo  staff  31979167 Jul 18 16:39 segment-000027.mcap
+-rw-r--r--@  1 pablo  staff  32627845 Jul 18 16:39 segment-000028.mcap
+-rw-r--r--@  1 pablo  staff  32641117 Jul 18 16:39 segment-000031.mcap
+-rw-r--r--@  1 pablo  staff  32447070 Jul 18 16:39 segment-000032.mcap
+== starting coordinator WITHOUT auto-start
+coordinator pid 5837
+== relaunching iPhoneRerun on Mini1 (dual) — NO Start will be issued
+== status.json after 30s connected-idle:
+state: ready
+== AFTER: accepted/ on coordinator (idle drain, no capture running)
+coordinator-recordings/accepted/03b3475e-c304-4ef1-964c-8ca91ee8c4ba/:
+total 285720
+drwxr-xr-x@ 7 pablo  staff       224 Jul 18 16:40 .
+drwxr-xr-x@ 7 pablo  staff       224 Jul 18 16:40 ..
+-rw-r--r--@ 1 pablo  staff  30173519 Jul 18 16:40 segment-000000.mcap
+-rw-r--r--@ 1 pablo  staff  33926312 Jul 18 16:40 segment-000001.mcap
+-rw-r--r--@ 1 pablo  staff  32905994 Jul 18 16:40 segment-000002.mcap
+-rw-r--r--@ 1 pablo  staff  32269702 Jul 18 16:40 segment-000003.mcap
+-rw-r--r--@ 1 pablo  staff  14427256 Jul 18 16:40 segment-000004.mcap
+
+coordinator-recordings/accepted/04a34275-8e7b-41df-b0da-a4a7e640833b/:
+total 63088
+drwxr-xr-x@ 4 pablo  staff       128 Jul 18 16:40 .
+drwxr-xr-x@ 7 pablo  staff       224 Jul 18 16:40 ..
+-rw-r--r--@ 1 pablo  staff  15986685 Jul 18 16:40 segment-000001.mcap
+-rw-r--r--@ 1 pablo  staff  16310717 Jul 18 16:40 segment-000002.mcap
+
+coordinator-recordings/accepted/06ecb912-a5f2-47c4-82b5-8838c5f9671c/:
+total 59848
+drwxr-xr-x@ 4 pablo  staff       128 Jul 18 16:40 .
+drwxr-xr-x@ 7 pablo  staff       224 Jul 18 16:40 ..
+-rw-r--r--@ 1 pablo  staff  15916922 Jul 18 16:40 segment-000000.mcap
+-rw-r--r--@ 1 pablo  staff  14724258 Jul 18 16:40 segment-000001.mcap
+
+coordinator-recordings/accepted/0e0b131d-6df0-4a83-9a2f-aa22a3d25941/:
+total 2352776
+drwxr-xr-x@ 41 pablo  staff      1312 Jul 18 16:40 .
+drwxr-xr-x@  7 pablo  staff       224 Jul 18 16:40 ..
+-rw-r--r--@  1 pablo  staff  32557958 Jul 18 16:38 segment-000000.mcap
+-rw-r--r--@  1 pablo  staff  32466222 Jul 18 16:38 segment-000001.mcap
+-rw-r--r--@  1 pablo  staff  32394108 Jul 18 16:38 segment-000002.mcap
+-rw-r--r--@  1 pablo  staff  32347127 Jul 18 16:38 segment-000003.mcap
+-rw-r--r--@  1 pablo  staff  32364567 Jul 18 16:39 segment-000004.mcap
+-rw-r--r--@  1 pablo  staff  32412350 Jul 18 16:39 segment-000005.mcap
+-rw-r--r--@  1 pablo  staff  32389267 Jul 18 16:39 segment-000006.mcap
+-rw-r--r--@  1 pablo  staff  32445530 Jul 18 16:39 segment-000008.mcap
+-rw-r--r--@  1 pablo  staff  32380076 Jul 18 16:39 segment-000009.mcap
+-rw-r--r--@  1 pablo  staff  31993492 Jul 18 16:39 segment-000010.mcap
+-rw-r--r--@  1 pablo  staff  32455418 Jul 18 16:39 segment-000011.mcap
+-rw-r--r--@  1 pablo  staff  33653643 Jul 18 16:39 segment-000012.mcap
+-rw-r--r--@  1 pablo  staff  34675558 Jul 18 16:39 segment-000013.mcap
+-rw-r--r--@  1 pablo  staff  34344219 Jul 18 16:39 segment-000014.mcap
+-rw-r--r--@  1 pablo  staff  34914359 Jul 18 16:39 segment-000015.mcap
+-rw-r--r--@  1 pablo  staff  34934176 Jul 18 16:39 segment-000016.mcap
+-rw-r--r--@  1 pablo  staff  34286707 Jul 18 16:39 segment-000017.mcap
+-rw-r--r--@  1 pablo  staff  34290113 Jul 18 16:39 segment-000018.mcap
+-rw-r--r--@  1 pablo  staff  34772369 Jul 18 16:39 segment-000019.mcap
+-rw-r--r--@  1 pablo  staff  32470123 Jul 18 16:39 segment-000023.mcap
+-rw-r--r--@  1 pablo  staff  32341298 Jul 18 16:39 segment-000024.mcap
+-rw-r--r--@  1 pablo  staff  32424842 Jul 18 16:39 segment-000025.mcap
+-rw-r--r--@  1 pablo  staff  32408789 Jul 18 16:39 segment-000026.mcap
+-rw-r--r--@  1 pablo  staff  31979167 Jul 18 16:39 segment-000027.mcap
+-rw-r--r--@  1 pablo  staff  32627845 Jul 18 16:39 segment-000028.mcap
+-rw-r--r--@  1 pablo  staff  32641117 Jul 18 16:39 segment-000031.mcap
+-rw-r--r--@  1 pablo  staff  32447070 Jul 18 16:39 segment-000032.mcap
+-rw-r--r--@  1 pablo  staff  32010633 Jul 18 16:40 segment-000033.mcap
+-rw-r--r--@  1 pablo  staff  31944038 Jul 18 16:40 segment-000034.mcap
+-rw-r--r--@  1 pablo  staff  32314317 Jul 18 16:40 segment-000035.mcap
+-rw-r--r--@  1 pablo  staff  32468568 Jul 18 16:40 segment-000036.mcap
+-rw-r--r--@  1 pablo  staff  32218509 Jul 18 16:40 segment-000037.mcap
+-rw-r--r--@  1 pablo  staff  32393158 Jul 18 16:40 segment-000038.mcap
+-rw-r--r--@  1 pablo  staff  16528289 Jul 18 16:40 segment-000041.mcap
+-rw-r--r--@  1 pablo  staff  16768075 Jul 18 16:40 segment-000042.mcap
+-rw-r--r--@  1 pablo  staff  16757990 Jul 18 16:40 segment-000043.mcap
+-rw-r--r--@  1 pablo  staff  16704186 Jul 18 16:40 segment-000044.mcap
+-rw-r--r--@  1 pablo  staff  16737562 Jul 18 16:40 segment-000045.mcap
+-rw-r--r--@  1 pablo  staff  32610076 Jul 18 16:40 segment-000047.mcap
+
+coordinator-recordings/accepted/11512b1f-e48b-4762-bf2f-d1388f1216cb/:
+total 32080
+drwxr-xr-x@ 3 pablo  staff        96 Jul 18 16:40 .
+drwxr-xr-x@ 7 pablo  staff       224 Jul 18 16:40 ..
+-rw-r--r--@ 1 pablo  staff  16421756 Jul 18 16:40 segment-000000.mcap
+== FINAL (16:42:12, ~2min connected-idle): per-recording accepted segment counts
+03b3475e-c304-4ef1-964c-8ca91ee8c4ba: 5 segments, 140M
+04a34275-8e7b-41df-b0da-a4a7e640833b: 2 segments,  31M
+06ecb912-a5f2-47c4-82b5-8838c5f9671c: 2 segments,  29M
+0e0b131d-6df0-4a83-9a2f-aa22a3d25941: 39 segments, 1.1G
+11512b1f-e48b-4762-bf2f-d1388f1216cb: 12 segments, 326M
+207083be-8fd2-4883-96ac-d260152bd816: 2 segments,  47M
+2644a166-03bf-4ada-b140-3127bec8ea31: 23 segments, 711M
+38363f6a-2a62-4c50-b205-eb713dd508a2: 2 segments,  56M
+3e3ee401-6018-48d7-8e14-73c4afd7d70e: 1 segments,  13M
+54d6a738-6c14-4d6c-831b-c0af43d23da8: 3 segments,  87M
+55dc6a21-8b3b-4ba8-bd71-6e5b9d9d0a7d: 1 segments,  14M
+5953ae24-9b1e-4fcd-bdbd-2055322bcce4: 7 segments, 207M
+== status.json: state = ready
+== coordinator log excerpt (idle-drain uploads):

@@ -65,13 +65,23 @@ from support import (
 def test_health_snapshot_never_reports_idle_with_an_active_capture() -> None:
     """Aggregate state and capture status come from one atomic snapshot."""
     coordinator: CoordinatorServer = CoordinatorServer()
-    coordinator._ever_registered_node = True
+    coordinator.health_store.seed_node(
+        NodeHealth(session_id=coordinator.session_id, node_id="phone-1")
+    )
+    capture_status: CaptureStatus = CaptureStatus(False, None, "capture")
+    coordinator.health_store.attach_capture_hooks(
+        status_locked=lambda: capture_status,
+        adopt_node_locked=lambda _node_id, _recording_id: None,
+        note_recording_locked=lambda _recording_id: None,
+        note_estimate_locked=lambda _node_id, _estimate, _receive_ns: None,
+    )
     finished: threading.Event = threading.Event()
 
     def toggle_capture() -> None:
+        nonlocal capture_status
         for index in range(20_000):
-            with coordinator._health_lock:
-                coordinator._capture = CaptureStatus(
+            with coordinator.health_store.lock:
+                capture_status = CaptureStatus(
                     active=index % 2 == 0,
                     started_at=1.0 if index % 2 == 0 else None,
                     capture_id="capture",
@@ -109,7 +119,7 @@ async def test_video_from_peer_superseded_by_new_control_is_rejected(
     first_stub = service_pb2_grpc.CoordinatorServiceStub(first_channel)
     second_stub = service_pb2_grpc.CoordinatorServiceStub(second_channel)
     first_sample_seen: asyncio.Event = asyncio.Event()
-    coordinator._on_sample = lambda _event: first_sample_seen.set()
+    coordinator.data_streams.on_sample = lambda _event: first_sample_seen.set()
     try:
         async with live_control(first_stub):
             video_call: Any = first_stub.StreamVideo()
@@ -134,7 +144,7 @@ async def test_video_rpc_is_fenced_when_same_channel_replaces_control(
     channel: grpc.aio.Channel = grpc.aio.insecure_channel(f"127.0.0.1:{coordinator.port}")
     stub = service_pb2_grpc.CoordinatorServiceStub(channel)
     first_seen: asyncio.Event = asyncio.Event()
-    coordinator._on_sample = lambda _event: first_seen.set()
+    coordinator.data_streams.on_sample = lambda _event: first_seen.set()
 
     video_call: Any | None = None
     try:
@@ -172,40 +182,41 @@ async def test_recording_status_transition_persists_unique_observation_sidecars(
     """Stopping or replacing a recording durably snapshots its live identities."""
     first_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 1, 1, 1, 10)
     second_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 2, 1, 1, 20)
-    coordinator._health_by_node["phone-1"] = NodeHealth(
-        session_id=coordinator.session_id,
-        node_id="phone-1",
+    coordinator.health_store.seed_node(
+        NodeHealth(session_id=coordinator.session_id, node_id="phone-1"),
+        CalibrationLedger(node_id="phone-1", session_id=coordinator.session_id),
     )
-    coordinator._calibrations_by_node["phone-1"] = CalibrationLedger(
-        node_id="phone-1",
-        session_id=coordinator.session_id,
-    )
-    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
+
+    def apply_status(status: control_pb2.NodeStatus) -> None:
+        recording_id: str = coordinator.health_store.apply_status("phone-1", status)
+        coordinator.data_streams.persist_live_observations(recording_id)
+
+    apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-a", active=True),
     ))
-    coordinator._admission.replace_observations("recording-a", {first_identity})
+    coordinator.data_streams.replace_observations("recording-a", {first_identity})
 
-    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
+    apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_READY,
         recording=control_pb2.RecordingState(recording_id="recording-a", active=False),
     ))
-    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
+    apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-b", active=True),
     ))
-    coordinator._admission.replace_observations("recording-b", {second_identity})
-    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
+    coordinator.data_streams.replace_observations("recording-b", {second_identity})
+    apply_status(control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-c", active=True),
     ))
-    coordinator._persist_live_observations("recording-a")
+    coordinator.data_streams.persist_live_observations("recording-a")
 
     first = read_live_observations(
-        coordinator._observation_root / f"{coordinator.session_id}-recording-a.json"
+        coordinator.data_streams.observation_root / f"{coordinator.session_id}-recording-a.json"
     )
     second = read_live_observations(
-        coordinator._observation_root / f"{coordinator.session_id}-recording-b.json"
+        coordinator.data_streams.observation_root / f"{coordinator.session_id}-recording-b.json"
     )
     assert first is not None and first.identities == [first_identity]
     assert second is not None and second.identities == [second_identity]
@@ -356,7 +367,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     command_id: str = command_message.command.command_id
     assert any(
         command_id in connection.pending_commands
-        for connection in coordinator._connections.values()
+        for connection in coordinator.node_registry.connections()
     )
 
     await call.done_writing()
@@ -365,7 +376,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
         response = await call.read()
     assert all(
         command_id not in connection.pending_commands
-        for connection in coordinator._connections.values()
+        for connection in coordinator.node_registry.connections()
     )
 
 
@@ -436,7 +447,7 @@ async def test_video_ingest_emits_domain_events_summary_and_health(
 ) -> None:
     """Accepted protobuf samples cross the boundary as domain events."""
     events: list[VideoSampleEvent] = []
-    coordinator._on_sample = events.append
+    coordinator.data_streams.on_sample = events.append
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
         yield video_sample(coordinator.session_id, sequence=1, keyframe=True)
@@ -462,7 +473,7 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
 ) -> None:
     """Pose transport mirrors video identity and sequence-gap accounting."""
     events: list[PoseSampleEvent] = []
-    coordinator._on_pose = events.append
+    coordinator.data_streams.on_pose = events.append
 
     async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
         yield pose_sample(coordinator.session_id, sequence=1)
@@ -496,9 +507,8 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
 def test_association_accounting_reaches_node_health() -> None:
     """Verification counters are visible without controlling sample logging."""
     coordinator: CoordinatorServer = CoordinatorServer()
-    coordinator._health_by_node["phone-1"] = NodeHealth(
-        session_id=coordinator.session_id,
-        node_id="phone-1",
+    coordinator.health_store.seed_node(
+        NodeHealth(session_id=coordinator.session_id, node_id="phone-1")
     )
     associator: FrameAssociator = FrameAssociator(max_pending=1)
     associator.add_video(
@@ -545,7 +555,7 @@ async def test_slow_sample_consumer_is_serial_and_backpressured(
         sequences.append(event.sequence)
         active_callbacks -= 1
 
-    coordinator._on_sample = consume
+    coordinator.data_streams.on_sample = consume
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
         for sequence in range(1, 51):
@@ -634,18 +644,19 @@ async def test_configuration_ack_is_token_gated_and_truthful(
 async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -> None:
     """A reconnect exposes no applied or reported state from the old node."""
     coordinator: CoordinatorServer = CoordinatorServer(auto_start=False)
-    coordinator._health_by_node["new-phone"] = NodeHealth(
+    seeded_health: NodeHealth = NodeHealth(
         session_id=coordinator.session_id,
         node_id="new-phone",
+        applied_configuration={
+            DEPTH_ARKIT: AppliedStreamStatus(
+                enabled=True,
+                supported=True,
+                detail="",
+            )
+        },
+        streams={DEPTH_ARKIT: StreamHealth(sample_count=3)},
     )
-    coordinator._health_by_node["new-phone"].applied_configuration = {
-        DEPTH_ARKIT: AppliedStreamStatus(
-            enabled=True,
-            supported=True,
-            detail="",
-        )
-    }
-    coordinator._health_by_node["new-phone"].streams[DEPTH_ARKIT] = StreamHealth(sample_count=3)
+    coordinator.health_store.seed_node(seeded_health)
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(

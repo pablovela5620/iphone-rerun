@@ -175,8 +175,11 @@ async def test_same_node_reconnect_supersedes_without_displacing_other_node(
         old_response: Any = await asyncio.wait_for(calls[0].read(), timeout=1.0)
         while old_response is not grpc.aio.EOF:
             old_response = await asyncio.wait_for(calls[0].read(), timeout=1.0)
-        assert set(coordinator._connections) == {"phone-a", "phone-b"}
-        assert coordinator._connections["phone-a"].peer != coordinator._connections["phone-b"].peer
+        assert coordinator.node_registry.node_ids() == {"phone-a", "phone-b"}
+        phone_a = coordinator.node_registry.get("phone-a")
+        phone_b = coordinator.node_registry.get("phone-b")
+        assert phone_a is not None and phone_b is not None
+        assert phone_a.peer != phone_b.peer
     finally:
         for call in calls:
             call.cancel()

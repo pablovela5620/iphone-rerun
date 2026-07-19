@@ -124,7 +124,7 @@ async def test_new_epoch_cannot_replay_an_older_source_timestamp(
 ) -> None:
     """An epoch advance cannot relabel a stale capture as a fresh sample."""
     events: list[VideoSampleEvent] = []
-    coordinator._on_sample = events.append
+    coordinator.data_streams.on_sample = events.append
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
         yield video_sample(
@@ -156,7 +156,7 @@ async def test_reboot_timestamp_reset_is_accepted_after_new_hello(
     reset the source-timestamp high-water or every post-reboot sample would
     be dropped as a regression."""
     events: list[VideoSampleEvent] = []
-    coordinator._on_sample = events.append
+    coordinator.data_streams.on_sample = events.append
 
     async def one_sample(epoch: int, timestamp_ns: int) -> AsyncIterator[video_pb2.VideoSample]:
         yield video_sample(
@@ -184,7 +184,7 @@ async def test_epoch_and_sequence_state_persists_across_pose_rpcs(
 ) -> None:
     """Pose reconnects cannot replay sequences or regress their epoch."""
     events: list[PoseSampleEvent] = []
-    coordinator._on_pose = events.append
+    coordinator.data_streams.on_pose = events.append
 
     async def one_sample(epoch: int, sequence: int) -> AsyncIterator[pose_pb2.PoseSample]:
         yield pose_sample(coordinator.session_id, epoch=epoch, sequence=sequence)
@@ -213,7 +213,7 @@ async def test_zero_and_duplicate_sequences_are_dropped_and_counted(
 ) -> None:
     """Invalid and non-advancing sequence numbers never reach consumers."""
     events: list[VideoSampleEvent] = []
-    coordinator._on_sample = events.append
+    coordinator.data_streams.on_sample = events.append
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
         for sequence in (0, 1, 1, 2):
@@ -234,8 +234,8 @@ async def test_capture_ids_must_be_nonzero_and_increase_per_stream_epoch(
     """Invalid capture ids are dropped and counted like bad sequences."""
     videos: list[VideoSampleEvent] = []
     poses: list[PoseSampleEvent] = []
-    coordinator._on_sample = videos.append
-    coordinator._on_pose = poses.append
+    coordinator.data_streams.on_sample = videos.append
+    coordinator.data_streams.on_pose = poses.append
 
     async def video_samples() -> AsyncIterator[video_pb2.VideoSample]:
         yield video_sample(coordinator.session_id, sequence=1, capture_id=0, stream_id=VIDEO_WIDE)

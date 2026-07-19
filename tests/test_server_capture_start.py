@@ -14,8 +14,10 @@ import pytest
 
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.node_health import NodeHealth, StreamHealth
+from iphone_rerun.node_registry import NodeConnection
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
-from iphone_rerun.server import CoordinatorServer, NodeConnection
+from iphone_rerun.server import CoordinatorServer
+from iphone_rerun.time_sync_session import TimeSyncSession
 from iphone_rerun.samples import (
     MotionAttitudeEvent,
     CalibrationEvent,
@@ -70,7 +72,7 @@ def _install_connection(
         hello=control_pb2.NodeHello(node_id="phone-1", camera="rear-dual"),
         generation=1,
     )
-    coordinator._register_node(connection)
+    coordinator.register_node(connection)
     return connection
 
 
@@ -164,7 +166,7 @@ async def test_control_cleanup_keeps_roster_but_removes_connection_stats() -> No
 
     assert coordinator.health.state == "idle"
     assert coordinator.health.nodes["phone-1"].state == "disconnected"
-    assert "phone-1" not in coordinator._stats_by_node
+    assert coordinator.node_registry.stats("phone-1") is None
 
 
 @pytest.mark.anyio
@@ -187,13 +189,14 @@ async def test_sync_history_survives_disconnect_before_capture_report(
         ),
         generation=1,
     )
-    coordinator._register_node(connection)
+    coordinator.register_node(connection)
     await coordinator.start_capture()
-    ping_id: str = coordinator._enqueue_time_ping(connection, refresh_id=1)
-    _refresh_id, coordinator_send_ns = connection.pending_time_pings[ping_id]
-    coordinator._on_time_sync_pong(
-        "phone-1",
-        connection,
+    assert isinstance(connection.time_sync, TimeSyncSession)
+    ping_id: str = connection.time_sync.send_ping(advance_refresh=True)
+    pending: tuple[int, int] | None = connection.time_sync.pending_send(ping_id)
+    assert pending is not None
+    _refresh_id, coordinator_send_ns = pending
+    connection.time_sync.handle_pong(
         control_pb2.TimePong(
             ping_id=ping_id,
             coordinator_send_ns=coordinator_send_ns,
@@ -202,9 +205,7 @@ async def test_sync_history_survives_disconnect_before_capture_report(
         ),
         coordinator_receive_ns=coordinator_send_ns + 100,
     )
-    with coordinator._health_lock:
-        coordinator._stats_by_node.pop("phone-1")
-        coordinator._health_by_node["phone-1"].state = "disconnected"
+    assert coordinator.node_registry.supersede("phone-1", connection) == "recording-1"
 
     await coordinator.stop_capture()
 
@@ -267,7 +268,7 @@ async def test_welcome_replays_stop_for_recording_stopped_in_current_session() -
         ),
         generation=1,
     )
-    coordinator._register_node(original)
+    coordinator.register_node(original)
     await coordinator.start_capture()
     original.queue.get_nowait()
     stop_id: str = await coordinator.stop_capture()
@@ -438,7 +439,7 @@ async def test_node_joining_during_preparation_is_in_committed_application_id() 
         hello=control_pb2.NodeHello(node_id="phone-2", camera="arkit-rgb"),
         generation=2,
     )
-    coordinator._register_node(second)
+    coordinator.register_node(second)
     callback_release.set()
 
     capture_id: str = await start_task
@@ -500,7 +501,7 @@ async def test_start_fails_retryably_when_control_changes_during_rotation() -> N
             hello=control_pb2.NodeHello(node_id="phone-1"),
             generation=2,
         )
-        coordinator._connections["phone-1"] = replacement
+        coordinator.register_node(replacement)
         return True
 
     coordinator = CoordinatorServer(on_capture_start=supersede_connection)
@@ -559,5 +560,5 @@ async def test_failed_auto_start_preparation_does_not_enqueue_command() -> None:
         await anext(responses)
     assert all(
         not connection.pending_commands
-        for connection in coordinator._connections.values()
+        for connection in coordinator.node_registry.connections()
     )

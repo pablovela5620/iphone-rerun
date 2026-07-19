@@ -63,7 +63,7 @@ async def test_calibration_control_message_updates_health_and_sink(
 ) -> None:
     """A valid rig report reaches typed health and the calibration sink."""
     events: list[CalibrationEvent] = []
-    coordinator._on_calibration = events.append
+    coordinator.on_calibration = events.append
     async with live_control(coordinator_stub, camera="rear-dual", stream_ids=(VIDEO_WIDE, VIDEO_ULTRAWIDE), writable=True) as call:
         assert (await call.read()).WhichOneof("msg") == "command"
         transform: tuple[float, ...] = (
@@ -126,7 +126,7 @@ async def test_present_malformed_calibration_matrix_is_rejected_with_reason(
 ) -> None:
     """A present extrinsic must contain exactly one complete 4x4 matrix."""
     events: list[CalibrationEvent] = []
-    coordinator._on_calibration = events.append
+    coordinator.on_calibration = events.append
     async with live_control(
         coordinator_stub,
         camera="rear-dual",
@@ -155,7 +155,7 @@ async def test_absent_calibration_matrix_with_parent_is_accepted_as_no_extrinsic
 ) -> None:
     """A device may identify the parent stream without vouching for a matrix."""
     events: list[CalibrationEvent] = []
-    coordinator._on_calibration = events.append
+    coordinator.on_calibration = events.append
     async with live_control(
         coordinator_stub,
         camera="rear-dual",
@@ -185,7 +185,7 @@ async def test_dual_lidar_calibration_entry_reaches_health_and_sink(
 ) -> None:
     """A supported dual LiDAR calibration uses the existing report pipeline."""
     events: list[CalibrationEvent] = []
-    coordinator._on_calibration = events.append
+    coordinator.on_calibration = events.append
     async with live_control(coordinator_stub, camera="rear-dual", stream_ids=(DEPTH_LIDAR,), writable=True) as call:
         assert (await call.read()).WhichOneof("msg") == "command"
         await call.write(control_pb2.NodeMessage(calibration=calibration_report(
@@ -218,7 +218,7 @@ async def test_calibration_ahead_of_first_status_is_accepted(
     """The report rides the control stream right after the start ack, so it
     can beat the first status/sample that teaches health the new epoch."""
     events: list[CalibrationEvent] = []
-    coordinator._on_calibration = events.append
+    coordinator.on_calibration = events.append
     async with live_control(coordinator_stub, camera="rear-dual", stream_ids=(VIDEO_WIDE,), writable=True) as call:
         assert (await call.read()).WhichOneof("msg") == "command"
         # No status yet: health still holds the hello-reset epoch 0.

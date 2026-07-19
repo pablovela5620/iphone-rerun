@@ -373,9 +373,8 @@ async def test_cross_node_collision_reaches_node_health_last_error(
     coordinator: CoordinatorServer = CoordinatorServer(
         transfer_root=tmp_path / "store"
     )
-    coordinator._health_by_node["phone-b"] = NodeHealth(
-        session_id=coordinator.session_id,
-        node_id="phone-b",
+    coordinator.health_store.seed_node(
+        NodeHealth(session_id=coordinator.session_id, node_id="phone-b")
     )
     await coordinator.transfer.ReportInventory(
         transfer_pb2.TransferInventory(node_id="phone-a", recording_id="shared"),

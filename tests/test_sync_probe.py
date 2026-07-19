@@ -1,6 +1,13 @@
 """Pure-logic tests for the multi-node flash synchronization probe."""
 
-from iphone_rerun.sync_probe import LumaFrame, compare_flash_onsets, detect_flash_onsets
+import pytest
+
+from iphone_rerun.sync_probe import (
+    FlashOnset,
+    LumaFrame,
+    compare_flash_onsets,
+    detect_flash_onsets,
+)
 from iphone_rerun.sync_report import SyncHistoryEntry
 
 
@@ -21,6 +28,41 @@ def test_flash_onset_uses_partial_exposure_luma_for_sub_frame_time() -> None:
     assert onsets[0].luma_fraction == 0.6
     assert onsets[0].time_ns == 76_000_000
     assert onsets[0].uncertainty_ns == 20_000_000
+
+
+def test_flash_onsets_ignore_dark_startup_frames() -> None:
+    """Startup exposure ramps do not obscure repeated flashes."""
+    frame_period_ns: int = 1_000_000_000 // 30
+    flash_start_indices: list[int] = [
+        40 + 60 * flash_index for flash_index in range(6)
+    ]
+    luma_values: list[float] = [10.0] * 20 + [
+        111.0 + (index % 7 - 3) * 3.75 for index in range(360)
+    ]
+    flash_start_index: int
+    for flash_start_index in flash_start_indices:
+        luma_values[flash_start_index : flash_start_index + 6] = [149.0] * 6
+    frames: list[LumaFrame] = [
+        LumaFrame(midpoint_ns=index * frame_period_ns, mean_luma=mean_luma)
+        for index, mean_luma in enumerate(luma_values)
+    ]
+
+    onsets: list[FlashOnset] = detect_flash_onsets(frames)
+
+    assert [onset.frame_midpoint_ns for onset in onsets] == [
+        index * frame_period_ns for index in flash_start_indices
+    ]
+
+
+def test_flash_onsets_report_no_usable_contrast() -> None:
+    """A flat capture fails explicitly instead of yielding zero onsets."""
+    frames: list[LumaFrame] = [
+        LumaFrame(midpoint_ns=index * 40_000_000, mean_luma=111.0 + index % 3)
+        for index in range(30)
+    ]
+
+    with pytest.raises(ValueError, match="no usable flash contrast"):
+        detect_flash_onsets(frames)
 
 
 def test_flash_alignment_maps_offsets_and_applies_gate() -> None:

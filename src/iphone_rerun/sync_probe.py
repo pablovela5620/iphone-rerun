@@ -22,6 +22,8 @@ from iphone_rerun.v1 import video_pb2
 VIDEO_SCHEMA: Final[frozenset[str]] = frozenset((video_pb2.VideoSample.DESCRIPTOR.full_name,))
 DEFAULT_THRESHOLD_NS: Final[int] = 33_000_000
 DEFAULT_TARGET_NS: Final[int] = 10_000_000
+BRIGHT_REFERENCE_PERCENTILE: Final[float] = 99.0
+MIN_FLASH_CONTRAST_LUMA: Final[float] = 15.0
 IndexPair: TypeAlias = tuple[int, int]
 Alignment: TypeAlias = tuple[IndexPair, ...]
 
@@ -166,17 +168,23 @@ def detect_flash_onsets(
         Detected onsets in the same clock domain as ``midpoint_ns``.
 
     Raises:
-        ValueError: If the threshold is outside the open unit interval.
+        ValueError: If the threshold is invalid or the frames have no usable flash contrast.
     """
     if not 0.0 < threshold_fraction < 1.0:
         raise ValueError("threshold_fraction must be between zero and one")
     if len(frames) < 2:
         return []
-    dark_luma: float = min(frame.mean_luma for frame in frames)
-    bright_luma: float = max(frame.mean_luma for frame in frames)
+    luma_values: list[float] = [frame.mean_luma for frame in frames]
+    dark_luma: float = median(luma_values)
+    bright_luma: float = float(
+        np.percentile(luma_values, BRIGHT_REFERENCE_PERCENTILE, method="nearest")
+    )
     luma_range: float = bright_luma - dark_luma
-    if luma_range <= 0.0:
-        return []
+    if luma_range < MIN_FLASH_CONTRAST_LUMA:
+        raise ValueError(
+            f"no usable flash contrast: {luma_range:.1f} luma units "
+            f"(minimum {MIN_FLASH_CONTRAST_LUMA:.1f})"
+        )
     frame_intervals_ns: list[int] = [
         right.midpoint_ns - left.midpoint_ns
         for left, right in zip(frames, frames[1:])
@@ -190,12 +198,16 @@ def detect_flash_onsets(
         for frame in frames
     ]
     onsets: list[FlashOnset] = []
+    ready_for_onset: bool = fractions[0] < threshold_fraction
     frame_index: int
     for frame_index in range(1, len(frames)):
-        previous_fraction: float = fractions[frame_index - 1]
         fraction: float = fractions[frame_index]
-        if previous_fraction >= threshold_fraction or fraction < threshold_fraction:
+        if fraction < threshold_fraction:
+            ready_for_onset = True
             continue
+        if not ready_for_onset:
+            continue
+        ready_for_onset = False
         frame: LumaFrame = frames[frame_index]
         relative_to_midpoint_ns: int = round((0.5 - fraction) * frame_period_ns)
         onsets.append(

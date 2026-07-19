@@ -1,4 +1,4 @@
-"""Behavioral tests for the V4 gRPC coordinator."""
+"""Behavioral tests for the V6 gRPC coordinator."""
 
 import asyncio
 import math
@@ -12,7 +12,12 @@ import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.node_health import StreamHealth
+from iphone_rerun.node_health import (
+    CalibrationLedger,
+    CoordinatorHealth,
+    NodeHealth,
+    StreamHealth,
+)
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.samples import (
@@ -35,7 +40,7 @@ from iphone_rerun.streams import (
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
-from iphone_rerun.status import AppliedStreamStatus
+from iphone_rerun.status import AppliedStreamStatus, CaptureStatus
 from iphone_rerun.v1 import (
     calibration_pb2,
     capability_pb2,
@@ -55,6 +60,37 @@ from support import (
     sample_identity,
     video_sample,
 )
+
+
+def test_health_snapshot_never_reports_idle_with_an_active_capture() -> None:
+    """Aggregate state and capture status come from one atomic snapshot."""
+    coordinator: CoordinatorServer = CoordinatorServer()
+    coordinator._ever_registered_node = True
+    finished: threading.Event = threading.Event()
+
+    def toggle_capture() -> None:
+        for index in range(20_000):
+            with coordinator._health_lock:
+                coordinator._capture = CaptureStatus(
+                    active=index % 2 == 0,
+                    started_at=1.0 if index % 2 == 0 else None,
+                    capture_id="capture",
+                )
+            if index % 100 == 0:
+                time.sleep(0)
+        finished.set()
+
+    writer: threading.Thread = threading.Thread(target=toggle_capture)
+    writer.start()
+    impossible_snapshots: list[bool] = []
+    while not finished.is_set():
+        snapshot: CoordinatorHealth = coordinator.health
+        impossible_snapshots.append(
+            snapshot.state == "idle" and snapshot.capture.active
+        )
+    writer.join(timeout=1.0)
+
+    assert not any(impossible_snapshots)
 
 
 @pytest.mark.anyio
@@ -136,22 +172,30 @@ async def test_recording_status_transition_persists_unique_observation_sidecars(
     """Stopping or replacing a recording durably snapshots its live identities."""
     first_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 1, 1, 1, 10)
     second_identity = ObservedIdentity("phone-1", VIDEO_ULTRAWIDE, 2, 1, 1, 20)
-    coordinator._apply_status(control_pb2.NodeStatus(
+    coordinator._health_by_node["phone-1"] = NodeHealth(
+        session_id=coordinator.session_id,
+        node_id="phone-1",
+    )
+    coordinator._calibrations_by_node["phone-1"] = CalibrationLedger(
+        node_id="phone-1",
+        session_id=coordinator.session_id,
+    )
+    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-a", active=True),
     ))
     coordinator._admission.replace_observations("recording-a", {first_identity})
 
-    coordinator._apply_status(control_pb2.NodeStatus(
+    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_READY,
         recording=control_pb2.RecordingState(recording_id="recording-a", active=False),
     ))
-    coordinator._apply_status(control_pb2.NodeStatus(
+    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-b", active=True),
     ))
     coordinator._admission.replace_observations("recording-b", {second_identity})
-    coordinator._apply_status(control_pb2.NodeStatus(
+    coordinator._apply_status("phone-1", control_pb2.NodeStatus(
         state=control_pb2.NODE_STATE_STREAMING,
         recording=control_pb2.RecordingState(recording_id="recording-c", active=True),
     ))
@@ -187,7 +231,7 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         await call.write(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_6,
                     node_id=node_id,
                 )
             )
@@ -201,8 +245,8 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
     first_call: Any = stubs[0].Control()
     second_call: Any = stubs[1].Control()
     try:
-        first_command: control_pb2.Command = await hello(first_call, "old-phone")
-        second_command: control_pb2.Command = await hello(second_call, "new-phone")
+        first_command: control_pb2.Command = await hello(first_call, "phone-1")
+        second_command: control_pb2.Command = await hello(second_call, "phone-1")
         await second_call.write(
             control_pb2.NodeMessage(
                 status=control_pb2.NodeStatus(
@@ -242,8 +286,8 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         )
         await asyncio.sleep(0.01)
 
-        health = coordinator.health
-        assert health.node_id == "new-phone"
+        health: NodeHealth = coordinator.health.nodes["phone-1"]
+        assert health.node_id == "phone-1"
         assert health.state == "streaming"
         assert health.stream_epoch == 20
         assert health.last_sequence == 200
@@ -265,18 +309,18 @@ async def test_superseded_control_cannot_misroute_its_auto_start() -> None:
     async def messages(node_id: str) -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id=node_id,
             )
         )
         await requests_finished.wait()
 
     first_responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
-        messages("old-phone"),
+        messages("phone-1"),
         PeerContext("peer-old"),
     )
     second_responses: AsyncIterator[control_pb2.CoordinatorMessage] = coordinator.Control(
-        messages("new-phone"),
+        messages("phone-1"),
         PeerContext("peer-new"),
     )
     try:
@@ -302,7 +346,7 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
             )
         )
@@ -310,11 +354,19 @@ async def test_pending_commands_are_cleared_when_control_ends(
     await call.read()
     command_message: control_pb2.CoordinatorMessage = await call.read()
     command_id: str = command_message.command.command_id
-    assert any(command_id in pending for pending in coordinator._pending_commands.values())
+    assert any(
+        command_id in connection.pending_commands
+        for connection in coordinator._connections.values()
+    )
 
     await call.done_writing()
-    assert await call.read() is grpc.aio.EOF
-    assert all(command_id not in pending for pending in coordinator._pending_commands.values())
+    response: Any = await call.read()
+    while response is not grpc.aio.EOF:
+        response = await call.read()
+    assert all(
+        command_id not in connection.pending_commands
+        for connection in coordinator._connections.values()
+    )
 
 
 @pytest.mark.anyio
@@ -325,15 +377,56 @@ async def test_protocol_version_mismatch_aborts_with_both_versions(
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
-            hello=control_pb2.NodeHello(protocol_version=99, node_id="phone-1")
+            hello=control_pb2.NodeHello(
+                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                node_id="phone-1",
+            )
         )
 
     call = coordinator_stub.Control(messages())
     with pytest.raises(grpc.aio.AioRpcError) as raised:
         await call.read()
     assert raised.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert "99" in raised.value.details()
     assert str(control_pb2.PROTOCOL_VERSION_5) in raised.value.details()
+    assert str(control_pb2.PROTOCOL_VERSION_6) in raised.value.details()
+
+
+@pytest.mark.anyio
+async def test_time_ping_and_pong_are_recorded(
+    coordinator: CoordinatorServer,
+    coordinator_stub: service_pb2_grpc.CoordinatorServiceStub,
+) -> None:
+    """A sent ping and its returned node timestamps form one raw NTP sample."""
+    async with live_control(coordinator_stub, writable=True) as call:
+        start_message: control_pb2.CoordinatorMessage = await call.read()
+        assert start_message.WhichOneof("msg") == "command"
+        before_send_ns: int = time.monotonic_ns()
+        ping_id: str = await coordinator.send_time_ping()
+        ping_message: control_pb2.CoordinatorMessage = await call.read()
+        while ping_message.time_ping.ping_id != ping_id:
+            ping_message = await call.read()
+        after_send_ns: int = time.monotonic_ns()
+
+        assert ping_message.WhichOneof("msg") == "time_ping"
+        assert ping_message.time_ping.ping_id == ping_id
+        assert before_send_ns <= ping_message.time_ping.coordinator_send_ns <= after_send_ns
+
+        node_receive_ns: int = ping_message.time_ping.coordinator_send_ns + 10
+        node_send_ns: int = node_receive_ns + 20
+        await call.write(control_pb2.NodeMessage(time_pong=control_pb2.TimePong(
+            ping_id=ping_id,
+            coordinator_send_ns=ping_message.time_ping.coordinator_send_ns,
+            node_receive_ns=node_receive_ns,
+            node_send_ns=node_send_ns,
+        )))
+        for _attempt in range(100):
+            if coordinator.health.nodes["phone-1"].sync.synchronized:
+                break
+            await asyncio.sleep(0.01)
+        sync = coordinator.health.nodes["phone-1"].sync
+        mapping = coordinator.clock_registry.sync("phone-1")
+        assert sync.synchronized is True
+        assert mapping is not None and mapping.offset_ns == sync.offset_ns
 
 
 @pytest.mark.anyio
@@ -351,7 +444,7 @@ async def test_video_ingest_emits_domain_events_summary_and_health(
 
     async with live_control(coordinator_stub):
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
-    health = coordinator.health
+    health: NodeHealth = coordinator.health.nodes["phone-1"]
     assert summary.received_count == 2
     assert [event.sequence for event in events] == [1, 3]
     assert all(isinstance(event, VideoSampleEvent) for event in events)
@@ -387,7 +480,7 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
     assert events[-1].quaternion_xyzw == (0.0, 2**-0.5, 0.0, 2**-0.5)
     assert events[-1].intrinsics_fx_fy_cx_cy == (1500.0, 1500.0, 960.0, 540.0)
     assert events[-1].resolution_wh == (1920, 1080)
-    health = coordinator.health
+    health: NodeHealth = coordinator.health.nodes["phone-1"]
     assert health.stream_epoch == 0
     assert health.last_sequence == 0
     assert health.sample_count == 0
@@ -403,6 +496,10 @@ async def test_pose_ingest_emits_domain_events_summary_and_gap_health(
 def test_association_accounting_reaches_node_health() -> None:
     """Verification counters are visible without controlling sample logging."""
     coordinator: CoordinatorServer = CoordinatorServer()
+    coordinator._health_by_node["phone-1"] = NodeHealth(
+        session_id=coordinator.session_id,
+        node_id="phone-1",
+    )
     associator: FrameAssociator = FrameAssociator(max_pending=1)
     associator.add_video(
         VideoSampleEvent(
@@ -424,7 +521,7 @@ def test_association_accounting_reaches_node_health() -> None:
 
     coordinator.record_association_stats(associator.snapshot())
 
-    health = coordinator.health
+    health: NodeHealth = coordinator.health.nodes["phone-1"]
     assert health.association_matches == 0
     assert health.association_video_orphans == 1
     assert health.association_pose_orphans == 0
@@ -471,7 +568,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
     await call.write(
         control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="phone-1",
                 capabilities=capability_pb2.NodeCapabilities(
                     streams=[
@@ -492,6 +589,8 @@ async def test_configuration_ack_is_token_gated_and_truthful(
         {VIDEO_ULTRAWIDE: True, DEPTH_ARKIT: True}
     )
     configure_message: control_pb2.CoordinatorMessage = await call.read()
+    while configure_message.WhichOneof("msg") != "configure":
+        configure_message = await call.read()
     assert configure_message.configure.command_id == command_id
     await call.write(
         control_pb2.NodeMessage(
@@ -504,7 +603,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
         )
     )
     await asyncio.sleep(0.01)
-    assert coordinator.health.applied_configuration == {}
+    assert coordinator.health.nodes["phone-1"].applied_configuration == {}
     await call.write(
         control_pb2.NodeMessage(
             configure_ack=control_pb2.ConfigureAck(
@@ -524,7 +623,7 @@ async def test_configuration_ack_is_token_gated_and_truthful(
         )
     )
     await asyncio.sleep(0.01)
-    health = coordinator.health
+    health: NodeHealth = coordinator.health.nodes["phone-1"]
     assert health.capabilities[DEPTH_ARKIT].supported is False
     assert health.applied_configuration[DEPTH_ARKIT].enabled is False
     assert health.applied_configuration[VIDEO_ULTRAWIDE].enabled is True
@@ -535,19 +634,23 @@ async def test_configuration_ack_is_token_gated_and_truthful(
 async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -> None:
     """A reconnect exposes no applied or reported state from the old node."""
     coordinator: CoordinatorServer = CoordinatorServer(auto_start=False)
-    coordinator._health.applied_configuration = {
+    coordinator._health_by_node["new-phone"] = NodeHealth(
+        session_id=coordinator.session_id,
+        node_id="new-phone",
+    )
+    coordinator._health_by_node["new-phone"].applied_configuration = {
         DEPTH_ARKIT: AppliedStreamStatus(
             enabled=True,
             supported=True,
             detail="",
         )
     }
-    coordinator._health.streams[DEPTH_ARKIT] = StreamHealth(sample_count=3)
+    coordinator._health_by_node["new-phone"].streams[DEPTH_ARKIT] = StreamHealth(sample_count=3)
 
     async def messages() -> AsyncIterator[control_pb2.NodeMessage]:
         yield control_pb2.NodeMessage(
             hello=control_pb2.NodeHello(
-                protocol_version=control_pb2.PROTOCOL_VERSION_5,
+                protocol_version=control_pb2.PROTOCOL_VERSION_6,
                 node_id="new-phone",
                 camera=CameraMode.ULTRAWIDE,
                 capabilities=capability_pb2.NodeCapabilities(
@@ -565,7 +668,7 @@ async def test_new_hello_clears_connection_owned_applied_state_and_telemetry() -
         messages(), PeerContext("peer-new")
     )
     assert (await anext(responses)).WhichOneof("msg") == "welcome"
-    health = coordinator.health
+    health: NodeHealth = coordinator.health.nodes["new-phone"]
     assert health.node_id == "new-phone"
     assert health.applied_configuration == {}
     assert health.streams == {}

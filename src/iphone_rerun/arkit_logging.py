@@ -67,6 +67,8 @@ class ArkitNodeLogger:
     """Complete current replay state per node."""
     _confidence_annotations_logged: set[str] = field(default_factory=set)
     """Confidence paths with static annotations already logged."""
+    _color_by_node: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    """Viewer identity accent color per node."""
 
     def __post_init__(self) -> None:
         """Validate capacity."""
@@ -83,6 +85,11 @@ class ArkitNodeLogger:
         self._trajectory_pose_count_by_world.clear()
         self.replay_by_node.clear()
         self._confidence_annotations_logged.clear()
+        self._color_by_node.clear()
+
+    def set_node_color(self, node_id: str, color_rgb: tuple[int, int, int]) -> None:
+        """Set the viewer identity accent used for one node's trajectory."""
+        self._color_by_node[node_id] = color_rgb
 
     def clear_replay(self, node_id: str) -> None:
         """Discard replay state invalidated by a mode or run transition."""
@@ -190,4 +197,9 @@ class ArkitNodeLogger:
 
     def _log_trajectory(self, prefix: str, trajectory: tuple[tuple[float, float, float], ...]) -> None:
         """Log one current bounded trajectory below a node-local world."""
-        self.recording.log(f"{prefix}/trajectory", rr.LineStrips3D([list(trajectory)]))
+        node_id: str = prefix.removesuffix("/world")
+        color_rgb: tuple[int, int, int] | None = self._color_by_node.get(node_id)
+        self.recording.log(
+            f"{prefix}/trajectory",
+            rr.LineStrips3D([list(trajectory)], colors=None if color_rgb is None else [color_rgb]),
+        )

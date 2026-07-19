@@ -51,8 +51,10 @@ class NodeMode:
 
 @dataclass(frozen=True, slots=True)
 class BlueprintLayout:
-    """Viewer layout already sent for one node."""
+    """Current viewer layout requirements for one node."""
 
+    node_id: str
+    """Node whose entities are represented by the layout."""
     camera: CameraMode | str
     """Camera mode represented by the layout."""
     has_depth: bool

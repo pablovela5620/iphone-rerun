@@ -2,11 +2,11 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from iphone_rerun.app import build_configuration_request
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.synthetic import (
     SyntheticSample,
@@ -17,7 +17,6 @@ from iphone_rerun.synthetic_client import SyntheticNode
 from iphone_rerun.streams import (
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
-    DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
     VIDEO_WIDE,
@@ -60,41 +59,22 @@ async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> Non
     raise AssertionError("condition did not become true")
 
 
-def test_coordinator_configuration_ids_are_advertised_by_synthetic_node() -> None:
-    """Every configurable stream is part of the node's advertised protocol IDs."""
-    configured_ids: set[str] = set(
-        build_configuration_request(
-            imu_enabled=True,
-            depth_enabled=True,
-            confidence_enabled=True,
-        )
-    )
-    advertised_ids: set[str] = {
-        SyntheticNode._protocol_stream_id(stream)
-        for stream in ("video", "pose", "imu", "depth", "confidence")
-    }
-
-    assert configured_ids - {DEPTH_LIDAR} <= advertised_ids
-    assert DEPTH_LIDAR in configured_ids
-    assert VIDEO_WIDE in advertised_ids
-    assert VIDEO_WIDE not in configured_ids
-
-
 @pytest.mark.anyio
-async def test_synthetic_node_stop_restart_and_idempotent_start() -> None:
+async def test_synthetic_node_stop_restart_and_idempotent_start(tmp_path: Path) -> None:
     """The real node lifecycle keeps one sender and advances epoch on restart."""
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=1.0
     )
     server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, auto_start=True
+        host="127.0.0.1", port=0, auto_start=True,
+        transfer_root=tmp_path / "transfer",
     )
     await server.start()
     node: SyntheticNode = SyntheticNode(
         port=server.port, fps=20, loop_count=20, samples=samples
     )
     await node.start()
-    await wait_until(lambda: server.health.sample_count >= 2)
+    await wait_until(lambda: server.health.nodes["synthetic-cam"].sample_count >= 2)
     first_epoch: int = node.stream_epoch
 
     await server.start_capture()
@@ -106,31 +86,34 @@ async def test_synthetic_node_stop_restart_and_idempotent_start() -> None:
         >= 3
     )
     assert node.max_active_senders == 1
-    assert server.health.last_ack_state == control_pb2.NODE_STATE_STREAMING
+    assert server.health.nodes["synthetic-cam"].last_ack_state == control_pb2.NODE_STATE_STREAMING
 
     await server.stop_capture()
-    await wait_until(lambda: server.health.state == "ready")
-    stopped_count: int = server.health.sample_count
+    await wait_until(lambda: server.health.nodes["synthetic-cam"].state == "ready")
+    stopped_count: int = server.health.nodes["synthetic-cam"].sample_count
     await asyncio.sleep(0.1)
-    assert server.health.sample_count == stopped_count
+    assert server.health.nodes["synthetic-cam"].sample_count == stopped_count
 
     await server.start_capture()
     await wait_until(lambda: node.stream_epoch > first_epoch)
-    await wait_until(lambda: server.health.stream_epoch == node.stream_epoch)
+    await wait_until(lambda: server.health.nodes["synthetic-cam"].stream_epoch == node.stream_epoch)
     assert node.max_active_senders == 1
     await node.close()
-    await wait_until(lambda: server.health.state == "disconnected")
+    await wait_until(lambda: server.health.nodes["synthetic-cam"].state == "disconnected")
     await server.stop()
 
 
 @pytest.mark.anyio
-async def test_synthetic_node_reconnect_keeps_session_and_uses_new_epoch() -> None:
+async def test_synthetic_node_reconnect_keeps_session_and_uses_new_epoch(
+    tmp_path: Path,
+) -> None:
     """A transport reconnect performs a fresh handshake without rotating session."""
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.1
     )
     server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, auto_start=True
+        host="127.0.0.1", port=0, auto_start=True,
+        transfer_root=tmp_path / "transfer",
     )
     await server.start()
     session_id: str = server.session_id
@@ -147,32 +130,38 @@ async def test_synthetic_node_reconnect_keeps_session_and_uses_new_epoch() -> No
 
 
 @pytest.mark.anyio
-async def test_streaming_node_without_advancing_samples_becomes_stalled() -> None:
+async def test_streaming_node_without_advancing_samples_becomes_stalled(
+    tmp_path: Path,
+) -> None:
     """Coordinator derives stalled after the two-second advancement deadline."""
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.05
     )
     server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, auto_start=True
+        host="127.0.0.1", port=0, auto_start=True,
+        transfer_root=tmp_path / "transfer",
     )
     await server.start()
     node: SyntheticNode = SyntheticNode(port=server.port, fps=100, samples=samples)
     await node.start()
-    await wait_until(lambda: server.health.sample_count >= 1)
+    await wait_until(lambda: server.health.nodes["synthetic-cam"].sample_count >= 1)
     await asyncio.sleep(2.1)
-    assert server.health.state == "stalled"
+    assert server.health.nodes["synthetic-cam"].state == "stalled"
     await node.close()
     await server.stop()
 
 
 @pytest.mark.anyio
-async def test_synthetic_full_multimodal_lifecycle_over_loopback() -> None:
-    """The default synthetic node advances every advertised V3 stream."""
+async def test_synthetic_full_multimodal_lifecycle_over_loopback(
+    tmp_path: Path,
+) -> None:
+    """The default synthetic node advances every advertised stream."""
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.2
     )
     server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, auto_start=True
+        host="127.0.0.1", port=0, auto_start=True,
+        transfer_root=tmp_path / "transfer",
     )
     await server.start()
     node: SyntheticNode = SyntheticNode(
@@ -187,25 +176,28 @@ async def test_synthetic_full_multimodal_lifecycle_over_loopback() -> None:
         DEPTH_ARKIT, CONFIDENCE_ARKIT,
     }
     await wait_until(
-        lambda: expected_streams.issubset(server.health.streams)
-        and all(server.health.streams[stream].sample_count > 0 for stream in expected_streams),
+        lambda: expected_streams.issubset(server.health.nodes["synthetic-cam"].streams)
+        and all(server.health.nodes["synthetic-cam"].streams[stream].sample_count > 0 for stream in expected_streams),
         timeout=10.0,
     )
-    assert all(server.health.capabilities[stream].supported for stream in expected_streams)
-    assert server.health.thermal_state == "nominal"
-    assert server.health.battery_level == 1.0
+    assert all(server.health.nodes["synthetic-cam"].capabilities[stream].supported for stream in expected_streams)
+    assert server.health.nodes["synthetic-cam"].thermal_state == "nominal"
+    assert server.health.nodes["synthetic-cam"].battery_level == 1.0
     await node.close()
     await server.stop()
 
 
 @pytest.mark.anyio
-async def test_synthetic_capability_subset_never_emits_unadvertised_depth() -> None:
+async def test_synthetic_capability_subset_never_emits_unadvertised_depth(
+    tmp_path: Path,
+) -> None:
     """A non-LiDAR synthetic capability subset creates no depth stream."""
     samples: list[SyntheticSample] = generate_h264_samples(
         width=160, height=96, fps=20, duration_seconds=0.1
     )
     server: CoordinatorServer = CoordinatorServer(
-        host="127.0.0.1", port=0, auto_start=True
+        host="127.0.0.1", port=0, auto_start=True,
+        transfer_root=tmp_path / "transfer",
     )
     await server.start()
     node: SyntheticNode = SyntheticNode(
@@ -216,29 +208,36 @@ async def test_synthetic_capability_subset_never_emits_unadvertised_depth() -> N
         streams="video,pose,imu",
     )
     await node.start()
-    await wait_until(lambda: server.health.streams.get(IMU_MOTION) is not None)
-    assert server.health.capabilities[DEPTH_ARKIT].supported is False
-    assert DEPTH_ARKIT not in server.health.streams
-    assert CONFIDENCE_ARKIT not in server.health.streams
-    before_imu: int = server.health.streams[IMU_MOTION].sample_count
+    await wait_until(lambda: server.health.nodes["synthetic-cam"].streams.get(IMU_MOTION) is not None)
+    assert server.health.nodes["synthetic-cam"].capabilities[DEPTH_ARKIT].supported is False
+    assert DEPTH_ARKIT not in server.health.nodes["synthetic-cam"].streams
+    assert CONFIDENCE_ARKIT not in server.health.nodes["synthetic-cam"].streams
+    before_imu: int = server.health.nodes["synthetic-cam"].streams[IMU_MOTION].sample_count
     await server.request_configuration({IMU_MOTION: True, DEPTH_ARKIT: True})
-    await wait_until(lambda: DEPTH_ARKIT in server.health.applied_configuration)
-    await wait_until(lambda: server.health.streams[IMU_MOTION].sample_count > before_imu)
-    assert server.health.applied_configuration[DEPTH_ARKIT].enabled is False
-    assert server.health.applied_configuration[DEPTH_ARKIT].detail
+    await wait_until(lambda: DEPTH_ARKIT in server.health.nodes["synthetic-cam"].applied_configuration)
+    await wait_until(lambda: server.health.nodes["synthetic-cam"].streams[IMU_MOTION].sample_count > before_imu)
+    assert server.health.nodes["synthetic-cam"].applied_configuration[DEPTH_ARKIT].enabled is False
+    assert server.health.nodes["synthetic-cam"].applied_configuration[DEPTH_ARKIT].detail
     await node.close()
     await server.stop()
 
 
 @pytest.mark.anyio
-async def test_synthetic_imu_advances_while_video_rpc_is_backpressured() -> None:
+async def test_synthetic_imu_advances_while_video_rpc_is_backpressured(
+    tmp_path: Path,
+) -> None:
     """The independent IMU sender does not wait for video RPC completion."""
 
     class BackpressuredVideoServer(CoordinatorServer):
         """Coordinator that deliberately withholds the video stream response."""
 
         def __init__(self) -> None:
-            super().__init__(host="127.0.0.1", port=0, auto_start=True)
+            super().__init__(
+                host="127.0.0.1",
+                port=0,
+                auto_start=True,
+                transfer_root=tmp_path / "transfer",
+            )
             self.video_started: asyncio.Event = asyncio.Event()
             self.release_video: asyncio.Event = asyncio.Event()
 
@@ -268,10 +267,10 @@ async def test_synthetic_imu_advances_while_video_rpc_is_backpressured() -> None
     await node.start()
     await asyncio.wait_for(server.video_started.wait(), timeout=5.0)
     await wait_until(
-        lambda: server.health.streams.get(IMU_MOTION) is not None
-        and server.health.streams[IMU_MOTION].sample_count >= 5,
+        lambda: server.health.nodes["synthetic-cam"].streams.get(IMU_MOTION) is not None
+        and server.health.nodes["synthetic-cam"].streams[IMU_MOTION].sample_count >= 5,
     )
-    assert server.health.sample_count == 0
+    assert server.health.nodes["synthetic-cam"].sample_count == 0
     server.release_video.set()
     await node.close()
     await server.stop()

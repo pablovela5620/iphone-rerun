@@ -9,7 +9,12 @@ from google.protobuf.message import Message
 from mcap_protobuf.writer import Writer
 import pytest
 
-from iphone_rerun.mcap_events import MasterEvent, accepted_segment_paths, iter_segment_events
+from iphone_rerun.mcap_events import (
+    MasterEvent,
+    accepted_segment_paths,
+    iter_segment_events,
+    sorted_segment_paths,
+)
 from iphone_rerun.replay import replay_recording
 from iphone_rerun.samples import (
     ArkitPoseEvent,
@@ -395,5 +400,8 @@ def test_accepted_segments_sort_by_numeric_suffix_with_lexical_fallback(tmp_path
 
     (accepted / "custom.mcap").touch()
     assert [path.name for path in accepted_segment_paths(tmp_path, "recording")] == [
+        "custom.mcap", "segment-1000000.mcap", "segment-999999.mcap",
+    ]
+    assert [path.name for path in sorted_segment_paths(accepted)] == [
         "custom.mcap", "segment-1000000.mcap", "segment-999999.mcap",
     ]

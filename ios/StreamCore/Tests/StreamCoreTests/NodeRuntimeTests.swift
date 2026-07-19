@@ -243,7 +243,7 @@ import Testing
         let hello = await service.messages().compactMap { message -> IphoneRerun_V1_NodeHello? in
             if case .hello(let hello)? = message.msg { hello } else { nil }
         }.first
-        #expect(hello?.protocolVersion == .protocolVersion5)
+        #expect(hello?.protocolVersion == .protocolVersion6)
         #expect(hello?.nodeID == "node-1")
 
         service.send(.start, id: "start-1")
@@ -290,6 +290,29 @@ import Testing
                 return message.contains("protocol version mismatch")
             }
             return false
+        }
+    }
+}
+
+@Test func timePingRepliesWithNodeClockTimestamps() async throws {
+    let service = MockCoordinator()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(),
+        service: service
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("runtime ready") { await runtime.snapshot().state == .ready }
+
+        service.timePing(id: "ping-1", coordinatorSendNs: 123_456)
+        try await eventually("time pong received") {
+            await service.messages().contains { message in
+                guard case .timePong(let pong)? = message.msg else { return false }
+                return pong.pingID == "ping-1"
+                    && pong.coordinatorSendNs == 123_456
+                    && pong.nodeReceiveNs > 0
+                    && pong.nodeReceiveNs <= pong.nodeSendNs
+            }
         }
     }
 }

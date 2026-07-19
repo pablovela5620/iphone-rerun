@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
 import serde
+import grpc
 from mcap.reader import make_reader
 from mcap.exceptions import McapError
 from serde.json import from_json
@@ -87,6 +88,8 @@ class TransferRegistry:
 
     segments: list[VerifiedSegment] = field(default_factory=list)
     """Verified or preserved immutable segments."""
+    recording_owners: dict[str, str] = field(default_factory=dict)
+    """First-seen node owner keyed by recording identifier."""
 
 
 def _safe_component(value: str, label: str) -> str:
@@ -139,12 +142,74 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
         data_fsync: Callable[[int], None] = os.fsync,
         metadata_fsync: Callable[[int], None] = os.fsync,
         mcap_cli: Path | None = None,
+        on_error: Callable[[str, str], None] | None = None,
     ) -> None:
-        """Create a transfer store rooted below ``root``."""
+        """Create a transfer store rooted below ``root``.
+
+        Args:
+            root: Durable transfer storage root.
+            data_fsync: File-data synchronization boundary.
+            metadata_fsync: Metadata synchronization boundary.
+            mcap_cli: Optional official MCAP recovery executable.
+            on_error: Callback surfacing node-scoped transfer errors.
+        """
         self.root: Path = root
         self._data_fsync: Callable[[int], None] = data_fsync
         self._metadata_fsync: Callable[[int], None] = metadata_fsync
         self._mcap_cli: Path = mcap_cli or Path(".tools/mcap")
+        self._on_error: Callable[[str, str], None] = on_error or (
+            lambda _node_id, _message: None
+        )
+
+    async def _guard_recording_owner(
+        self,
+        registry: TransferRegistry,
+        node_id: str,
+        recording_id: str,
+        context: object,
+    ) -> TransferRegistry:
+        """Persist first ownership or abort a cross-node recording collision."""
+        owner: str | None = registry.recording_owners.get(recording_id)
+        inferred_owner: bool = False
+        if owner is None:
+            owner = next(
+                (
+                    segment.node_id
+                    for segment in registry.segments
+                    if segment.recording_id == recording_id
+                ),
+                None,
+            )
+            inferred_owner = owner is not None
+        if owner is None:
+            owners: dict[str, str] = dict(registry.recording_owners)
+            owners[recording_id] = node_id
+            updated: TransferRegistry = TransferRegistry(
+                segments=list(registry.segments),
+                recording_owners=owners,
+            )
+            self._save_registry(updated)
+            return updated
+        if owner == node_id:
+            if not inferred_owner:
+                return registry
+            owners = dict(registry.recording_owners)
+            owners[recording_id] = node_id
+            updated = TransferRegistry(
+                segments=list(registry.segments),
+                recording_owners=owners,
+            )
+            self._save_registry(updated)
+            return updated
+        message: str = (
+            f"recording_id {recording_id!r} is owned by node {owner!r}; "
+            f"node {node_id!r} is rejected"
+        )
+        self._on_error(node_id, message)
+        abort = getattr(context, "abort", None)
+        if callable(abort):
+            await abort(grpc.StatusCode.ALREADY_EXISTS, message)
+        raise RuntimeError(message)
 
     def _checkpoint_path(self, recording_id: str, segment_id: str) -> Path:
         return self.root / "staging" / recording_id / f"{segment_id}.checkpoint.json"
@@ -183,9 +248,15 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
         context: object,
     ) -> transfer_pb2.TransferPlan:
         """Return durable resume state bound to each inventory tuple."""
-        del context
+        node_id: str = _safe_component(request.node_id, "node_id")
         recording_id: str = _safe_component(request.recording_id, "recording_id")
         registry: TransferRegistry = self._load_registry()
+        registry = await self._guard_recording_owner(
+            registry,
+            node_id,
+            recording_id,
+            context,
+        )
         plans: list[transfer_pb2.SegmentPlan] = []
         for descriptor in request.segments:
             segment_id: str = _safe_component(descriptor.segment_id, "segment_id")
@@ -267,7 +338,10 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     entry for entry in registry.segments
                     if not (entry.recording_id == recording_id and entry.segment_id == segment_id)
                 ]
-                registry = TransferRegistry(segments=[*remaining, accepted])
+                registry = TransferRegistry(
+                    segments=[*remaining, accepted],
+                    recording_owners=dict(registry.recording_owners),
+                )
                 self._save_registry(registry)
                 self._checkpoint_path(recording_id, segment_id).unlink(missing_ok=True)
                 plans.append(transfer_pb2.SegmentPlan(
@@ -285,7 +359,6 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
         context: object,
     ) -> AsyncIterator[transfer_pb2.SegmentAck]:
         """Append ordered chunks and acknowledge only synchronized state."""
-        del context
         # Incremental prefix hash: one seed read per RPC, one 256 KiB update
         # per chunk. Re-hashing the whole part per chunk is quadratic and
         # widens the crash window between data fsync and checkpoint write.
@@ -301,6 +374,12 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                 _safe_component(segment_id, "segment_id")
                 if rpc_registry is None:
                     rpc_registry = self._load_registry()
+                    rpc_registry = await self._guard_recording_owner(
+                        rpc_registry,
+                        _safe_component(chunk.node_id, "node_id"),
+                        recording_id,
+                        context,
+                    )
                 already_verified: VerifiedSegment | None = _find_verified(
                     rpc_registry, chunk.node_id, recording_id, segment_id,
                     chunk.total_size, chunk.sha256,
@@ -366,7 +445,10 @@ class TransferServicer(transfer_pb2_grpc.TransferServiceServicer):
                     entry for entry in registry.segments
                     if not (entry.recording_id == recording_id and entry.segment_id == segment_id)
                 ]
-                self._save_registry(TransferRegistry(segments=[*remaining, accepted]))
+                self._save_registry(TransferRegistry(
+                    segments=[*remaining, accepted],
+                    recording_owners=dict(registry.recording_owners),
+                ))
                 self._checkpoint_path(recording_id, segment_id).unlink(missing_ok=True)
                 yield transfer_pb2.SegmentAck(
                     segment_id=segment_id,

@@ -7,7 +7,7 @@ import threading
 import time
 from _thread import LockType
 from collections import OrderedDict, deque
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,9 +16,8 @@ from typing import Final, Protocol, runtime_checkable
 
 import gradio as gr
 import gradio_rerun
-from serde.json import to_json
-
 from iphone_rerun.association import DepthBackfill, FrameAssociator
+from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.discovery import (
     SERVICE_TYPE,
     CoordinatorAlreadyAdvertisingError,
@@ -31,7 +30,7 @@ from iphone_rerun.logging_queue import (
     RerunLogEvent,
     SampleLogEvent,
 )
-from iphone_rerun.node_health import NodeHealth
+from iphone_rerun.node_health import CoordinatorHealth, HealthState
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
     ArkitPoseEvent,
@@ -46,20 +45,16 @@ from iphone_rerun.samples import (
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer
 from iphone_rerun.streams import (
     CameraMode,
-    CONFIDENCE_ARKIT,
-    DEPTH_ARKIT,
-    DEPTH_LIDAR,
-    IMU_MOTION,
-    POSE_ARKIT,
     POSE_MOTION,
 )
 from iphone_rerun.status import (
     CoordinatorStatus,
+    NodeStatus,
     StreamStatus,
 )
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
-STATUS_SCHEMA_VERSION: Final[int] = 7
+STATUS_SCHEMA_VERSION: Final[int] = 8
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
@@ -102,6 +97,18 @@ LEGACY_MODE_POLICY: Final[ModePolicy] = ModePolicy(
 """Pre-enum behavior for an admitted legacy camera string."""
 if set(MODE_POLICIES) != set(CameraMode):
     raise RuntimeError("MODE_POLICIES must define every CameraMode")
+
+NODE_STATE_MARKERS: Final[Mapping[HealthState, str]] = MappingProxyType(
+    {
+        "ready": "🟢",
+        "streaming": "🔵",
+        "stalled": "🟠",
+        "disconnected": "⚫",
+        "connected": "🟡",
+        "error": "🔴",
+    }
+)
+"""Color markers used for node lifecycle states in the coordinator UI."""
 
 
 @runtime_checkable
@@ -176,23 +183,8 @@ class _NullLogger:
 _NULL_LOGGER: Final[LoggingSink] = _NullLogger()
 
 
-def build_configuration_request(
-    imu_enabled: bool,
-    depth_enabled: bool,
-    confidence_enabled: bool,
-) -> dict[str, bool]:
-    """Build the configurable subset of node-advertised stream identifiers."""
-    return {
-        POSE_ARKIT: True,
-        IMU_MOTION: imu_enabled,
-        DEPTH_ARKIT: depth_enabled,
-        DEPTH_LIDAR: depth_enabled,
-        CONFIDENCE_ARKIT: confidence_enabled,
-    }
-
-
 def build_status(
-    health: NodeHealth,
+    health: CoordinatorHealth,
     auto_start: bool,
     viewer_recording_id: str,
     receive_to_viewer_ms: list[float],
@@ -202,7 +194,7 @@ def build_status(
     """Build the complete automation status document.
 
     Args:
-        health: Latest derived node health snapshot.
+        health: Latest aggregate coordinator health snapshot.
         auto_start: Whether handshake-triggered capture is enabled.
         viewer_recording_id: Rerun recording receiving the current capture.
         receive_to_viewer_ms: Recent handoff latency approximations.
@@ -210,7 +202,7 @@ def build_status(
         written_at: Override Unix write time for tests.
 
     Returns:
-        Typed schema-version-seven status snapshot.
+        Typed schema-version-eight status snapshot.
     """
     now: float = time.monotonic() if now_monotonic is None else now_monotonic
     receive_mean: float = (
@@ -219,59 +211,101 @@ def build_status(
         else 0.0
     )
     receive_max: float = max(receive_to_viewer_ms, default=0.0)
-    streams: dict[str, StreamStatus] = {
-        stream_id: StreamStatus(
-            stream_epoch=stream_health.stream_epoch,
-            last_sequence=stream_health.last_sequence,
-            sample_count=stream_health.sample_count,
-            approx_rate_hz=stream_health.approx_rate_hz,
-            observed_drops=stream_health.observed_drops,
-            last_frame_age_seconds=(
-                None
-                if stream_health.last_sample_monotonic is None
-                else max(0.0, now - stream_health.last_sample_monotonic)
-            ),
-            local_drops=stream_health.local_drops,
-            queue_depth=stream_health.queue_depth,
-            reported_rate_hz=stream_health.reported_rate_hz,
+    nodes: dict[str, NodeStatus] = {}
+    for node_id, node_health in health.nodes.items():
+        streams: dict[str, StreamStatus] = {
+            stream_id: StreamStatus(
+                stream_epoch=stream_health.stream_epoch,
+                last_sequence=stream_health.last_sequence,
+                sample_count=stream_health.sample_count,
+                approx_rate_hz=stream_health.approx_rate_hz,
+                observed_drops=stream_health.observed_drops,
+                last_frame_age_seconds=(
+                    None
+                    if stream_health.last_sample_monotonic is None
+                    else max(0.0, now - stream_health.last_sample_monotonic)
+                ),
+                local_drops=stream_health.local_drops,
+                queue_depth=stream_health.queue_depth,
+                reported_rate_hz=stream_health.reported_rate_hz,
+            )
+            for stream_id, stream_health in node_health.streams.items()
+        }
+        nodes[node_id] = NodeStatus(
+            state=node_health.state,
+            model=node_health.model,
+            camera=str(node_health.camera),
+            stream_epoch=node_health.stream_epoch,
+            last_sequence=node_health.last_sequence,
+            sample_count=node_health.sample_count,
+            keyframe_count=node_health.keyframe_count,
+            last_frame_age_seconds=node_health.last_frame_age_seconds(now),
+            approx_rate_hz=node_health.approx_rate_hz,
+            local_drops=node_health.local_drops,
+            observed_drops=node_health.observed_drops,
+            capture_to_send_ms_mean=node_health.capture_to_send_ms_mean,
+            capture_to_send_ms_max=node_health.capture_to_send_ms_max,
+            receive_to_viewer_ms_mean=receive_mean,
+            receive_to_viewer_ms_max=receive_max,
+            last_error=node_health.last_error,
+            streams=streams,
+            capabilities=dict(node_health.capabilities),
+            applied_configuration=dict(node_health.applied_configuration),
+            thermal_state=node_health.thermal_state,
+            battery_level=node_health.battery_level,
+            recording=node_health.recording,
+            sync=node_health.sync,
+            association_matches=node_health.association_matches,
+            association_video_orphans=node_health.association_video_orphans,
+            association_pose_orphans=node_health.association_pose_orphans,
+            association_video_evictions=node_health.association_video_evictions,
+            association_pose_evictions=node_health.association_pose_evictions,
+            logging_dropped_events=node_health.logging_dropped_events,
+            calibrations=dict(node_health.calibrations),
         )
-        for stream_id, stream_health in health.streams.items()
-    }
     return CoordinatorStatus(
         schema_version=STATUS_SCHEMA_VERSION,
         state=health.state,
         session_id=health.session_id,
-        node_id=health.node_id,
-        stream_epoch=health.stream_epoch,
-        last_sequence=health.last_sequence,
-        sample_count=health.sample_count,
-        keyframe_count=health.keyframe_count,
-        last_frame_age_seconds=health.last_frame_age_seconds(now),
-        approx_rate_hz=health.approx_rate_hz,
-        local_drops=health.local_drops,
-        observed_drops=health.observed_drops,
-        capture_to_send_ms_mean=health.capture_to_send_ms_mean,
-        capture_to_send_ms_max=health.capture_to_send_ms_max,
-        receive_to_viewer_ms_mean=receive_mean,
-        receive_to_viewer_ms_max=receive_max,
-        last_error=health.last_error,
+        capture=health.capture,
         auto_start=auto_start,
         viewer_recording_id=viewer_recording_id,
         written_at=time.time() if written_at is None else written_at,
-        streams=streams,
-        capabilities=dict(health.capabilities),
-        applied_configuration=dict(health.applied_configuration),
-        thermal_state=health.thermal_state,
-        battery_level=health.battery_level,
-        recording=health.recording,
-        association_matches=health.association_matches,
-        association_video_orphans=health.association_video_orphans,
-        association_pose_orphans=health.association_pose_orphans,
-        association_video_evictions=health.association_video_evictions,
-        association_pose_evictions=health.association_pose_evictions,
-        logging_dropped_events=health.logging_dropped_events,
-        calibrations=dict(health.calibrations),
+        nodes=nodes,
     )
+
+
+def node_table_markdown(health: CoordinatorHealth) -> str:
+    """Render every persistent schema-eight node as a Markdown table.
+
+    Args:
+        health: Latest detached coordinator health snapshot.
+
+    Returns:
+        Markdown node table with lifecycle, throughput, drops, and clock sync.
+    """
+    lines: list[str] = [
+        "| Node | Model | Camera mode | State | Rate / drops | Sync |",
+        "|---|---|---|---|---:|---:|",
+    ]
+    if not health.nodes:
+        lines.append("| — | — | — | Waiting for nodes | — | — |")
+        return "\n".join(lines)
+    for node_id, node in sorted(health.nodes.items()):
+        marker: str = NODE_STATE_MARKERS.get(node.state, "⚪")
+        drops: int = node.local_drops + node.observed_drops
+        sync_text: str = (
+            f"{node.sync.offset_ns / 1_000_000.0:+.2f} ms "
+            f"±{node.sync.uncertainty_ns / 1_000_000.0:.2f} ms"
+            if node.sync.synchronized
+            else "arrival"
+        )
+        lines.append(
+            f"| {node_id} | {node.model or '—'} | {node.camera or '—'} | "
+            f"{marker} {node.state} | {node.approx_rate_hz:.1f} Hz / {drops} drops | "
+            f"{sync_text} |"
+        )
+    return "\n".join(lines)
 
 
 class CoordinatorRuntime:
@@ -316,6 +350,7 @@ class CoordinatorRuntime:
             on_calibration=self._on_calibration,
             on_capture_start=self._rotate_recording,
             auto_start=auto_start,
+            clock_registry=self.logger.clock_registry,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         self.thread: threading.Thread = threading.Thread(
@@ -334,7 +369,7 @@ class CoordinatorRuntime:
             f"advertising {SERVICE_TYPE} on {advertised_address}:{self.server.port}",
             flush=True,
         )
-        self.logger.log_status("Waiting for a V4 sensor node")
+        self.logger.log_status("Waiting for V6 sensor nodes")
         self.fanout: ChunkFanout = ChunkFanout()
         drain_thread: threading.Thread = threading.Thread(
             target=self._drain_forever,
@@ -361,7 +396,7 @@ class CoordinatorRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def _rotate_recording(self, camera_mode: CameraMode | str) -> bool:
+    def _rotate_recording(self, camera_modes: Sequence[CameraMode | str]) -> bool:
         """Open a fresh viewer recording for the next capture."""
         with self._logging_boundary:
             stuck_generation: int = self._logging_generation
@@ -380,7 +415,7 @@ class CoordinatorRuntime:
                 return False
             try:
                 try:
-                    recording_id: str = self.logger.rotate_recording(camera_mode)
+                    recording_id: str = self.logger.rotate_recording(camera_modes)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
                     return False
@@ -616,50 +651,17 @@ class CoordinatorRuntime:
         )
         return future.result(timeout=10.0)
 
-    def request_configuration(
-        self,
-        imu_enabled: bool,
-        depth_enabled: bool,
-        confidence_enabled: bool,
-    ) -> str:
-        """Thread-safely request the fixed V3 stream configuration."""
-        streams: dict[str, bool] = build_configuration_request(
-            imu_enabled,
-            depth_enabled,
-            confidence_enabled,
-        )
-        future: Future[str] = asyncio.run_coroutine_threadsafe(
-            self.server.request_configuration(streams),
-            self.loop,
-        )
-        return future.result(timeout=10.0)
-
-    def status_markdown(self) -> str:
-        """Render the full node-health summary as Markdown."""
-        health: NodeHealth = self.server.health
-        age_seconds: float | None = health.last_frame_age_seconds(time.monotonic())
-        age_text: str = "—" if age_seconds is None else f"{age_seconds:.1f} s"
-        recording_text: str = "inactive"
-        if health.recording.active:
-            recording_text = (
-                f"{health.recording.recording_id or '—'} · segment "
-                f"{health.recording.segment_index}"
-                f"{' · incomplete' if health.recording.incomplete else ''}"
-            )
+    def status_markdown(self, health: CoordinatorHealth | None = None) -> str:
+        """Render the session-scoped coordinator summary as Markdown."""
+        snapshot: CoordinatorHealth = self.server.health if health is None else health
         return (
-            f"**State:** {health.state} · **Session:** {health.session_id or '—'} · "
-            f"**Node:** {health.node_id or '—'} ({health.model or '—'}, {health.camera or '—'})  \n"
-            f"**Epoch:** {health.stream_epoch} · **Sequence:** {health.last_sequence} · "
-            f"**Rate:** {health.approx_rate_hz:.1f} Hz · **Samples/keyframes:** "
-            f"{health.sample_count}/{health.keyframe_count} · **Age:** {age_text}  \n"
-            f"**Recording:** {recording_text}  \n"
-            f"**Drops local/observed:** {health.local_drops}/{health.observed_drops} · "
-            f"**Capture→send mean/max:** {health.capture_to_send_ms_mean:.2f}/"
-            f"{health.capture_to_send_ms_max:.2f} ms · **Last error:** {health.last_error or '—'}"
+            f"**State:** {snapshot.state} · **Session:** {snapshot.session_id} · "
+            f"**Capture:** {snapshot.capture.capture_id or '—'} · "
+            f"**Auto-start:** {'on' if self.server.auto_start else 'off'}"
         )
 
     def current_status(self) -> CoordinatorStatus:
-        """Return the latest schema-version-seven status snapshot."""
+        """Return the latest schema-version-eight status snapshot."""
         with self._latency_lock:
             receive_latencies: list[float] = list(self._receive_to_viewer_ms)
         return build_status(
@@ -676,7 +678,7 @@ class CoordinatorRuntime:
             self.server.record_logging_drops(
                 self._logging_queue.dropped_events + self._logging_failed_events
             )
-            STATUS_FILE.write_text(to_json(self.current_status()))
+            write_json_atomic(STATUS_FILE, self.current_status())
             self._stop_event.wait(1.0)
 
     def close(self) -> None:
@@ -730,22 +732,12 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     with gr.Blocks(title="iPhone Rerun") as blocks:
         gr.Markdown("# iPhone Rerun")
         status: gr.Markdown = gr.Markdown(runtime.status_markdown())
+        gr.Markdown("## Nodes")
+        node_table: gr.Markdown = gr.Markdown(node_table_markdown(runtime.server.health))
         gr.Markdown("## Device capture")
         with gr.Row():
             capture_start: gr.Button = gr.Button("Start capture", variant="primary")
             capture_stop: gr.Button = gr.Button("Stop capture", interactive=False)
-        gr.Markdown("## Optional streams")
-        with gr.Row():
-            imu_enabled: gr.Checkbox = gr.Checkbox(True, label="IMU")
-            depth_enabled: gr.Checkbox = gr.Checkbox(False, label="Depth")
-            confidence_enabled: gr.Checkbox = gr.Checkbox(False, label="Confidence")
-            apply_configuration: gr.Button = gr.Button("Apply")
-        apply_configuration.click(
-            fn=runtime.request_configuration,
-            inputs=[imu_enabled, depth_enabled, confidence_enabled],
-            show_progress="hidden",
-            api_name="apply_configuration",
-        )
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
         start_event = capture_start.click(
@@ -770,14 +762,18 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             outputs=[capture_start, capture_stop],
             show_progress="hidden",
         )
-        def refresh() -> "tuple[str, gr.Button, gr.Button]":
-            """Status text plus truthful button states for reloads/auto-start."""
-            capturing: bool = runtime.server.health.state == "streaming"
-            return (runtime.status_markdown(), *_set_capturing(capturing))
+        def refresh() -> "tuple[str, str, gr.Button, gr.Button]":
+            """Refresh coordinator, nodes, and truthful auto-start button states."""
+            health: CoordinatorHealth = runtime.server.health
+            return (
+                runtime.status_markdown(health),
+                node_table_markdown(health),
+                *_set_capturing(health.capture.active),
+            )
 
         timer.tick(
             fn=refresh,
-            outputs=[status, capture_start, capture_stop],
+            outputs=[status, node_table, capture_start, capture_stop],
             show_progress="hidden",
         )
     return blocks

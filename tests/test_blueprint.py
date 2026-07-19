@@ -1,74 +1,75 @@
-"""Smoke tests for camera-mode-specific Rerun layouts."""
+"""Smoke tests for composed multi-node Rerun layouts."""
 
-import pytest
 import rerun.blueprint as rrb
 
-from iphone_rerun.blueprint import make_node_blueprint
-from iphone_rerun.streams import CameraMode, dual_rig_entity
+from iphone_rerun.blueprint import make_composed_blueprint, make_node_blueprint
+from iphone_rerun.camera_geometry import BlueprintLayout
+from iphone_rerun.streams import CameraMode
 
 
-@pytest.mark.parametrize(
-    ("camera", "transform_entity"),
-    [
-        (CameraMode.DUAL, dual_rig_entity("phone")),
-        (CameraMode.ARKIT, "phone/world/camera"),
-    ],
-)
-def test_pose_transform_is_strict_descendant_of_spatial_view_origin(
-    camera: CameraMode,
-    transform_entity: str,
-) -> None:
-    """A spatial view contains, rather than originates at, its pose transform."""
-    blueprint: rrb.Blueprint = make_node_blueprint("phone", camera)
-    spatial_view: rrb.Spatial3DView = blueprint.root_container.contents[0].contents[0]
+def test_single_node_blueprint_has_shared_world_camera_column_and_imu() -> None:
+    """One node uses the composed shell while retaining its mode camera panes."""
+    blueprint: rrb.Blueprint = make_node_blueprint("phone", CameraMode.ARKIT)
+    root: rrb.Vertical = blueprint.root_container
+    top: rrb.Horizontal = root.contents[0]
+    world: rrb.Spatial3DView = top.contents[0]
+    camera_column: rrb.Vertical = top.contents[1]
+    imu: rrb.Horizontal = root.contents[1]
 
-    assert transform_entity.startswith(f"{spatial_view.origin}/")
+    assert world.name == "world"
+    assert world.origin == "/"
+    assert world.contents == ["+ phone/world/**"]
+    assert [view.name for view in camera_column.contents] == ["camera", "depth", "confidence"]
+    assert [view.name for view in imu.contents] == ["gyro", "accel"]
+    assert imu.contents[0].origin == "imu"
+    assert imu.contents[0].contents == ["+ imu/phone/gyro/**"]
+    assert imu.contents[1].contents == ["+ imu/phone/accel/**"]
 
 
-def test_dual_camera_blueprint_places_two_camera_views_over_imu() -> None:
-    """Dual mode exposes its rig and two cameras above both IMU plots."""
-    blueprint: rrb.Blueprint = make_node_blueprint("phone", CameraMode.DUAL)
-    root = blueprint.root_container
-    top = root.contents[0]
-    bottom = root.contents[1]
+def test_two_nodes_use_side_by_side_camera_columns_and_one_world() -> None:
+    """Two nodes place mode-specific 2D columns beside the shared world."""
+    blueprint: rrb.Blueprint = make_composed_blueprint(
+        [
+            BlueprintLayout("phone-b", CameraMode.DUAL, True),
+            BlueprintLayout("phone-a", CameraMode.ARKIT, False),
+        ]
+    )
+    top: rrb.Horizontal = blueprint.root_container.contents[0]
+    cameras: rrb.Horizontal = top.contents[1]
 
-    assert isinstance(top, rrb.Horizontal)
     assert isinstance(top.contents[0], rrb.Spatial3DView)
-    assert [view.name for view in top.contents] == ["rig", "wide", "ultrawide"]
-    assert [view.origin for view in top.contents] == [
-        "video",
-        "video/phone/wide/pinhole",
-        "video/phone/ultrawide/pinhole",
-    ]
-    assert top.contents[0].contents == ["+ video/phone/**"]
-    assert isinstance(bottom, rrb.Horizontal)
-    assert [view.name for view in bottom.contents] == ["gyro", "accel"]
-
-
-def test_dual_camera_blueprint_adds_depth_only_when_seen() -> None:
-    """Dual LiDAR upgrades the layout without an empty non-LiDAR pane."""
-    without_depth = make_node_blueprint("phone", CameraMode.DUAL)
-    with_depth = make_node_blueprint("phone", CameraMode.DUAL, has_depth=True)
-
-    assert [view.name for view in without_depth.root_container.contents[0].contents] == [
-        "rig", "wide", "ultrawide"
-    ]
-    assert [view.name for view in with_depth.root_container.contents[0].contents] == [
-        "rig", "wide", "ultrawide", "depth"
-    ]
-    assert with_depth.root_container.contents[0].contents[-1].origin == (
-        "video/phone/wide/pinhole_lowres"
+    assert top.contents[0].contents == ["+ phone-a/world/**", "+ video/phone-b/**"]
+    assert isinstance(cameras, rrb.Horizontal)
+    assert [column.name for column in cameras.contents] == ["phone-a", "phone-b"]
+    assert all(isinstance(column, rrb.Vertical) for column in cameras.contents)
+    assert not any(
+        isinstance(view, rrb.Spatial3DView)
+        for column in cameras.contents
+        for view in column.contents
     )
 
 
-def test_arkit_blueprint_uses_lowres_depth_camera() -> None:
-    """ARKit depth and confidence views originate at the scaled pinhole."""
-    blueprint: rrb.Blueprint = make_node_blueprint("phone", CameraMode.ARKIT)
-    top = blueprint.root_container.contents[0]
-    depth_column = top.contents[2]
+def test_three_nodes_use_tabs_of_camera_columns() -> None:
+    """Three or more nodes avoid a squeezed camera grid by using tabs."""
+    blueprint: rrb.Blueprint = make_composed_blueprint(
+        [
+            BlueprintLayout("phone-c", CameraMode.ULTRAWIDE, False),
+            BlueprintLayout("phone-a", CameraMode.ARKIT, False),
+            BlueprintLayout("phone-b", CameraMode.DUAL, False),
+        ]
+    )
+    cameras: rrb.Tabs = blueprint.root_container.contents[0].contents[1]
 
-    assert [view.name for view in depth_column.contents] == ["depth", "confidence"]
-    assert [view.origin for view in depth_column.contents] == [
-        "phone/world/camera/pinhole_lowres",
-        "phone/world/camera/pinhole_lowres",
-    ]
+    assert isinstance(cameras, rrb.Tabs)
+    assert [column.name for column in cameras.contents] == ["phone-a", "phone-b", "phone-c"]
+
+
+def test_dual_depth_pane_only_appears_after_depth_is_seen() -> None:
+    """Dual LiDAR upgrades only its node's camera column."""
+    without_depth: rrb.Blueprint = make_node_blueprint("phone", CameraMode.DUAL)
+    with_depth: rrb.Blueprint = make_node_blueprint("phone", CameraMode.DUAL, has_depth=True)
+    without_column: rrb.Vertical = without_depth.root_container.contents[0].contents[1]
+    with_column: rrb.Vertical = with_depth.root_container.contents[0].contents[1]
+
+    assert [view.name for view in without_column.contents] == ["wide", "ultrawide"]
+    assert [view.name for view in with_column.contents] == ["wide", "ultrawide", "depth"]

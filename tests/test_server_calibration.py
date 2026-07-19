@@ -84,7 +84,7 @@ async def test_calibration_control_message_updates_health_and_sink(
         )))
         await asyncio.sleep(0.01)
 
-        health = coordinator.health
+        health = coordinator.health.nodes["phone-1"]
         calibration = health.calibrations[VIDEO_ULTRAWIDE]
         assert (calibration.fx, calibration.fy, calibration.cx, calibration.cy) == pytest.approx((494.3, 494.0, 640.0, 360.0))
         assert (calibration.width, calibration.height) == (1280, 720)
@@ -109,14 +109,14 @@ async def test_calibration_control_message_updates_health_and_sink(
             stream_epoch=4,
         )))
         await asyncio.sleep(0.01)
-        assert coordinator.health.calibrations == {}
+        assert coordinator.health.nodes["phone-1"].calibrations == {}
         await call.write(control_pb2.NodeMessage(calibration=calibration_report(
             session_id=coordinator.session_id,
             stream_epoch=3,
             cameras=[calibration_pb2.CameraCalibration(stream_id=VIDEO_ULTRAWIDE)],
         )))
         await asyncio.sleep(0.01)
-        assert coordinator.health.calibrations == {}
+        assert coordinator.health.nodes["phone-1"].calibrations == {}
 
 
 @pytest.mark.anyio
@@ -141,9 +141,9 @@ async def test_present_malformed_calibration_matrix_is_rejected_with_reason(
         await asyncio.sleep(0.01)
 
     assert events == []
-    assert VIDEO_ULTRAWIDE not in coordinator.health.calibrations
-    assert coordinator.health.observed_drops == 1
-    assert coordinator.health.last_error == (
+    assert VIDEO_ULTRAWIDE not in coordinator.health.nodes["phone-1"].calibrations
+    assert coordinator.health.nodes["phone-1"].observed_drops == 1
+    assert coordinator.health.nodes["phone-1"].last_error == (
         "calibration video/ultrawide parent_from_camera must contain exactly 16 values"
     )
 
@@ -175,7 +175,7 @@ async def test_absent_calibration_matrix_with_parent_is_accepted_as_no_extrinsic
     assert len(events) == 1
     assert events[0].parent_stream_id == VIDEO_WIDE
     assert events[0].parent_from_camera == ()
-    assert coordinator.health.calibrations[VIDEO_ULTRAWIDE].parent_from_camera == ()
+    assert coordinator.health.nodes["phone-1"].calibrations[VIDEO_ULTRAWIDE].parent_from_camera == ()
 
 
 @pytest.mark.anyio
@@ -205,7 +205,7 @@ async def test_dual_lidar_calibration_entry_reaches_health_and_sink(
         )))
         await asyncio.sleep(0.01)
 
-        calibration = coordinator.health.calibrations[DEPTH_LIDAR]
+        calibration = coordinator.health.nodes["phone-1"].calibrations[DEPTH_LIDAR]
         assert (calibration.width, calibration.height) == (1600, 1200)
         assert [event.stream_id for event in events] == [DEPTH_LIDAR]
 
@@ -236,13 +236,13 @@ async def test_calibration_ahead_of_first_status_is_accepted(
         await asyncio.sleep(0.01)
 
         assert len(events) == 1
-        assert coordinator.health.calibrations[VIDEO_WIDE].stream_epoch == 17
+        assert coordinator.health.nodes["phone-1"].calibrations[VIDEO_WIDE].stream_epoch == 17
         await call.write(control_pb2.NodeMessage(status=control_pb2.NodeStatus(
             state=control_pb2.NODE_STATE_STREAMING,
             stream_epoch=17,
         )))
         await asyncio.sleep(0.01)
-        assert coordinator.health.calibrations[VIDEO_WIDE].stream_epoch == 17
+        assert coordinator.health.nodes["phone-1"].calibrations[VIDEO_WIDE].stream_epoch == 17
 
 
 @pytest.mark.anyio
@@ -276,4 +276,4 @@ async def test_calibration_ahead_of_first_video_sample_is_retained(
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
 
         assert summary.received_count == 1
-        assert coordinator.health.calibrations[VIDEO_WIDE].stream_epoch == 17
+        assert coordinator.health.nodes["phone-1"].calibrations[VIDEO_WIDE].stream_epoch == 17

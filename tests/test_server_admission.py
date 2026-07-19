@@ -232,7 +232,7 @@ async def test_old_session_is_counted_as_drop_but_not_accepted(
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
     assert summary.received_count == 0
     assert events == []
-    assert coordinator.health.observed_drops == 1
+    assert coordinator.health.nodes["phone-1"].observed_drops == 1
 
 
 @pytest.mark.anyio
@@ -249,7 +249,7 @@ async def test_video_acceptance_follows_advertised_stream_id(
     async with live_control(coordinator_stub, video_stream_id=VIDEO_WIDE):
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
     assert summary.received_count == 1
-    assert coordinator.health.observed_drops == 1
+    assert coordinator.health.nodes["phone-1"].observed_drops == 1
 
 
 @pytest.mark.anyio
@@ -271,9 +271,9 @@ async def test_dual_video_acceptance_allows_every_advertised_supported_stream(
         summary: video_pb2.VideoStreamSummary = await coordinator_stub.StreamVideo(samples())
 
     assert summary.received_count == 2
-    assert coordinator.health.streams[VIDEO_WIDE].sample_count == 1
-    assert coordinator.health.streams[VIDEO_ULTRAWIDE].sample_count == 1
-    assert coordinator.health.observed_drops == 1
+    assert coordinator.health.nodes["phone-1"].streams[VIDEO_WIDE].sample_count == 1
+    assert coordinator.health.nodes["phone-1"].streams[VIDEO_ULTRAWIDE].sample_count == 1
+    assert coordinator.health.nodes["phone-1"].observed_drops == 1
 
 
 @pytest.mark.anyio
@@ -327,7 +327,7 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
     assert confidence_summary.received_count == 1
     assert [event.sequence for event in imu_events] == [1, 3]
     assert depth_events[0].capture_id == confidence_events[0].capture_id == 7
-    assert coordinator.health.streams[IMU_MOTION].observed_drops == 2
+    assert coordinator.health.nodes["phone-1"].streams[IMU_MOTION].observed_drops == 2
 
 
 @pytest.mark.anyio
@@ -474,8 +474,8 @@ async def test_unknown_camera_auto_start_admits_and_logs_advertised_video(
             super().__init__()
             self.rotation_cameras: list[CameraMode | str] = []
 
-        def rotate_recording(self, camera: CameraMode | str) -> str:
-            self.rotation_cameras.append(camera)
+        def rotate_recording(self, cameras: list[CameraMode | str]) -> str:
+            self.rotation_cameras.extend(cameras)
             self.recording_id = "legacy-recording"
             return self.recording_id
 
@@ -539,10 +539,11 @@ async def test_rpc_type_and_active_node_are_bound_before_capability_admission(
 
     async with live_control(coordinator_stub):
         depth_summary = await coordinator_stub.StreamDepth(wrong_depth_stream())
-        video_summary = await coordinator_stub.StreamVideo(wrong_video_node())
+        with pytest.raises(grpc.aio.AioRpcError) as raised:
+            await coordinator_stub.StreamVideo(wrong_video_node())
 
     assert depth_summary.received_count == 0
-    assert video_summary.received_count == 0
+    assert raised.value.code() == grpc.StatusCode.FAILED_PRECONDITION
     assert depth_events == []
     assert video_events == []
-    assert coordinator.health.observed_drops == 2
+    assert coordinator.health.nodes["phone-1"].observed_drops == 1

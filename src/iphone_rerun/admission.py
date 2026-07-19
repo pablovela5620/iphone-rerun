@@ -106,6 +106,8 @@ class ControlFence:
     """Monotonic generation of the owning Control RPC."""
     camera: CameraMode | str
     """Known camera mode or preserved legacy camera string."""
+    node_id: str = ""
+    """Stable node owning the fenced Control stream."""
 
 
 @dataclass(frozen=True, slots=True)

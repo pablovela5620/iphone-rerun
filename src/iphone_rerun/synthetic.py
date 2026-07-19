@@ -1,10 +1,19 @@
 """Synthetic H.264 video generation for local ingest testing."""
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import chain
+from typing import TypeAlias
 
 import av
 import numpy as np
+from jaxtyping import UInt8
+from numpy import ndarray
+
+VideoFrameArray: TypeAlias = UInt8[ndarray, "height width"] | UInt8[
+    ndarray, "height width rgb=3"
+]
 
 
 @dataclass(slots=True, frozen=True)
@@ -138,6 +147,47 @@ def generate_h264_samples(
     if width <= 0 or height <= 0 or fps <= 0 or duration_seconds <= 0.0:
         raise ValueError("width, height, fps, and duration_seconds must be positive")
 
+    frame_count: int = round(fps * duration_seconds)
+    frames_rgb: Iterator[VideoFrameArray] = (
+        _render_frame(width, height, frame_index) for frame_index in range(frame_count)
+    )
+    return generate_h264_samples_from_frames(frames_rgb, fps=fps)
+
+
+def generate_h264_samples_from_frames(
+    frames: Iterable[VideoFrameArray],
+    *,
+    fps: int = 30,
+    keyframe_interval: int = 30,
+) -> list[SyntheticSample]:
+    """Encode supplied grayscale or RGB frames as timed Annex-B H.264.
+
+    Args:
+        frames: Grayscale uint8 ``(height, width)`` or RGB uint8
+            ``(height, width, 3)`` frames with one common even resolution.
+        fps: Frames per second and encoder time-base denominator.
+        keyframe_interval: Maximum frames between self-describing keyframes;
+            use one for an all-intra stream.
+
+    Returns:
+        Encoded access units in presentation order.
+
+    Raises:
+        ValueError: If the frame sequence or encoding configuration is invalid.
+    """
+    if fps <= 0 or keyframe_interval <= 0:
+        raise ValueError("fps and keyframe_interval must be positive")
+    frame_iterator: Iterator[VideoFrameArray] = iter(frames)
+    try:
+        first_frame: VideoFrameArray = next(frame_iterator)
+    except StopIteration as error:
+        raise ValueError("at least one frame is required") from error
+    first_frame_array: VideoFrameArray = _validated_video_frame(first_frame)
+    height: int = first_frame_array.shape[0]
+    width: int = first_frame_array.shape[1]
+    if width % 2 or height % 2:
+        raise ValueError("H.264 yuv420p frame dimensions must be even")
+
     time_base: Fraction = Fraction(1, fps)
     codec: av.CodecContext = av.CodecContext.create("libx264", "w")
     codec.width = width
@@ -146,10 +196,12 @@ def generate_h264_samples(
     codec.time_base = time_base
     codec.framerate = Fraction(fps, 1)
     codec.options = {
-        "g": "30",
+        "g": str(keyframe_interval),
+        "keyint_min": str(keyframe_interval),
+        "preset": "veryfast",
         "tune": "zerolatency",
         "repeat_headers": "1",
-        "x264-params": "repeat-headers=1",
+        "x264-params": f"repeat-headers=1:scenecut=0:keyint={keyframe_interval}",
     }
     codec.open()
 
@@ -176,17 +228,38 @@ def generate_h264_samples(
                 )
             )
 
-    frame_count: int = round(fps * duration_seconds)
-    frame_index: int
-    for frame_index in range(frame_count):
-        rgb_hwc: np.ndarray = _render_frame(width, height, frame_index)
-        rgb_frame: av.VideoFrame = av.VideoFrame.from_ndarray(rgb_hwc, format="rgb24")
+    frame_index: int = 0
+    frame_array: VideoFrameArray
+    for frame_array in chain((first_frame_array,), frame_iterator):
+        validated_frame_array: VideoFrameArray = _validated_video_frame(frame_array)
+        if validated_frame_array.shape[:2] != (height, width):
+            raise ValueError("all supplied frames must have one common resolution")
+        frame_format: str = "gray" if validated_frame_array.ndim == 2 else "rgb24"
+        rgb_frame: av.VideoFrame = av.VideoFrame.from_ndarray(
+            validated_frame_array,
+            format=frame_format,
+        )
         yuv_frame: av.VideoFrame = rgb_frame.reformat(format="yuv420p")
         yuv_frame.pts = frame_index
         yuv_frame.time_base = time_base
         encoded_packets: list[av.Packet] = codec.encode(yuv_frame)
         append_packets(encoded_packets)
+        frame_index += 1
 
     flushed_packets: list[av.Packet] = codec.encode(None)
     append_packets(flushed_packets)
     return samples
+
+
+def _validated_video_frame(frame: VideoFrameArray) -> VideoFrameArray:
+    """Return one contiguous uint8 grayscale or RGB encoder frame."""
+    frame_array: VideoFrameArray = np.asarray(frame)
+    if frame_array.dtype != np.uint8:
+        raise ValueError("supplied frames must have dtype uint8")
+    if frame_array.ndim == 2:
+        pass
+    elif frame_array.ndim != 3 or frame_array.shape[2] != 3:
+        raise ValueError("supplied frames must be grayscale (H, W) or RGB (H, W, 3)")
+    if frame_array.shape[0] <= 0 or frame_array.shape[1] <= 0:
+        raise ValueError("supplied frame dimensions must be positive")
+    return np.ascontiguousarray(frame_array)

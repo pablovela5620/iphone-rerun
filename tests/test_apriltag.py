@@ -19,6 +19,7 @@ from iphone_rerun.apriltag.solve import (
     world_T_vioworld_from_arkit,
 )
 from iphone_rerun.board import AprilTagBoardSpec
+from iphone_rerun.synthetic_board import render_board
 
 
 def _transform(rotation_3x3: np.ndarray, translation_xyz: tuple[float, float, float]) -> np.ndarray:
@@ -46,45 +47,6 @@ def _rotz(angle_rad: float) -> np.ndarray:
     return np.asarray([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
 
 
-def _render_board(
-    board: AprilTagBoardSpec,
-    cam_T_board: np.ndarray,
-    intrinsics: Intrinsics,
-) -> np.ndarray:
-    canvas_hw: np.ndarray = np.full((intrinsics.height, intrinsics.width), 255, dtype=np.uint8)
-    rotation_vector: np.ndarray = cv2.Rodrigues(cam_T_board[:3, :3])[0]
-    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-    marker_side_px: int = 256
-    source_corners_px: np.ndarray = np.asarray(
-        [
-            [marker_side_px - 1.0, 0.0],
-            [marker_side_px - 1.0, marker_side_px - 1.0],
-            [0.0, marker_side_px - 1.0],
-            [0.0, 0.0],
-        ],
-        dtype=np.float32,
-    )
-    for tag_id in sorted(board.tag_ids):
-        marker_hw: np.ndarray = cv2.aruco.generateImageMarker(dictionary, tag_id, marker_side_px)
-        corners_px: np.ndarray = cv2.projectPoints(
-            board.tag_corners_board(tag_id),
-            rotation_vector,
-            cam_T_board[:3, 3],
-            intrinsics.k_matrix,
-            None,
-        )[0].reshape(4, 2)
-        homography_3x3: np.ndarray = cv2.getPerspectiveTransform(source_corners_px, corners_px.astype(np.float32))
-        warped_hw: np.ndarray = cv2.warpPerspective(
-            marker_hw,
-            homography_3x3,
-            (intrinsics.width, intrinsics.height),
-            flags=cv2.INTER_NEAREST,
-            borderValue=255,
-        )
-        canvas_hw = np.minimum(canvas_hw, warped_hw)
-    return canvas_hw
-
-
 def test_cv2_render_to_kornia_decode_to_pose_recovery_closed_loop() -> None:
     """Rendered board pixels recover print rotation and the known camera pose."""
     reference: AprilTagBoardSpec = AprilTagBoardSpec.makerworld_6x6().scaled(1.6)
@@ -103,7 +65,7 @@ def test_cv2_render_to_kornia_decode_to_pose_recovery_closed_loop() -> None:
         facing_camera @ _rotx(np.deg2rad(8.0)) @ _roty(np.deg2rad(-10.0)) @ _rotz(np.deg2rad(4.0)),
         (0.015, -0.012, 0.58),
     )
-    image_hw: np.ndarray = _render_board(printed, expected_cam_T_board, intrinsics)
+    image_hw: np.ndarray = render_board(printed, expected_cam_T_board, intrinsics)
 
     detections: CameraDetections = detect_tags(
         image_hw,

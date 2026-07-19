@@ -3,8 +3,8 @@
 import json
 from pathlib import Path
 
-from iphone_rerun.status import SyncStatus
-from iphone_rerun.sync_report import SyncHistoryEntry, build_sync_report, write_sync_report
+from iphone_rerun.clock_map import ClockSync
+from iphone_rerun.sync_report import build_sync_report, write_sync_report
 
 
 def test_sync_report_flags_per_node_quality_and_contains_mapping_history(
@@ -16,27 +16,28 @@ def test_sync_report_flags_per_node_quality_and_contains_mapping_history(
         session_id="session-1",
         written_at=123.0,
         sync_by_node={
-            "phone-a": SyncStatus(
+            "phone-a": ClockSync(
                 offset_ns=0,
                 uncertainty_ns=1_000,
                 drift_ppm=0.1,
                 rtt_min_ms=0.002,
+                samples=8,
                 synchronized=True,
             ),
-            "phone-b": SyncStatus(
+            "phone-b": ClockSync(
                 offset_ns=40_000_000,
                 uncertainty_ns=34_000_000,
                 drift_ppm=-0.2,
                 rtt_min_ms=68.0,
+                samples=4,
                 synchronized=True,
             ),
         },
-        samples_by_node={"phone-a": 8, "phone-b": 4},
         estimate_age_seconds_by_node={"phone-a": 1.0, "phone-b": 151.0},
         history_by_node={
             "phone-a": [
-                SyncHistoryEntry(
-                    coordinator_ns=100,
+                ClockSync(
+                    anchor_coordinator_ns=100,
                     offset_ns=0,
                     uncertainty_ns=1_000,
                     drift_ppm=0.1,

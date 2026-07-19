@@ -23,7 +23,7 @@ from iphone_rerun.admission import (
     camera_mode_from_wire,
 )
 from iphone_rerun.association import AssociationStats
-from iphone_rerun.clock_map import ClockRegistry
+from iphone_rerun.clock_map import ClockRegistry, ClockSync
 from iphone_rerun.node_health import (
     CalibrationAdmission,
     CalibrationLedger,
@@ -60,23 +60,16 @@ from iphone_rerun.status import (
     CaptureStatus,
     CapabilityStatus,
     RecordingStatus,
-    SyncStatus,
     ThermalStatus,
 )
 from iphone_rerun.streams import (
     CameraMode,
 )
-from iphone_rerun.sync_report import (
-    SyncHistoryEntry,
-    SyncReport,
-    build_sync_report,
-    write_sync_report,
-)
+from iphone_rerun.sync_report import SyncReport, build_sync_report, write_sync_report
 from iphone_rerun.transfer_server import TransferServicer
 from iphone_rerun.time_sync import (
     TIME_SYNC_WINDOW_SIZE,
     TimeSyncEngine,
-    TimeSyncEstimate,
 )
 from iphone_rerun.v1 import (
     capability_pb2,
@@ -165,7 +158,7 @@ class CaptureSyncStats:
     """Probe samples retained by the latest estimator publication."""
     last_estimate_coordinator_ns: int | None = None
     """Coordinator monotonic receive time of the latest publication."""
-    history: deque[SyncHistoryEntry] = field(
+    history: deque[ClockSync] = field(
         default_factory=lambda: deque(maxlen=SYNC_HISTORY_CAPACITY)
     )
     """Affine mappings published while the current capture is active."""
@@ -384,8 +377,13 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Write one capture report beside every known accepted recording."""
         now_ns: int = time.monotonic_ns()
         with self._health_lock:
-            sync_by_node: dict[str, SyncStatus] = {
-                node_id: health.sync
+            sync_by_node: dict[str, ClockSync] = {
+                node_id: replace(
+                    health.sync,
+                    samples=self._capture_sync_by_node.get(
+                        node_id, CaptureSyncStats()
+                    ).samples,
+                )
                 for node_id, health in self._health_by_node.items()
                 if node_id in self._capture_node_ids
             }
@@ -395,17 +393,13 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 for health in self._health_by_node.values()
                 if health.recording.active and health.recording.recording_id
             )
-            samples_by_node: dict[str, int] = {
-                node_id: stats.samples
-                for node_id, stats in self._capture_sync_by_node.items()
-            }
             estimate_age_seconds_by_node: dict[str, float] = {
                 node_id: max(0, now_ns - stats.last_estimate_coordinator_ns)
                 / 1_000_000_000.0
                 for node_id, stats in self._capture_sync_by_node.items()
                 if stats.last_estimate_coordinator_ns is not None
             }
-            history_by_node: dict[str, list[SyncHistoryEntry]] = {
+            history_by_node: dict[str, list[ClockSync]] = {
                 node_id: list(stats.history)
                 for node_id, stats in self._capture_sync_by_node.items()
             }
@@ -414,7 +408,6 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             session_id=self.session_id,
             written_at=time.time(),
             sync_by_node=sync_by_node,
-            samples_by_node=samples_by_node,
             estimate_age_seconds_by_node=estimate_age_seconds_by_node,
             history_by_node=history_by_node,
         )
@@ -944,7 +937,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         if stats is None:
             return
         try:
-            estimate: TimeSyncEstimate = stats.time_sync.observe(
+            estimate: ClockSync = stats.time_sync.observe(
                 coordinator_send_ns,
                 pong.node_receive_ns,
                 pong.node_send_ns,
@@ -957,31 +950,17 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 if health is not None:
                     health.last_error = str(error)
             return
-        sync: SyncStatus = SyncStatus(
-            offset_ns=estimate.offset_ns,
-            uncertainty_ns=estimate.uncertainty_ns,
-            drift_ppm=estimate.drift_ppm,
-            rtt_min_ms=estimate.rtt_min_ms,
-            synchronized=estimate.synchronized,
-        )
         with self._health_lock:
             health = self._health_by_node.get(node_id)
             if health is not None:
-                health.sync = sync
+                health.sync = estimate
             current_stats: NodeStats | None = self._stats_by_node.get(node_id)
             if current_stats is stats:
                 if self._capture.active and node_id in self._capture_node_ids:
                     capture_stats: CaptureSyncStats = self._capture_sync_by_node.setdefault(
                         node_id, CaptureSyncStats()
                     )
-                    capture_stats.history.append(
-                        SyncHistoryEntry(
-                            coordinator_ns=estimate.anchor_coordinator_ns,
-                            offset_ns=estimate.offset_ns,
-                            uncertainty_ns=estimate.uncertainty_ns,
-                            drift_ppm=estimate.drift_ppm,
-                        )
-                    )
+                    capture_stats.history.append(estimate)
                     self._capture_sync_by_node[node_id] = replace(
                         capture_stats,
                         samples=estimate.samples,
@@ -992,13 +971,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                     sync_samples=estimate.samples,
                     last_sync_coordinator_ns=coordinator_receive_ns,
                 )
-        self.clock_registry.set_sync(
-            node_id,
-            estimate.offset_ns,
-            estimate.uncertainty_ns,
-            anchor_coordinator_ns=estimate.anchor_coordinator_ns,
-            drift_ppm=estimate.drift_ppm,
-        )
+        self.clock_registry.set_sync(node_id, estimate)
 
     def _apply_calibration(
         self,

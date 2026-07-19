@@ -8,7 +8,7 @@ from iphone_rerun.sync_probe import (
     compare_flash_onsets,
     detect_flash_onsets,
 )
-from iphone_rerun.sync_report import SyncHistoryEntry
+from iphone_rerun.clock_map import ClockSync
 
 
 def test_flash_onset_uses_partial_exposure_luma_for_sub_frame_time() -> None:
@@ -92,22 +92,22 @@ def test_flash_pairing_applies_the_mapping_valid_at_each_onset() -> None:
         offsets_by_node={"phone-a": 300_000_000, "phone-b": 50_000_000},
         histories_by_node={
             "phone-a": [
-                SyncHistoryEntry(
-                    coordinator_ns=0,
+                ClockSync(
+                    anchor_coordinator_ns=0,
                     offset_ns=100_000_000,
                     uncertainty_ns=1_000_000,
                     drift_ppm=0.0,
                 ),
-                SyncHistoryEntry(
-                    coordinator_ns=2_500_000_000,
+                ClockSync(
+                    anchor_coordinator_ns=2_500_000_000,
                     offset_ns=300_000_000,
                     uncertainty_ns=1_000_000,
                     drift_ppm=0.0,
                 ),
             ],
             "phone-b": [
-                SyncHistoryEntry(
-                    coordinator_ns=0,
+                ClockSync(
+                    anchor_coordinator_ns=0,
                     offset_ns=50_000_000,
                     uncertainty_ns=1_000_000,
                     drift_ppm=0.0,
@@ -129,8 +129,8 @@ def test_flash_mapping_extrapolates_drift_from_the_selected_anchor() -> None:
         offsets_by_node={"phone-a": 100_000_000, "phone-b": 0},
         histories_by_node={
             "phone-a": [
-                SyncHistoryEntry(
-                    coordinator_ns=1_000_000_000,
+                ClockSync(
+                    anchor_coordinator_ns=1_000_000_000,
                     offset_ns=100_000_000,
                     uncertainty_ns=0,
                     drift_ppm=100.0,
@@ -150,8 +150,8 @@ def test_flash_mapping_widens_uncertainty_before_first_history_entry() -> None:
         uncertainties_by_node={"phone-a": 1_000_000, "phone-b": 1_000_000},
         histories_by_node={
             "phone-a": [
-                SyncHistoryEntry(
-                    coordinator_ns=2_000_000_000,
+                ClockSync(
+                    anchor_coordinator_ns=2_000_000_000,
                     offset_ns=0,
                     uncertainty_ns=1_000_000,
                     drift_ppm=0.0,

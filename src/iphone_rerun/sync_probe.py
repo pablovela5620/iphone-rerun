@@ -7,16 +7,17 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from statistics import median
-from typing import Any, Final, TypeAlias
+from typing import Final, TypeAlias
 
 import av
 import numpy as np
+from serde.json import from_json
 
+from iphone_rerun.clock_map import ClockSync, MappedTime, NodeClockMapper
 from iphone_rerun.mcap_events import iter_segment_events, sorted_segment_paths
 from iphone_rerun.samples import VideoSampleEvent
 from iphone_rerun.streams import VIDEO_ULTRAWIDE, VIDEO_WIDE
-from iphone_rerun.sync_report import SyncHistoryEntry
-from iphone_rerun.time_sync import TIME_SYNC_ASSUMED_DRIFT_PPM
+from iphone_rerun.sync_report import SyncReport, SyncReportNode
 from iphone_rerun.v1 import video_pb2
 
 VIDEO_SCHEMA: Final[frozenset[str]] = frozenset((video_pb2.VideoSample.DESCRIPTOR.full_name,))
@@ -231,7 +232,7 @@ def compare_flash_onsets(
     onsets_by_node: dict[str, Sequence[int]],
     offsets_by_node: dict[str, int],
     *,
-    histories_by_node: dict[str, Sequence[SyncHistoryEntry]] | None = None,
+    histories_by_node: dict[str, Sequence[ClockSync]] | None = None,
     uncertainties_by_node: dict[str, int] | None = None,
     onset_uncertainties_by_node: dict[str, Sequence[int]] | None = None,
     onset_luma_fractions_by_node: dict[str, Sequence[float | None]] | None = None,
@@ -265,7 +266,7 @@ def compare_flash_onsets(
     ]
     if missing_offsets:
         raise ValueError(f"missing sync offsets for: {', '.join(missing_offsets)}")
-    histories: dict[str, Sequence[SyncHistoryEntry]] = histories_by_node or {}
+    histories: dict[str, Sequence[ClockSync]] = histories_by_node or {}
     fallback_uncertainties: dict[str, int] = uncertainties_by_node or {}
     onset_uncertainties: dict[str, Sequence[int]] = onset_uncertainties_by_node or {}
     onset_luma_fractions: dict[str, Sequence[float | None]] = (
@@ -613,44 +614,24 @@ def analyze_capture(
     Raises:
         ValueError: If capture reports, sync mappings, nodes, or flashes are absent.
     """
-    sync_payload: dict[str, Any]
+    sync_report: SyncReport
     recording_directories: list[Path]
-    sync_payload, recording_directories = _load_capture_sync_report(
+    sync_report, recording_directories = _load_capture_sync_report(
         accepted_root,
         capture_id=capture_id,
     )
-    sync_nodes_value: object = sync_payload.get("nodes")
-    if not isinstance(sync_nodes_value, dict):
+    sync_nodes: dict[str, SyncReportNode] = sync_report.nodes
+    if not sync_nodes:
         raise ValueError("sync report has no node mappings")
-    sync_nodes: dict[str, Any] = sync_nodes_value
     offsets_by_node: dict[str, int] = {}
     uncertainties_by_node: dict[str, int] = {}
-    histories_by_node: dict[str, list[SyncHistoryEntry]] = {}
-    for node_id, node_value in sync_nodes.items():
-        if not isinstance(node_id, str) or not isinstance(node_value, dict):
-            raise ValueError("sync report node entry is malformed")
-        if not bool(node_value.get("synchronized", False)):
+    histories_by_node: dict[str, list[ClockSync]] = {}
+    for node_id, node in sync_nodes.items():
+        if not node.synchronized:
             raise ValueError(f"node {node_id} has only arrival-time anchoring")
-        offsets_by_node[node_id] = int(node_value["offset_ns"])
-        uncertainties_by_node[node_id] = int(node_value["uncertainty_ns"])
-        history_value: object = node_value.get("history", [])
-        if not isinstance(history_value, list):
-            raise ValueError(f"node {node_id} has malformed sync history")
-        history: list[SyncHistoryEntry] = []
-        history_entry_value: object
-        for history_entry_value in history_value:
-            if not isinstance(history_entry_value, dict):
-                raise ValueError(f"node {node_id} has malformed sync history")
-            history_entry: dict[str, Any] = history_entry_value
-            history.append(
-                SyncHistoryEntry(
-                    coordinator_ns=int(history_entry["coordinator_ns"]),
-                    offset_ns=int(history_entry["offset_ns"]),
-                    uncertainty_ns=int(history_entry["uncertainty_ns"]),
-                    drift_ppm=float(history_entry["drift_ppm"]),
-                )
-            )
-        histories_by_node[node_id] = history
+        offsets_by_node[node_id] = node.offset_ns
+        uncertainties_by_node[node_id] = node.uncertainty_ns
+        histories_by_node[node_id] = node.history
     events_by_node_stream: dict[str, dict[str, list[VideoSampleEvent]]] = defaultdict(
         lambda: defaultdict(list)
     )
@@ -747,8 +728,8 @@ def analyze_capture(
         onset_luma_fractions_by_node=onset_luma_fractions_by_node,
     )
     return CaptureProbeAnalysis(
-        capture_id=str(sync_payload["capture_id"]),
-        session_id=str(sync_payload["session_id"]),
+        capture_id=sync_report.capture_id,
+        session_id=sync_report.session_id,
         nodes=nodes,
         comparison=comparison,
     )
@@ -814,35 +795,31 @@ def _load_capture_sync_report(
     accepted_root: Path,
     *,
     capture_id: str | None,
-) -> tuple[dict[str, Any], list[Path]]:
+) -> tuple[SyncReport, list[Path]]:
     """Select one duplicated per-recording sync report from accepted data."""
-    candidates: list[tuple[Path, dict[str, Any]]] = []
+    candidates: list[tuple[Path, SyncReport]] = []
     sync_report_path: Path
     for sync_report_path in sorted(accepted_root.glob("*/sync_report.json")):
-        payload_value: object = json.loads(sync_report_path.read_text())
-        if not isinstance(payload_value, dict):
-            raise ValueError(f"malformed sync report: {sync_report_path}")
-        payload: dict[str, Any] = payload_value
-        if capture_id is None or payload.get("capture_id") == capture_id:
-            candidates.append((sync_report_path, payload))
+        report: SyncReport = from_json(SyncReport, sync_report_path.read_text())
+        if capture_id is None or report.capture_id == capture_id:
+            candidates.append((sync_report_path, report))
     if not candidates:
         selection: str = "" if capture_id is None else f" for capture {capture_id}"
         raise ValueError(f"no sync reports found{selection} below {accepted_root}")
-    capture_ids: set[str] = {str(payload.get("capture_id", "")) for _path, payload in candidates}
+    capture_ids: set[str] = {report.capture_id for _path, report in candidates}
     if capture_id is None and len(capture_ids) != 1:
         raise ValueError("accepted tree contains several captures; pass --capture-id")
     selected_capture_id: str = capture_id or next(iter(capture_ids))
-    selected: list[tuple[Path, dict[str, Any]]] = [
-        (path, payload)
-        for path, payload in candidates
-        if payload.get("capture_id") == selected_capture_id
+    selected: list[tuple[Path, SyncReport]] = [
+        (path, report)
+        for path, report in candidates
+        if report.capture_id == selected_capture_id
     ]
-    reference_payload: dict[str, Any] = selected[0][1]
-    reference_nodes: object = reference_payload.get("nodes")
-    for path, payload in selected[1:]:
-        if payload.get("session_id") != reference_payload.get("session_id") or payload.get("nodes") != reference_nodes:
+    reference_report: SyncReport = selected[0][1]
+    for path, report in selected[1:]:
+        if report.session_id != reference_report.session_id or report.nodes != reference_report.nodes:
             raise ValueError(f"inconsistent duplicated sync report: {path}")
-    return reference_payload, [path.parent for path, _payload in selected]
+    return reference_report, [path.parent for path, _report in selected]
 
 
 def _map_node_time(
@@ -850,43 +827,21 @@ def _map_node_time(
     *,
     fallback_offset_ns: int,
     fallback_uncertainty_ns: int,
-    history: Sequence[SyncHistoryEntry],
+    history: Sequence[ClockSync],
 ) -> _MappedTime:
     """Map one node timestamp with the affine estimate valid at that instant."""
-    if not history:
-        return _MappedTime(
-            coordinator_ns=node_time_ns + fallback_offset_ns,
+    mapped: MappedTime = NodeClockMapper.map_history_sample(
+        node_time_ns,
+        fallback_sync=ClockSync(
+            offset_ns=fallback_offset_ns,
             uncertainty_ns=fallback_uncertainty_ns,
-        )
-    entries: list[SyncHistoryEntry] = sorted(
-        history,
-        key=lambda entry: entry.coordinator_ns,
-    )
-
-    def mapped_with(entry: SyncHistoryEntry) -> int:
-        """Apply one mapping around its coordinator-domain anchor."""
-        node_projected_ns: int = node_time_ns + entry.offset_ns
-        drift_adjustment_ns: int = round(
-            entry.drift_ppm
-            * 1e-6
-            * (node_projected_ns - entry.coordinator_ns)
-        )
-        return node_projected_ns + drift_adjustment_ns
-
-    valid_entries: list[SyncHistoryEntry] = [
-        entry
-        for entry in entries
-        if entry.coordinator_ns <= mapped_with(entry)
-    ]
-    selected: SyncHistoryEntry = valid_entries[-1] if valid_entries else entries[0]
-    coordinator_ns: int = mapped_with(selected)
-    gap_ns: int = abs(coordinator_ns - selected.coordinator_ns)
-    widened_uncertainty_ns: int = selected.uncertainty_ns + round(
-        gap_ns * TIME_SYNC_ASSUMED_DRIFT_PPM / 1_000_000.0
+            synchronized=True,
+        ),
+        history=history,
     )
     return _MappedTime(
-        coordinator_ns=coordinator_ns,
-        uncertainty_ns=widened_uncertainty_ns,
+        coordinator_ns=mapped.coordinator_ns,
+        uncertainty_ns=mapped.uncertainty_ns,
     )
 
 
@@ -894,7 +849,7 @@ def _map_node_time_ns(
     node_time_ns: int,
     *,
     fallback_offset_ns: int,
-    history: Sequence[SyncHistoryEntry],
+    history: Sequence[ClockSync],
 ) -> int:
     """Map one node timestamp when only its projected time is needed."""
     mapped: _MappedTime = _map_node_time(

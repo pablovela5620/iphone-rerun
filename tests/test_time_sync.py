@@ -5,15 +5,15 @@ import pytest
 from iphone_rerun.time_sync import (
     TIME_SYNC_MAX_SAMPLE_AGE,
     TimeSyncEngine,
-    TimeSyncEstimate,
 )
+from iphone_rerun.clock_map import ClockSync
 
 
 def test_time_sync_maps_node_clock_onto_coordinator_clock() -> None:
     """The published offset is directly addable to a node source timestamp."""
     engine: TimeSyncEngine = TimeSyncEngine()
 
-    estimate: TimeSyncEstimate = engine.observe(
+    estimate: ClockSync = engine.observe(
         coordinator_send_ns=1_000,
         node_receive_ns=1_600,
         node_send_ns=1_620,
@@ -78,7 +78,7 @@ def test_time_sync_minimum_rtt_winner_is_selected_from_fresh_samples() -> None:
     engine.observe(0, -95, -95, 10, refresh_id=0)
     fresh_start_ns: int = TIME_SYNC_MAX_SAMPLE_AGE + 1_000
 
-    estimate: TimeSyncEstimate = engine.observe(
+    estimate: ClockSync = engine.observe(
         fresh_start_ns,
         fresh_start_ns - 150,
         fresh_start_ns - 150,
@@ -93,9 +93,9 @@ def test_time_sync_minimum_rtt_winner_is_selected_from_fresh_samples() -> None:
 def test_time_sync_stale_window_inflates_uncertainty_by_drift_bound() -> None:
     """A window without fresh probes reports age-derived uncertainty."""
     engine: TimeSyncEngine = TimeSyncEngine()
-    initial: TimeSyncEstimate = engine.observe(0, 5, 5, 10, refresh_id=0)
+    initial: ClockSync = engine.observe(0, 5, 5, 10, refresh_id=0)
 
-    stale: TimeSyncEstimate = engine.estimate(
+    stale: ClockSync = engine.estimate(
         coordinator_now_ns=TIME_SYNC_MAX_SAMPLE_AGE + 1_000_000_005
     )
 
@@ -118,7 +118,7 @@ def test_time_sync_two_sample_step_resets_the_estimator_window() -> None:
     )
     second_start_ns: int = 2_000_000_000
 
-    estimate: TimeSyncEstimate = engine.observe(
+    estimate: ClockSync = engine.observe(
         second_start_ns,
         second_start_ns + 50 - stepped_offset_ns,
         second_start_ns + 50 - stepped_offset_ns,

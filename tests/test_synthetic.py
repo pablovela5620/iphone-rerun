@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-from iphone_rerun.app import build_configuration_request
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.synthetic import (
     SyntheticSample,
@@ -18,7 +17,6 @@ from iphone_rerun.synthetic_client import SyntheticNode
 from iphone_rerun.streams import (
     CONFIDENCE_ARKIT,
     DEPTH_ARKIT,
-    DEPTH_LIDAR,
     IMU_MOTION,
     POSE_ARKIT,
     VIDEO_WIDE,
@@ -59,26 +57,6 @@ async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> Non
             return
         await asyncio.sleep(0.02)
     raise AssertionError("condition did not become true")
-
-
-def test_coordinator_configuration_ids_are_advertised_by_synthetic_node() -> None:
-    """Every configurable stream is part of the node's advertised protocol IDs."""
-    configured_ids: set[str] = set(
-        build_configuration_request(
-            imu_enabled=True,
-            depth_enabled=True,
-            confidence_enabled=True,
-        )
-    )
-    advertised_ids: set[str] = {
-        SyntheticNode._protocol_stream_id(stream)
-        for stream in ("video", "pose", "imu", "depth", "confidence")
-    }
-
-    assert configured_ids - {DEPTH_LIDAR} <= advertised_ids
-    assert DEPTH_LIDAR in configured_ids
-    assert VIDEO_WIDE in advertised_ids
-    assert VIDEO_WIDE not in configured_ids
 
 
 @pytest.mark.anyio

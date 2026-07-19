@@ -12,6 +12,7 @@ import iphone_rerun.app as app_module
 from iphone_rerun.app import MODE_POLICIES, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.logging_queue import LoggingEnvelope
+from iphone_rerun.node_health import CoordinatorHealth, NodeHealth
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     CalibrationEvent,
@@ -29,6 +30,7 @@ from iphone_rerun.streams import (
     POSE_ARKIT,
     VIDEO_ULTRAWIDE,
 )
+from iphone_rerun.status import CaptureStatus, SyncStatus
 from support import FakePopen, FakeVideoLogger, make_runtime
 
 
@@ -103,6 +105,136 @@ def test_mode_policies_exhaustively_define_association_behavior() -> None:
     assert not MODE_POLICIES[CameraMode.DUAL].expects_pose
     assert not MODE_POLICIES[CameraMode.ULTRAWIDE].wants_video_association
     assert not MODE_POLICIES[CameraMode.ULTRAWIDE].expects_pose
+
+
+def test_node_table_renders_connected_and_disconnected_schema_eight_nodes() -> None:
+    """Every node ever seen stays visible with health and sync quality."""
+    health: CoordinatorHealth = CoordinatorHealth(
+        state="capturing",
+        session_id="session-1",
+        capture=CaptureStatus(active=True, started_at=1.0, capture_id="capture-1"),
+        nodes={
+            "phone-streaming-1234": NodeHealth(
+                state="streaming",
+                node_id="phone-streaming-1234",
+                model="iPhone 16 Pro",
+                camera=CameraMode.ARKIT,
+                approx_rate_hz=29.7,
+                local_drops=2,
+                observed_drops=3,
+                sync=SyncStatus(
+                    offset_ns=-1_250_000,
+                    uncertainty_ns=420_000,
+                    synchronized=True,
+                ),
+            ),
+            "phone-disconnected-5678": NodeHealth(
+                state="disconnected",
+                node_id="phone-disconnected-5678",
+                model="iPhone 15 Pro",
+                camera=CameraMode.DUAL,
+            ),
+        },
+    )
+
+    table: str = app_module.node_table_markdown(health)
+
+    assert "phone-streaming-1234" in table
+    assert "iPhone 16 Pro" in table
+    assert "arkit-rgb" in table
+    assert "🔵 streaming" in table
+    assert "29.7 Hz / 5 drops" in table
+    assert "-1.25 ms ±0.42 ms" in table
+    assert "phone-disconnected-5678" in table
+    assert "⚫ disconnected" in table
+    assert "arrival" in table
+
+
+def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
+    """The UI exposes only session capture controls beside the persistent roster."""
+    health: CoordinatorHealth = CoordinatorHealth(
+        state="idle",
+        session_id="session-1",
+        capture=CaptureStatus(active=False, started_at=None, capture_id="capture-1"),
+        nodes={
+            "phone-a": NodeHealth(state="ready", node_id="phone-a", model="iPhone A"),
+            "phone-b": NodeHealth(
+                state="disconnected",
+                node_id="phone-b",
+                model="iPhone B",
+            ),
+        },
+    )
+
+    class FakeRuntime(CoordinatorRuntime):
+        server: Any = type("Server", (), {"health": health})()
+
+        def __init__(self) -> None:
+            """Skip coordinator resources for static UI inspection."""
+
+        def status_markdown(self) -> str:
+            return "coordinator status"
+
+        def start_capture(self) -> str:
+            return "started"
+
+        def stop_capture(self) -> str:
+            return "stopped"
+
+        def stream_chunks(self) -> Any:
+            yield b"chunk"
+
+    blocks = app_module.build_app(FakeRuntime())
+    config: dict[str, Any] = blocks.get_config_file()
+    components: list[dict[str, Any]] = config["components"]
+    markdown: str = "\n".join(
+        str(component.get("props", {}).get("value", ""))
+        for component in components
+        if component["type"] == "markdown"
+    )
+    button_labels: list[str] = [
+        str(component.get("props", {}).get("value", ""))
+        for component in components
+        if component["type"] == "button"
+    ]
+
+    assert "## Nodes" in markdown
+    assert "phone-a" in markdown
+    assert "phone-b" in markdown
+    assert button_labels == ["Start capture", "Stop capture"]
+    assert all(component["type"] != "checkbox" for component in components)
+    assert all(
+        dependency.get("api_name") != "apply_configuration"
+        for dependency in config["dependencies"]
+    )
+
+
+def test_runtime_start_and_stop_use_session_broadcast_api() -> None:
+    """The sole capture pair calls the coordinator's broadcast boundaries."""
+    calls: list[str] = []
+
+    class BroadcastServer:
+        async def start_capture(self) -> str:
+            calls.append("start-broadcast")
+            return "capture-1"
+
+        async def stop_capture(self) -> str:
+            calls.append("stop-broadcast")
+            return "stop-1"
+
+    loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
+    runtime: CoordinatorRuntime = make_runtime(server=BroadcastServer(), loop=loop)
+    loop_thread: threading.Thread = threading.Thread(target=loop.run_forever)
+    loop_thread.start()
+    try:
+        assert runtime.start_capture() == "capture-1"
+        assert runtime.stop_capture() == "stop-1"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=1.0)
+        loop.close()
+
+    assert calls == ["start-broadcast", "stop-broadcast"]
 
 
 @pytest.mark.parametrize("pose_first", [True, False])

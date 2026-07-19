@@ -45,11 +45,6 @@ from iphone_rerun.samples import (
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT, CoordinatorServer
 from iphone_rerun.streams import (
     CameraMode,
-    CONFIDENCE_ARKIT,
-    DEPTH_ARKIT,
-    DEPTH_LIDAR,
-    IMU_MOTION,
-    POSE_ARKIT,
     POSE_MOTION,
 )
 from iphone_rerun.status import (
@@ -102,6 +97,16 @@ LEGACY_MODE_POLICY: Final[ModePolicy] = ModePolicy(
 """Pre-enum behavior for an admitted legacy camera string."""
 if set(MODE_POLICIES) != set(CameraMode):
     raise RuntimeError("MODE_POLICIES must define every CameraMode")
+
+NODE_STATE_MARKERS: Final[Mapping[str, str]] = MappingProxyType({
+    "ready": "🟢",
+    "streaming": "🔵",
+    "stalled": "🟠",
+    "disconnected": "⚫",
+    "connected": "🟡",
+    "error": "🔴",
+})
+"""Color markers used for node lifecycle states in the coordinator UI."""
 
 
 @runtime_checkable
@@ -174,21 +179,6 @@ class _NullLogger:
 
 
 _NULL_LOGGER: Final[LoggingSink] = _NullLogger()
-
-
-def build_configuration_request(
-    imu_enabled: bool,
-    depth_enabled: bool,
-    confidence_enabled: bool,
-) -> dict[str, bool]:
-    """Build the configurable subset of node-advertised stream identifiers."""
-    return {
-        POSE_ARKIT: True,
-        IMU_MOTION: imu_enabled,
-        DEPTH_ARKIT: depth_enabled,
-        DEPTH_LIDAR: depth_enabled,
-        CONFIDENCE_ARKIT: confidence_enabled,
-    }
 
 
 def build_status(
@@ -281,6 +271,39 @@ def build_status(
         written_at=time.time() if written_at is None else written_at,
         nodes=nodes,
     )
+
+
+def node_table_markdown(health: CoordinatorHealth) -> str:
+    """Render every persistent schema-eight node as a Markdown table.
+
+    Args:
+        health: Latest detached coordinator health snapshot.
+
+    Returns:
+        Markdown node table with lifecycle, throughput, drops, and clock sync.
+    """
+    lines: list[str] = [
+        "| Node | Model | Camera mode | State | Rate / drops | Sync |",
+        "|---|---|---|---|---:|---:|",
+    ]
+    if not health.nodes:
+        lines.append("| — | — | — | Waiting for nodes | — | — |")
+        return "\n".join(lines)
+    for node_id, node in sorted(health.nodes.items()):
+        marker: str = NODE_STATE_MARKERS.get(node.state, "⚪")
+        drops: int = node.local_drops + node.observed_drops
+        sync_text: str = (
+            f"{node.sync.offset_ns / 1_000_000.0:+.2f} ms "
+            f"±{node.sync.uncertainty_ns / 1_000_000.0:.2f} ms"
+            if node.sync.synchronized
+            else "arrival"
+        )
+        lines.append(
+            f"| {node_id} | {node.model or '—'} | {node.camera or '—'} | "
+            f"{marker} {node.state} | {node.approx_rate_hz:.1f} Hz / {drops} drops | "
+            f"{sync_text} |"
+        )
+    return "\n".join(lines)
 
 
 class CoordinatorRuntime:
@@ -626,41 +649,14 @@ class CoordinatorRuntime:
         )
         return future.result(timeout=10.0)
 
-    def request_configuration(
-        self,
-        imu_enabled: bool,
-        depth_enabled: bool,
-        confidence_enabled: bool,
-    ) -> str:
-        """Thread-safely broadcast the fixed stream configuration."""
-        streams: dict[str, bool] = build_configuration_request(
-            imu_enabled,
-            depth_enabled,
-            confidence_enabled,
-        )
-        future: Future[str] = asyncio.run_coroutine_threadsafe(
-            self.server.request_configuration(streams),
-            self.loop,
-        )
-        return future.result(timeout=10.0)
-
     def status_markdown(self) -> str:
-        """Render the full node-health summary as Markdown."""
+        """Render the session-scoped coordinator summary as Markdown."""
         health: CoordinatorHealth = self.server.health
-        lines: list[str] = [
+        return (
             f"**State:** {health.state} · **Session:** {health.session_id} · "
-            f"**Capture:** {health.capture.capture_id or '—'}"
-        ]
-        for node_id, node in sorted(health.nodes.items()):
-            age_seconds: float | None = node.last_frame_age_seconds(time.monotonic())
-            age_text: str = "—" if age_seconds is None else f"{age_seconds:.1f} s"
-            lines.append(
-                f"**{node_id}:** {node.state} · {node.model or '—'} · {node.camera or '—'} · "
-                f"epoch {node.stream_epoch} · {node.approx_rate_hz:.1f} Hz · "
-                f"samples {node.sample_count} · age {age_text} · "
-                f"sync ±{node.sync.uncertainty_ns / 1_000_000.0:.2f} ms"
-            )
-        return "  \n".join(lines)
+            f"**Capture:** {health.capture.capture_id or '—'} · "
+            f"**Auto-start:** {'on' if self.server.auto_start else 'off'}"
+        )
 
     def current_status(self) -> CoordinatorStatus:
         """Return the latest schema-version-eight status snapshot."""
@@ -734,22 +730,12 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
     with gr.Blocks(title="iPhone Rerun") as blocks:
         gr.Markdown("# iPhone Rerun")
         status: gr.Markdown = gr.Markdown(runtime.status_markdown())
+        gr.Markdown("## Nodes")
+        node_table: gr.Markdown = gr.Markdown(node_table_markdown(runtime.server.health))
         gr.Markdown("## Device capture")
         with gr.Row():
             capture_start: gr.Button = gr.Button("Start capture", variant="primary")
             capture_stop: gr.Button = gr.Button("Stop capture", interactive=False)
-        gr.Markdown("## Optional streams")
-        with gr.Row():
-            imu_enabled: gr.Checkbox = gr.Checkbox(True, label="IMU")
-            depth_enabled: gr.Checkbox = gr.Checkbox(False, label="Depth")
-            confidence_enabled: gr.Checkbox = gr.Checkbox(False, label="Confidence")
-            apply_configuration: gr.Button = gr.Button("Apply")
-        apply_configuration.click(
-            fn=runtime.request_configuration,
-            inputs=[imu_enabled, depth_enabled, confidence_enabled],
-            show_progress="hidden",
-            api_name="apply_configuration",
-        )
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
         start_event = capture_start.click(
@@ -774,14 +760,18 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             outputs=[capture_start, capture_stop],
             show_progress="hidden",
         )
-        def refresh() -> "tuple[str, gr.Button, gr.Button]":
-            """Status text plus truthful button states for reloads/auto-start."""
-            capturing: bool = runtime.server.health.capture.active
-            return (runtime.status_markdown(), *_set_capturing(capturing))
+        def refresh() -> "tuple[str, str, gr.Button, gr.Button]":
+            """Refresh coordinator, nodes, and truthful auto-start button states."""
+            health: CoordinatorHealth = runtime.server.health
+            return (
+                runtime.status_markdown(),
+                node_table_markdown(health),
+                *_set_capturing(health.capture.active),
+            )
 
         timer.tick(
             fn=refresh,
-            outputs=[status, capture_start, capture_stop],
+            outputs=[status, node_table, capture_start, capture_stop],
             show_progress="hidden",
         )
     return blocks

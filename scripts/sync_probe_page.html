@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>sync probe</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;cursor:none;overflow:hidden}
+  #flash{position:fixed;inset:0;background:#000}
+  #clock{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+         font:700 22vw "SF Mono","Menlo",monospace;color:#fff;letter-spacing:.05em;
+         font-variant-numeric:tabular-nums}
+  #label{position:fixed;bottom:4vh;width:100%;text-align:center;color:#666;font:400 3vh monospace}
+</style></head><body>
+<div id="flash"></div>
+<div id="clock">00.00</div>
+<div id="label">sync probe — clock: seconds.centiseconds · flash every 2 s</div>
+<script>
+// Continuous centisecond clock (human evidence + drift canary) with
+// 250 ms white flashes every 2000 ms (machine gate), 12 flashes then clock only.
+const t0 = performance.now();
+const clock = document.getElementById('clock');
+const flash = document.getElementById('flash');
+const log = [];
+function tick() {
+  const s = (performance.now() - t0) / 1000;
+  clock.textContent = (Math.floor(s) % 100).toString().padStart(2, '0') + '.' +
+                      Math.floor((s % 1) * 100).toString().padStart(2, '0');
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+let n = 0;
+function fire() {
+  if (n >= 12) { console.log(JSON.stringify(log)); return; }
+  n += 1;
+  flash.style.background = '#fff';
+  clock.style.visibility = 'hidden';
+  log.push({flash: n, on_epoch_ms: performance.timeOrigin + performance.now()});
+  setTimeout(() => {
+    flash.style.background = '#000';
+    clock.style.visibility = 'visible';
+    setTimeout(fire, 1750);
+  }, 250);
+}
+setTimeout(fire, 3000);
+</script></body></html>

@@ -1,10 +1,11 @@
 """Stable synchronization-probe evidence serialization."""
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import orjson
 import serde
+from serde import json as serde_json
 
 from iphone_rerun.sync_probe.alignment import ProbeResult
 from iphone_rerun.sync_probe.analyze import CaptureProbeAnalysis
@@ -150,6 +151,8 @@ def analysis_json(analysis: CaptureProbeAnalysis) -> dict[str, object]:
 def write_analysis_json(path: Path, analysis: CaptureProbeAnalysis) -> None:
     """Write stable, human-readable sync-probe evidence JSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # pyserde's own json writer is orjson-backed and cannot produce the stable
-    # indented sorted-key evidence bytes, so dump its typed dict with stdlib json.
-    path.write_text(json.dumps(analysis_json(analysis), indent=2, sort_keys=True) + "\n")
+    serialized: str = serde_json.to_json(
+        probe_evidence(analysis),
+        option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS,
+    )
+    path.write_text(serialized + "\n")

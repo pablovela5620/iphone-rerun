@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 import rerun as rr
+from simplecv.rerun_custom_types import PinholeWithDistortion
 
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
@@ -103,9 +104,10 @@ def test_depth_logs_deduplicated_scaled_lowres_pinhole() -> None:
     )
 
     lowres_logs: list[rr.Pinhole] = [
-        archetype
+        archetype.pinhole
         for path, archetype, _static in recording.logs
         if path == "world/rig_00/cam_00/pinhole_lowres"
+        and isinstance(archetype, PinholeWithDistortion)
     ]
     assert len(lowres_logs) == 1
     assert lowres_logs[0].image_from_camera.as_arrow_array().to_pylist() == [
@@ -154,9 +156,10 @@ def test_delayed_depth_uses_capture_matched_pose_without_regressing_replay_time(
     )
 
     lowres_logs: list[rr.Pinhole] = [
-        archetype
+        archetype.pinhole
         for path, archetype, _static in recording.logs
         if path == "world/rig_00/cam_00/pinhole_lowres"
+        and isinstance(archetype, PinholeWithDistortion)
     ]
     assert lowres_logs[-1].image_from_camera.as_arrow_array().to_pylist() == [
         [
@@ -263,7 +266,9 @@ def test_known_pose_and_intrinsics_log_exact_rerun_components() -> None:
     }
     world: rr.ViewCoordinates = logged["world"][0]
     transform: rr.Transform3D = logged["world/rig_00"][0]
-    pinhole: rr.Pinhole = logged["world/rig_00/cam_00/pinhole"][0]
+    wrapped_pinhole: PinholeWithDistortion = logged["world/rig_00/cam_00/pinhole"][0]
+    pinhole: rr.Pinhole = wrapped_pinhole.pinhole
+    assert wrapped_pinhole.distortion is None
     assert logged["world"][1] is True
     assert world.coordinates.tolist() == rr.ViewCoordinates.RIGHT_HAND_Y_UP.coordinates.tolist()
     assert transform.translation.as_arrow_array().to_pylist() == [[1.0, 2.0, 3.0]]

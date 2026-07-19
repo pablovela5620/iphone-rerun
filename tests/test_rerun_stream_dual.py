@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 import rerun as rr
 from simplecv.camera_parameters import PinholeParameters
+from simplecv.rerun_custom_types import PinholeWithDistortion
 from simplecv.rig import CameraSensor, Rig
 
 from iphone_rerun.camera_geometry import BlueprintLayout
@@ -73,7 +74,10 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
         for path, archetype, static in recording.logs
         if path == "world/rig_00/cam_01/pinhole"
     ]
-    assert any(isinstance(archetype, rr.Pinhole) and not static for archetype, static in ultrawide_logs)
+    assert any(
+        isinstance(archetype, PinholeWithDistortion) and not static
+        for archetype, static in ultrawide_logs
+    )
     rig_transform: rr.Transform3D = next(
         archetype
         for path, archetype, _static in recording.logs
@@ -161,11 +165,13 @@ def test_dual_lidar_calibration_backfills_scaled_pinhole_at_depth_timestamp() ->
 
     paths: list[str] = [path for path, _archetype, _static in recording.logs]
     assert paths.count("world/rig_00/cam_00/pinhole_lowres") == 1
-    pinhole: rr.Pinhole = next(
+    wrapped_pinhole: PinholeWithDistortion = next(
         archetype
         for path, archetype, _static in recording.logs
         if path == "world/rig_00/cam_00/pinhole_lowres"
+        and isinstance(archetype, PinholeWithDistortion)
     )
+    pinhole: rr.Pinhole = wrapped_pinhole.pinhole
     assert pinhole.image_from_camera.as_arrow_array().to_pylist()[0] == pytest.approx([
         200.0, 0.0, 0.0, 0.0, 180.0, 0.0, 146.25, 82.3, 1.0,
     ])

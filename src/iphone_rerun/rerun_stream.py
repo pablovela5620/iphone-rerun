@@ -327,7 +327,6 @@ class VideoLogger:
             relative_seconds: float = self._set_time(sample)
             if isinstance(sample, MotionAttitudeEvent):
                 self._record_mode(sample, CameraMode.DUAL)
-                self._dual.log_motion_pose(sample, relative_seconds)
             else:
                 self._record_mode(sample, CameraMode.ARKIT)
                 self._arkit.log_pose(sample, relative_seconds)
@@ -578,14 +577,10 @@ class VideoLogger:
         match camera:
             case CameraMode.DUAL:
                 self._arkit.clear_replay(sample.node_id)
-                if run_changed:
-                    self._dual.clear_motion_replay(sample.node_id)
             case CameraMode.ARKIT | CameraMode.ULTRAWIDE:
-                self._dual.clear_motion_replay(sample.node_id)
                 if run_changed:
                     self._arkit.clear_replay(sample.node_id)
             case _:
-                self._dual.clear_motion_replay(sample.node_id)
                 if run_changed:
                     self._arkit.clear_replay(sample.node_id)
         self._mode_by_node[sample.node_id] = NodeMode(

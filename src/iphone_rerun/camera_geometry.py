@@ -7,6 +7,7 @@ from typing import Final, TypeAlias
 import numpy as np
 import rerun as rr
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters, rescale_intri
+from simplecv.rerun_custom_types import PinholeWithDistortion
 from simplecv.rig import identity_extrinsics
 
 from iphone_rerun.streams import CameraMode
@@ -15,12 +16,6 @@ CalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int]]
 LowresCalibrationKey: TypeAlias = tuple[tuple[int, int, int, int], tuple[int, int], tuple[int, int]]
 Pinhole: TypeAlias = PinholeParameters
 WorldKey: TypeAlias = tuple[str, int]
-
-C_DEVICE_FROM_RIG_XYZW: Final[tuple[float, float, float, float]] = (0.0, 0.0, -(2**-0.5), 2**-0.5)
-"""Sensor-native rig axes expressed in the CoreMotion device frame."""
-B_YUP_FROM_ZUP_XYZW: Final[tuple[float, float, float, float]] = (-(2**-0.5), 0.0, 0.0, 2**-0.5)
-"""CoreMotion Z-up reference frame expressed in Rerun's Y-up world."""
-
 
 @dataclass(frozen=True, slots=True)
 class StreamKey:
@@ -86,45 +81,6 @@ class BlueprintLayout:
     """Whether the layout includes a depth pane."""
 
 
-def quaternion_multiply(
-    lhs_xyzw: tuple[float, float, float, float],
-    rhs_xyzw: tuple[float, float, float, float],
-) -> tuple[float, float, float, float]:
-    """Compose xyzw quaternions as lhs-from-middle times middle-from-rhs."""
-    lx: float = lhs_xyzw[0]
-    ly: float = lhs_xyzw[1]
-    lz: float = lhs_xyzw[2]
-    lw: float = lhs_xyzw[3]
-    rx: float = rhs_xyzw[0]
-    ry: float = rhs_xyzw[1]
-    rz: float = rhs_xyzw[2]
-    rw: float = rhs_xyzw[3]
-    return (
-        lw * rx + lx * rw + ly * rz - lz * ry,
-        lw * ry - lx * rz + ly * rw + lz * rx,
-        lw * rz + lx * ry - ly * rx + lz * rw,
-        lw * rw - lx * rx - ly * ry - lz * rz,
-    )
-
-
-def motion_rig_quaternion(attitude_xyzw: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
-    """Map CoreMotion reference-from-device attitude into Y-up world-from-rig."""
-    if not all(math.isfinite(value) for value in attitude_xyzw):
-        raise ValueError("motion attitude quaternion must be finite")
-    composed_xyzw: tuple[float, float, float, float] = quaternion_multiply(
-        quaternion_multiply(B_YUP_FROM_ZUP_XYZW, attitude_xyzw), C_DEVICE_FROM_RIG_XYZW
-    )
-    norm: float = sum(value * value for value in composed_xyzw) ** 0.5
-    if norm == 0.0:
-        raise ValueError("motion attitude quaternion has zero norm")
-    return (
-        composed_xyzw[0] / norm,
-        composed_xyzw[1] / norm,
-        composed_xyzw[2] / norm,
-        composed_xyzw[3] / norm,
-    )
-
-
 def quaternion_rotation_matrix(quaternion_xyzw: tuple[float, float, float, float]) -> np.ndarray:
     """Return a normalized 3x3 rotation matrix for an xyzw quaternion."""
     x: float = quaternion_xyzw[0]
@@ -146,6 +102,17 @@ def quaternion_rotation_matrix(quaternion_xyzw: tuple[float, float, float, float
         ],
         dtype=np.float64,
     )
+
+
+def pose_matrix(
+    translation: tuple[float, float, float],
+    quaternion_xyzw: tuple[float, float, float, float],
+) -> np.ndarray:
+    """Return a world-from-pose 4x4 matrix from translation and xyzw rotation."""
+    transform_4x4: np.ndarray = np.eye(4, dtype=np.float64)
+    transform_4x4[:3, :3] = quaternion_rotation_matrix(quaternion_xyzw)
+    transform_4x4[:3, 3] = translation
+    return transform_4x4
 
 
 def pinhole_parameters(
@@ -192,14 +159,12 @@ def calibration_key(pinhole: Pinhole) -> CalibrationKey:
     return (rounded_intrinsics, (intrinsics.width, intrinsics.height))
 
 
-def pinhole_archetype(pinhole: PinholeParameters) -> rr.Pinhole:
+def pinhole_archetype(pinhole: PinholeParameters) -> PinholeWithDistortion:
     """Build a Rerun archetype from canonical simplecv camera parameters."""
-    intrinsics: Intrinsics = pinhole.intrinsics
-    return rr.Pinhole(
-        image_from_camera=intrinsics.k_matrix,
-        resolution=[intrinsics.width, intrinsics.height],
-        camera_xyz=rr.ViewCoordinates.RUB,
+    return PinholeWithDistortion.from_camera(
+        pinhole,
         image_plane_distance=0.3,
+        include_distortion=False,
     )
 
 

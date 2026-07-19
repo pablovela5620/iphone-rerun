@@ -1,6 +1,7 @@
 """Pure geometry for the printed AprilTag alignment board."""
 
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 import hashlib
 import json
 from typing import Literal, NamedTuple, TypeAlias
@@ -116,18 +117,10 @@ class AprilTagBoardSpec:
 
     def tag_corners_board(self, tag_id: int) -> Float[ndarray, "4 3"]:
         """Return black-square corners in decoder order ``[TR, BR, BL, TL]``."""
-        center_m: TagCenterM = self.tag_center_m(tag_id)
-        half_size_m: float = self.tag_size_m / 2.0
-        upright_corners_m: Float[ndarray, "4 3"] = np.asarray(
-            [
-                [center_m.x_m + half_size_m, center_m.y_m + half_size_m, 0.0],
-                [center_m.x_m + half_size_m, center_m.y_m - half_size_m, 0.0],
-                [center_m.x_m - half_size_m, center_m.y_m - half_size_m, 0.0],
-                [center_m.x_m - half_size_m, center_m.y_m + half_size_m, 0.0],
-            ],
-            dtype=np.float64,
-        )
-        return np.roll(upright_corners_m, self.tag_rotation_deg // 90, axis=0)
+        corners_m: Float[ndarray, "4 3"] | None = _object_points_by_tag(self).get(tag_id)
+        if corners_m is None:
+            raise ValueError(f"tag_id {tag_id} is not present on this board")
+        return corners_m
 
     def tag_outline(self, tag_id: int) -> Float[ndarray, "5 3"]:
         """Return a closed tag outline in board coordinates."""
@@ -156,3 +149,33 @@ class AprilTagBoardSpec:
             values["tag_rotation_deg"] = None
         payload: str = json.dumps(values, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@cache
+def _object_points_by_tag(
+    board: AprilTagBoardSpec,
+) -> dict[int, Float[ndarray, "4 3"]]:
+    """Build immutable tag-corner arrays once per complete frozen board spec."""
+    corners_by_tag: dict[int, Float[ndarray, "4 3"]] = {}
+    half_size_m: float = board.tag_size_m / 2.0
+    for row, row_ids in enumerate(board.ids_grid):
+        for col, tag_id in enumerate(row_ids):
+            x_m: float = (float(col) - (float(board.cols) - 1.0) / 2.0) * board.pitch_m
+            y_m: float = ((float(board.rows) - 1.0) / 2.0 - float(row)) * board.pitch_m
+            upright_corners_m: Float[ndarray, "4 3"] = np.asarray(
+                [
+                    [x_m + half_size_m, y_m + half_size_m, 0.0],
+                    [x_m + half_size_m, y_m - half_size_m, 0.0],
+                    [x_m - half_size_m, y_m - half_size_m, 0.0],
+                    [x_m - half_size_m, y_m + half_size_m, 0.0],
+                ],
+                dtype=np.float64,
+            )
+            corners_m: Float[ndarray, "4 3"] = np.roll(
+                upright_corners_m,
+                board.tag_rotation_deg // 90,
+                axis=0,
+            )
+            corners_m.flags.writeable = False
+            corners_by_tag[tag_id] = corners_m
+    return corners_by_tag

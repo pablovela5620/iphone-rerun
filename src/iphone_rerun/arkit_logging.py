@@ -15,7 +15,7 @@ from iphone_rerun.camera_geometry import (
     calibration_key,
     pinhole_archetype,
     pinhole_parameters,
-    quaternion_rotation_matrix,
+    pose_matrix,
     scaled_pinhole,
 )
 from iphone_rerun.samples import ArkitPoseEvent, ConfidenceSampleEvent, DepthSampleEvent
@@ -128,9 +128,10 @@ class ArkitNodeLogger:
         previous_snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
         rig_id: str = self.rigs.descriptor(sample.node_id).entity_id
         prefix: str = f"world/{rig_id}"
-        vioworld_T_rig: np.ndarray = np.eye(4, dtype=np.float64)
-        vioworld_T_rig[:3, :3] = quaternion_rotation_matrix(sample.quaternion_xyzw)
-        vioworld_T_rig[:3, 3] = sample.translation
+        vioworld_T_rig: np.ndarray = pose_matrix(
+            sample.translation,
+            sample.quaternion_xyzw,
+        )
         anchor: np.ndarray | None = self._anchor_by_node.get(sample.node_id)
         world_T_rig: np.ndarray = vioworld_T_rig if anchor is None else anchor @ vioworld_T_rig
         if anchor is None:

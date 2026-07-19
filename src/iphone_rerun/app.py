@@ -296,6 +296,7 @@ class CoordinatorRuntime:
             artifact_root=transfer_root,
             sink=self.logger,
         )
+        self._alignment_capture_id: str = ""
         self._stop_event: threading.Event = threading.Event()
         self._close_condition: threading.Condition = threading.Condition()
         self._closing: bool = False
@@ -405,12 +406,10 @@ class CoordinatorRuntime:
                 return False
             try:
                 try:
-                    alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
-                    if alignment is not None:
-                        alignment_drained: bool = alignment.wait_idle()
-                        if not alignment_drained:
-                            alignment.retire_generation()
-                        alignment.persist()
+                    alignment_drained: bool = self.alignment.wait_idle()
+                    if not alignment_drained:
+                        self.alignment.retire_generation()
+                    self.alignment.persist()
                     recording_id: str = self.logger.rotate_recording(camera_modes)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
@@ -500,9 +499,7 @@ class CoordinatorRuntime:
         """Map one event known to belong to the active viewer recording."""
         current: bool = self._is_current_logging_generation(envelope)
         sink: LoggingSink = self.logger if current else _NULL_LOGGER
-        alignment: AlignmentCoordinator | None = (
-            getattr(self, "alignment", None) if current else None
-        )
+        alignment: AlignmentCoordinator | None = self.alignment if current else None
         if alignment is not None:
             self._ensure_alignment_capture(alignment)
         event: RerunLogEvent = envelope.event
@@ -592,8 +589,9 @@ class CoordinatorRuntime:
     def _ensure_alignment_capture(self, alignment: AlignmentCoordinator) -> None:
         """Adopt auto-start capture IDs before the first sampled frame arrives."""
         capture_id: str = self.server.health.capture.capture_id
-        if capture_id and capture_id != alignment.capture_id:
+        if capture_id and capture_id != self._alignment_capture_id:
             alignment.start_capture(capture_id)
+            self._alignment_capture_id = capture_id
 
     def _is_current_logging_generation(self, envelope: LoggingEnvelope) -> bool:
         """Return whether another capture boundary has not superseded an envelope."""
@@ -691,9 +689,9 @@ class CoordinatorRuntime:
             self.server.start_capture(), self.loop
         )
         capture_id: str = future.result(timeout=10.0)
-        alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
-        if alignment is not None and alignment.capture_id != capture_id:
-            alignment.start_capture(capture_id)
+        if self._alignment_capture_id != capture_id:
+            self.alignment.start_capture(capture_id)
+            self._alignment_capture_id = capture_id
         return capture_id
 
     def stop_capture(self) -> str:
@@ -702,10 +700,8 @@ class CoordinatorRuntime:
             self.server.stop_capture(), self.loop
         )
         command_id: str = future.result(timeout=10.0)
-        alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
-        if alignment is not None:
-            alignment.wait_idle()
-            alignment.persist()
+        self.alignment.wait_idle()
+        self.alignment.persist()
         return command_id
 
     def status_markdown(self, health: CoordinatorHealth | None = None) -> str:
@@ -767,9 +763,7 @@ class CoordinatorRuntime:
                     tee_thread: threading.Thread | None = getattr(self, "_tee_thread", None)
                     if tee_thread is not None:
                         tee_thread.join()
-                    alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
-                    if alignment is not None:
-                        alignment.close()
+                    self.alignment.close()
         finally:
             with condition:
                 self._closed = True
@@ -872,21 +866,16 @@ def main(config: AppConfig | None = None) -> None:
     """
     runtime: CoordinatorRuntime | None = None
     shutdown: _ShutdownSignalState = _install_sigterm_handler()
+    resolved_config: AppConfig = AppConfig() if config is None else config
     try:
         try:
-            if config is None:
-                auto_start: bool = os.environ.get(
-                    "IPHONE_RERUN_AUTO_START", ""
-                ).lower() in {"1", "true"}
-                runtime = CoordinatorRuntime(auto_start=auto_start)
-            else:
-                runtime = CoordinatorRuntime(
-                    host=config.host,
-                    port=config.port,
-                    auto_start=config.auto_start,
-                    transfer_root=config.transfer_root,
-                    board=config.board,
-                )
+            runtime = CoordinatorRuntime(
+                host=resolved_config.host,
+                port=resolved_config.port,
+                auto_start=resolved_config.auto_start,
+                transfer_root=resolved_config.transfer_root,
+                board=resolved_config.board,
+            )
         except RuntimeError as error:
             print(str(error), flush=True)
             raise SystemExit(1) from None

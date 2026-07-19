@@ -7,11 +7,12 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+import numpy as np
 import rerun as rr
 from simplecv.camera_parameters import PinholeParameters
 from simplecv.rig import CameraSensor, Rig, RigPoseStream
 
-from iphone_rerun.camera_geometry import BlueprintLayout
+from iphone_rerun.camera_geometry import BlueprintLayout, pose_matrix
 from iphone_rerun.clock_map import ClockRegistry, ClockSync
 from iphone_rerun.dual_logging import DepthMapSnapshot
 from iphone_rerun.logging_queue import DisposableEventQueue, LoggingEnvelope
@@ -104,6 +105,21 @@ def test_arkit_pose_populates_simplecv_camera_and_pose_surfaces() -> None:
     assert camera.pinhole.intrinsics.height == 1080
     assert isinstance(rig.pose_stream, RigPoseStream)
     assert rig.pose_stream.world_t_rig.tolist() == [[1.0, 2.0, 3.0]]
+
+
+def test_pose_matrix_composes_translation_and_xyzw_rotation() -> None:
+    """The shared pose helper produces the canonical homogeneous transform."""
+    transform_4x4 = pose_matrix(
+        (1.0, 2.0, 3.0),
+        (0.0, 0.0, 2**-0.5, 2**-0.5),
+    )
+
+    np.testing.assert_allclose(transform_4x4[:3, 3], [1.0, 2.0, 3.0])
+    np.testing.assert_allclose(
+        transform_4x4[:3, :3],
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        atol=1e-12,
+    )
 
 
 def test_dropped_pose_never_delays_or_reroutes_arkit_video() -> None:

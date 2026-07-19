@@ -27,7 +27,7 @@ from iphone_rerun.apriltag.solve import (
 )
 from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.board import AprilTagBoardSpec, TagFamily, TagRotationDeg
-from iphone_rerun.camera_geometry import RunIdentity, quaternion_rotation_matrix
+from iphone_rerun.camera_geometry import RunIdentity, pose_matrix
 from iphone_rerun.samples import ArkitPoseEvent, CalibrationEvent, VideoSampleEvent
 from iphone_rerun.streams import CameraMode
 
@@ -483,7 +483,7 @@ class AlignmentCoordinator:
                     snapshot = state.convergence.reject("pose_pair_missing")
                     return snapshot
                 paired_pose_timestamp_ns = pose.source_timestamp_ns
-                vioworld_T_cam: Mat4 = _pose_matrix(pose)
+                vioworld_T_cam: Mat4 = pose_matrix(pose.translation, pose.quaternion_xyzw)
                 candidate: Mat4 = world_T_vioworld_from_arkit(rub_T_board, vioworld_T_cam)
             else:
                 if cam_T_rig is None:
@@ -880,14 +880,6 @@ class AlignmentCoordinator:
             nodes=node_artifacts,
             pairwise_node_distances=pairwise,
         )
-
-
-def _pose_matrix(pose: ArkitPoseEvent) -> Mat4:
-    """Return the ARKit VIO world-from-camera transform."""
-    matrix: Mat4 = np.eye(4, dtype=np.float64)
-    matrix[:3, :3] = quaternion_rotation_matrix(pose.quaternion_xyzw)
-    matrix[:3, 3] = pose.translation
-    return matrix
 
 
 def _pose_capture_key(

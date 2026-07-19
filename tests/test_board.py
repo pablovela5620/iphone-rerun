@@ -36,6 +36,17 @@ def test_board_hash_changes_with_physical_calibration() -> None:
     assert board.board_hash() != board.scaled(1.6).board_hash()
 
 
+def test_tag_object_points_are_memoized_per_board_rotation() -> None:
+    """Repeated solves reuse immutable object corners for one physical board."""
+    board: AprilTagBoardSpec = AprilTagBoardSpec.makerworld_6x6().scaled(1.6)
+
+    first: np.ndarray = board.tag_corners_board(14)
+    second: np.ndarray = board.tag_corners_board(14)
+
+    assert first is second
+    assert not first.flags.writeable
+
+
 def test_invalid_board_geometry_is_rejected() -> None:
     with pytest.raises(ValueError, match="positive"):
         AprilTagBoardSpec.makerworld_6x6().scaled(0.0)

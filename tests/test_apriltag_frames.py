@@ -5,6 +5,7 @@ from dataclasses import replace
 from threading import Event
 import time
 
+import av
 import numpy as np
 
 from iphone_rerun.apriltag.frames import DecodedVideoFrame, IncrementalH264Decoder, LatestFrameTap
@@ -155,3 +156,33 @@ def test_frame_tap_decodes_every_dependent_access_unit_before_latest_wins() -> N
     assert stats.offered == len(samples)
     assert stats.decoded == len(samples)
     assert stats.emitted >= 4
+
+
+def test_repeated_invalid_data_is_counted_and_warned_once_before_first_decode() -> None:
+    """Persistent invalid access units are visible without warning on every packet."""
+    class InvalidDecoder:
+        def decode(self, _sample: VideoSampleEvent) -> list[DecodedVideoFrame]:
+            raise av.error.InvalidDataError(1, "invalid H.264")
+
+    sample_data: list[SyntheticSample] = generate_test_h264_samples()
+    base: VideoSampleEvent = event(sample_data[0], epoch=1, timestamp_ns=1_000_000_000)
+    warnings: list[Exception] = []
+    executor: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1)
+    tap: LatestFrameTap = LatestFrameTap(
+        decoder=InvalidDecoder(),
+        executor=executor,
+        on_frame=lambda _frame: None,
+        on_error=warnings.append,
+    )
+    try:
+        for index in range(1, 7):
+            tap.offer(replace(base, sequence=index, capture_id=index))
+        assert tap.wait_idle(timeout=2.0)
+    finally:
+        executor.shutdown(wait=True)
+
+    stats = tap.stats()
+    assert stats.invalid_data_errors == 6
+    assert stats.errors == 6
+    assert stats.decoded == 0
+    assert len(warnings) == 1

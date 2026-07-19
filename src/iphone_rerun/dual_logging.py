@@ -16,7 +16,7 @@ from iphone_rerun.camera_geometry import (
     pinhole_parameters,
     scaled_pinhole,
 )
-from iphone_rerun.samples import CalibrationEvent, DepthSampleEvent, MotionAttitudeEvent, VideoSampleEvent
+from iphone_rerun.samples import CalibrationEvent, DepthSampleEvent, VideoSampleEvent
 from iphone_rerun.rig_schema import RigRegistry
 from iphone_rerun.streams import (
     DEPTH_LIDAR,
@@ -80,12 +80,6 @@ class DualRigLogger:
         self._logged_calibrations_by_stream.clear()
         self.lowres_pinhole_by_node.clear()
         self.last_depth_by_node.clear()
-
-    def clear_motion_replay(self, node_id: str) -> None:
-        """Retain the legacy transition seam; dual rigs have no motion replay."""
-
-    def log_motion_pose(self, sample: MotionAttitudeEvent, time_seconds: float) -> None:
-        """Ignore CoreMotion attitude because dual rigs are static before alignment."""
 
     def reset_run(self, node_id: str) -> None:
         """Discard calibrations and depth state owned by a superseded node run."""

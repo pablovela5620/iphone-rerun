@@ -856,7 +856,7 @@ def test_main_closes_runtime_on_keyboard_interrupt(
     auto_start_values: list[bool] = []
 
     class FakeRuntime(CoordinatorRuntime):
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             auto_start_values.append(auto_start)
 
         def close(self) -> None:
@@ -888,7 +888,7 @@ def test_main_exits_cleanly_when_coordinator_advertisement_is_refused(
     )
 
     class RefusedRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             raise app_module.CoordinatorAlreadyAdvertisingError(message)
 
     monkeypatch.setattr(app_module, "CoordinatorRuntime", RefusedRuntime)
@@ -908,7 +908,7 @@ def test_main_exits_cleanly_when_mdns_startup_fails(
     message: str = "avahi-browse not found; run the coordinator through pixi"
 
     class FailedRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             raise RuntimeError(message)
 
     monkeypatch.setattr(app_module, "CoordinatorRuntime", FailedRuntime)
@@ -927,7 +927,7 @@ def test_main_installs_sigterm_handler_before_runtime_startup(
     events: list[str] = []
 
     class FailedRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             events.append("runtime")
             raise RuntimeError("startup failed")
 
@@ -951,7 +951,7 @@ def test_sigterm_during_runtime_construction_finishes_startup_then_cleans_up(
     events: list[str] = []
 
     class SignalledRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             events.append("constructing")
             handler = handlers[app_module.signal.SIGTERM]
             handler(app_module.signal.SIGTERM, None)
@@ -978,7 +978,7 @@ def test_main_sigterm_handler_defers_cleanup_until_finally(
     closed: list[bool] = []
 
     class FakeRuntime(CoordinatorRuntime):
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             pass
 
         def close(self) -> None:

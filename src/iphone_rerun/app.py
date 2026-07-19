@@ -366,6 +366,16 @@ class CoordinatorRuntime:
         logging_thread.start()
         drain_thread.start()
         status_thread.start()
+        tee_path: str = os.environ.get("IPHONE_RERUN_RRD_TEE", "")
+        if tee_path:
+            tee_thread: threading.Thread = threading.Thread(
+                target=self._tee_rrd_forever,
+                args=(Path(tee_path),),
+                name="iphone-rerun-rrd-tee",
+                daemon=True,
+            )
+            self._worker_threads.append(tee_thread)
+            tee_thread.start()
 
     def _run_event_loop(self) -> None:
         """Run the coordinator asyncio loop for the process lifetime."""
@@ -637,6 +647,18 @@ class CoordinatorRuntime:
             self.fanout,
             on_subscribed=self.logger.replay_static_state,
         )
+
+    def _tee_rrd_forever(self, path: Path) -> None:
+        """Append the live viewer chunk stream to an evidence RRD file."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as sink:
+            for chunk in stream_from(
+                self.fanout,
+                on_subscribed=self.logger.replay_static_state,
+            ):
+                sink.write(chunk)
+                if self._stop_event.is_set():
+                    return
 
     def start_capture(self) -> str:
         """Thread-safely request device capture START."""

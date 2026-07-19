@@ -52,6 +52,8 @@ from iphone_rerun.streams import (
 from iphone_rerun.status import CoordinatorStatus, NodeStatus
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
+RRD_TEE_MAX_BYTES: Final[int] = 2_000_000_000
+"""Hard size cap for the evidence RRD tee."""
 STATUS_SCHEMA_VERSION: Final[int] = 8
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
@@ -649,14 +651,26 @@ class CoordinatorRuntime:
         )
 
     def _tee_rrd_forever(self, path: Path) -> None:
-        """Append the live viewer chunk stream to an evidence RRD file."""
+        """Append the live viewer chunk stream to an evidence RRD file.
+
+        Stops at ``RRD_TEE_MAX_BYTES`` — an evidence file, not an archive; an
+        unbounded tee once filled the coordinator's disk mid-capture.
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
+        written: int = 0
         with path.open("ab") as sink:
             for chunk in stream_from(
                 self.fanout,
                 on_subscribed=self.logger.replay_static_state,
             ):
                 sink.write(chunk)
+                written += len(chunk)
+                if written >= RRD_TEE_MAX_BYTES:
+                    print(
+                        f"rrd tee: stopped at {written / 1e9:.1f} GB cap ({path})",
+                        flush=True,
+                    )
+                    return
                 if self._stop_event.is_set():
                     return
 

@@ -244,3 +244,58 @@ def test_weighted_fusion_and_arkit_anchor_recover_known_transforms() -> None:
         expected_anchor,
         atol=1e-12,
     )
+
+
+def test_near_frontal_ambiguous_pose_is_rejected_oblique_accepted() -> None:
+    """The IPPE mirror ambiguity rejects near-frontal single-tag solves."""
+    board: AprilTagBoardSpec = AprilTagBoardSpec.makerworld_6x6().scaled(1.6)
+    intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
+        camera_conventions="RDF",
+        fl_x=900.0,
+        fl_y=900.0,
+        cx=640.0,
+        cy=360.0,
+        width=1280,
+        height=720,
+    )
+    facing_camera: np.ndarray = np.diag(np.asarray([1.0, -1.0, -1.0], dtype=np.float64))
+
+    def synthetic_detections(cam_T_board: np.ndarray, tag_ids: list[int]) -> CameraDetections:
+        corners_px: list[np.ndarray] = []
+        rotation_vector: np.ndarray = cv2.Rodrigues(cam_T_board[:3, :3])[0]
+        for tag_id in tag_ids:
+            projected: np.ndarray = cv2.projectPoints(
+                board.tag_corners_board(tag_id),
+                rotation_vector,
+                cam_T_board[:3, 3],
+                np.asarray(intrinsics.k_matrix, dtype=np.float64),
+                None,
+            )[0].reshape(-1, 2)
+            # Half-pixel corner noise keeps the mirror pose plausible near frontal.
+            rng: np.random.Generator = np.random.default_rng(tag_id)
+            corners_px.append(projected + rng.uniform(-0.5, 0.5, size=projected.shape))
+        return CameraDetections(
+            label="synthetic",
+            tag_ids=tag_ids,
+            corners_px=np.stack(corners_px, axis=0),
+            rejected_counts={},
+        )
+
+    # One tag viewed almost frontally: both IPPE solutions reproject well.
+    frontal_cam_T_board: np.ndarray = _transform(
+        facing_camera @ _rotx(np.deg2rad(1.0)), (0.0, 0.0, 0.6)
+    )
+    frontal: BoardPoseSolve | None = solve_board_pose(
+        synthetic_detections(frontal_cam_T_board, [14]), board, intrinsics
+    )
+    assert frontal is None
+
+    # The same tag at strong obliquity discriminates the mirror pose.
+    oblique_cam_T_board: np.ndarray = _transform(
+        facing_camera @ _rotx(np.deg2rad(35.0)), (0.0, 0.0, 0.6)
+    )
+    oblique: BoardPoseSolve | None = solve_board_pose(
+        synthetic_detections(oblique_cam_T_board, [14]), board, intrinsics
+    )
+    assert oblique is not None
+    assert np.linalg.norm(oblique.cam_T_board[:3, 3] - oblique_cam_T_board[:3, 3]) < 0.02

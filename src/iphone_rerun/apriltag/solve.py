@@ -16,6 +16,9 @@ from iphone_rerun.board import AprilTagBoardSpec, TagRotationDeg
 Mat4: TypeAlias = Float[ndarray, "4 4"]
 ConvergenceState: TypeAlias = Literal["searching", "converging", "frozen"]
 
+POSE_AMBIGUITY_RATIO: float = 2.0
+"""Runner-up IPPE solution RMSE must exceed the winner's by this factor."""
+
 
 @dataclass(frozen=True, slots=True)
 class BoardPoseSolve:
@@ -231,32 +234,44 @@ def solve_board_pose(
     )
     image_points_px: Float[ndarray, "n_corners 2"] = detections.corners_px.reshape(-1, 2).astype(np.float64)
     camera_matrix_3x3: Float[ndarray, "3 3"] = _camera_matrix(intrinsics)
-    solve_result: tuple[bool, ndarray, ndarray] = cv2.solvePnP(
+    n_solutions, rotation_vectors, translation_vectors, _errors = cv2.solvePnPGeneric(
         object_points_m,
         image_points_px,
         camera_matrix_3x3,
         None,
         flags=cv2.SOLVEPNP_IPPE,
     )
-    if not bool(solve_result[0]):
+    if int(n_solutions) < 1:
         return None
-    rotation_vector: Float[ndarray, "3 1"] = np.asarray(solve_result[1], dtype=np.float64)
-    translation_vector: Float[ndarray, "3 1"] = np.asarray(solve_result[2], dtype=np.float64)
-    rotation_3x3: Float[ndarray, "3 3"] = cv2.Rodrigues(rotation_vector)[0]
-    cam_T_board: Mat4 = np.eye(4, dtype=np.float64)
-    cam_T_board[:3, :3] = rotation_3x3
-    cam_T_board[:3, 3] = translation_vector.reshape(3)
-    projected_px: Float[ndarray, "n_corners 2"] = cv2.projectPoints(
-        object_points_m,
-        rotation_vector,
-        translation_vector,
-        camera_matrix_3x3,
-        None,
-    )[0].reshape(-1, 2)
-    residuals_px: Float[ndarray, "n_corners 2"] = projected_px - image_points_px
-    reproj_rmse_px: float = float(np.sqrt(np.mean(np.sum(np.square(residuals_px), axis=1))))
+    rmse_by_solution: list[float] = []
+    for rotation_vector, translation_vector in zip(rotation_vectors, translation_vectors, strict=True):
+        projected_px: Float[ndarray, "n_corners 2"] = cv2.projectPoints(
+            object_points_m,
+            np.asarray(rotation_vector, dtype=np.float64),
+            np.asarray(translation_vector, dtype=np.float64),
+            camera_matrix_3x3,
+            None,
+        )[0].reshape(-1, 2)
+        residuals_px: Float[ndarray, "n_corners 2"] = projected_px - image_points_px
+        rmse_by_solution.append(float(np.sqrt(np.mean(np.sum(np.square(residuals_px), axis=1)))))
+    best_index: int = int(np.argmin(rmse_by_solution))
+    reproj_rmse_px: float = rmse_by_solution[best_index]
     if not np.isfinite(reproj_rmse_px) or reproj_rmse_px > max_reproj_rmse_px:
         return None
+    if len(rmse_by_solution) > 1:
+        runner_up_rmse_px: float = float(sorted(rmse_by_solution)[1])
+        # Planar IPPE has a two-fold mirror ambiguity near frontal viewing where
+        # BOTH poses reproject almost perfectly; a flip between them moves the
+        # camera by metres while staying under any residual gate. Only accept
+        # frames that discriminate the true pose decisively.
+        if runner_up_rmse_px < POSE_AMBIGUITY_RATIO * reproj_rmse_px:
+            return None
+    rotation_3x3: Float[ndarray, "3 3"] = cv2.Rodrigues(
+        np.asarray(rotation_vectors[best_index], dtype=np.float64)
+    )[0]
+    cam_T_board: Mat4 = np.eye(4, dtype=np.float64)
+    cam_T_board[:3, :3] = rotation_3x3
+    cam_T_board[:3, 3] = np.asarray(translation_vectors[best_index], dtype=np.float64).reshape(3)
     return BoardPoseSolve(cam_T_board=cam_T_board, reproj_rmse_px=reproj_rmse_px, n_tags=len(detections.tag_ids))
 
 

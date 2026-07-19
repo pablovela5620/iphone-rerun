@@ -345,9 +345,9 @@ def iter_segment_events(
             yield record.event
 
 
-def accepted_segment_paths(root: Path, recording_id: str) -> list[Path]:
-    """Return accepted immutable segments in deterministic segment order."""
-    paths: list[Path] = list((root / "accepted" / recording_id).glob("*.mcap"))
+def sorted_segment_paths(directory: Path) -> list[Path]:
+    """Return one directory's MCAP files in deterministic segment order."""
+    paths: list[Path] = list(directory.glob("*.mcap"))
     matches: list[re.Match[str] | None] = [
         re.fullmatch(r"segment-(\d+)\.mcap", path.name) for path in paths
     ]
@@ -360,6 +360,11 @@ def accepted_segment_paths(root: Path, recording_id: str) -> list[Path]:
             )
         ]
     return sorted(paths)
+
+
+def accepted_segment_paths(root: Path, recording_id: str) -> list[Path]:
+    """Return accepted immutable segments in deterministic segment order."""
+    return sorted_segment_paths(root / "accepted" / recording_id)
 
 
 def segment_topics(path: Path) -> frozenset[str]:

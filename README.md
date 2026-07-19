@@ -142,6 +142,8 @@ pixi run ios-launch-arkit    # launch in ARKit mode
 pixi run ios-launch-dual     # launch in dual-camera mode
 pixi run ios-terminate       # stop the app (launch fails silently if it's already running)
 pixi run replay -- --recording-id <id> --output out.rrd   # derived RRD from accepted MCAP
+pixi run sync-probe serve --port 8765                     # fullscreen flash-pattern page
+pixi run sync-probe analyze --accepted coordinator-recordings/accepted --json sync-probe.json
 pixi run check               # portable CI gate: codegen drift + python tests
 pixi run check-macos         # + swift tests and full two-language codegen check
 pixi run synthetic-client    # phone-free gRPC sensor node (full lifecycle)
@@ -154,22 +156,31 @@ deliver on macOS today). The dev phone is discovered automatically
 (`scripts/select_device.py`); set `IPHONE_RERUN_DEVICE_UDID` to pin one.
 
 **Workflow.** Start the coordinator, launch the app on the phone (the mode
-is fixed per launch), and open `http://localhost:7860`. The phone connects
-on its own; **Start capture** begins streaming and recording, **Stop
-capture** ends it. Every Start opens a fresh viewer recording, grouped
-under a per-mode application id (`iphone-rerun-arkit` / `iphone-rerun-dual`)
-so each recording keeps its mode-matched layout forever. The **optional
-streams** row (IMU / Depth / Confidence) takes effect on **Apply**, which
-configures the *currently connected node only* — re-apply after a phone
-relaunch; depth can be enabled mid-capture and the viewer layout upgrades
-on the first depth sample. Video and pose are required streams and cannot
-be disabled.
+is fixed per launch), and open `http://localhost:7860`. Phones connect on
+their own and remain visible in the **Nodes** table across disconnects.
+**Start capture** and **Stop capture** are session-scoped broadcasts to all
+participating nodes. Every Start opens a fresh viewer recording under an
+application id derived from the sorted node-mode multiset (for example,
+`iphone-rerun-arkit+dual`), preserving a layout compatible with that exact
+capture composition.
 
 Coordinator state mirrors to `/tmp/iphone-rerun-status.json` once per
-second (schema 7): lifecycle, per-stream rates/drops/ages, capture-to-send
-and receive-to-viewer latency, capabilities and applied configuration,
-thermal/battery, the phone-owned recording id/segment, association
-counters, and the latest calibrations. For unattended automation only,
+second. Schema 8 has top-level `session_id`, `capture`,
+`viewer_recording_id`, and persistent `nodes`; each node carries lifecycle,
+per-stream rates/drops/ages, latency, capabilities/configuration,
+thermal/battery, recording state, calibrations, and clock-sync quality.
+Protocol v6 adds periodic `TimePing`/`TimePong` exchange; the node list shows
+the resulting offset and uncertainty. Each accepted recording also receives
+a `sync_report.json` with the capture/session ids, per-node affine mapping
+history, drift and uncertainty, freshness, and flagged quality failures.
+
+For an optical cross-check, serve the sync-probe page fullscreen, capture it
+with at least two nodes, then run `sync-probe analyze` over the accepted
+tree. Analysis applies the mapping valid at each flash, reports unmatched
+coverage, and gates the observed delta plus mapping/exposure uncertainty at
+33 ms while reporting the 10 ms target separately.
+
+For unattended automation only,
 `IPHONE_RERUN_AUTO_START=1 pixi run app` restores handshake-triggered
 capture (note: the embedded live view still attaches on the UI's Start).
 

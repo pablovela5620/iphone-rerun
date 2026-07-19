@@ -7,19 +7,23 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from statistics import median
-from typing import Any, Final
+from typing import Any, Final, TypeAlias
 
 import av
 import numpy as np
 
-from iphone_rerun.mcap_events import iter_segment_events
+from iphone_rerun.mcap_events import iter_segment_events, sorted_segment_paths
 from iphone_rerun.samples import VideoSampleEvent
 from iphone_rerun.streams import VIDEO_ULTRAWIDE, VIDEO_WIDE
+from iphone_rerun.sync_report import SyncHistoryEntry
+from iphone_rerun.time_sync import TIME_SYNC_ASSUMED_DRIFT_PPM
 from iphone_rerun.v1 import video_pb2
 
 VIDEO_SCHEMA: Final[frozenset[str]] = frozenset((video_pb2.VideoSample.DESCRIPTOR.full_name,))
 DEFAULT_THRESHOLD_NS: Final[int] = 33_000_000
 DEFAULT_TARGET_NS: Final[int] = 10_000_000
+IndexPair: TypeAlias = tuple[int, int]
+Alignment: TypeAlias = tuple[IndexPair, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +46,13 @@ class FlashOnset:
     """Timestamp of the partially exposed onset frame."""
     luma_fraction: float
     """Onset-frame luma normalized between measured dark and bright levels."""
+    uncertainty_ns: int
+    """Timing uncertainty from the unobserved exposure interval."""
 
 
 @dataclass(frozen=True, slots=True)
 class FlashComparison:
-    """One nearest-neighbor flash matched across every analyzed node."""
+    """One monotonic flash match present across every analyzed node."""
 
     flash_index: int
     """One-based flash index in reference-node order."""
@@ -54,6 +60,20 @@ class FlashComparison:
     """Coordinator-mapped onset time for each node."""
     delta_ns: int
     """Difference between the latest and earliest mapped onset."""
+    combined_uncertainty_ns: int
+    """Sum of the two largest mapping and exposure endpoint uncertainties."""
+    adjusted_delta_ns: int
+    """Observed delta plus combined endpoint uncertainty."""
+
+
+@dataclass(frozen=True, slots=True)
+class _MappedTime:
+    """One node timestamp projected into coordinator time."""
+
+    coordinator_ns: int
+    """Projected coordinator monotonic timestamp."""
+    uncertainty_ns: int
+    """Mapping uncertainty after temporal-gap widening."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,17 +81,33 @@ class ProbeResult:
     """Cross-node flash timing evidence and acceptance gates."""
 
     flashes: tuple[FlashComparison, ...]
-    """Complete nearest-onset matches across all nodes."""
+    """Complete monotonic onset matches across all nodes."""
     mean_delta_ns: float
     """Mean per-flash cross-node delta."""
     max_delta_ns: int
     """Worst per-flash cross-node delta."""
+    mean_adjusted_delta_ns: float
+    """Mean cross-node delta including endpoint uncertainties."""
+    max_adjusted_delta_ns: int
+    """Worst cross-node delta including endpoint uncertainties."""
     threshold_ns: int
     """Maximum accepted cross-node delta."""
     target_ns: int
     """Desired cross-node timing target."""
+    pairing_window_ns: int
+    """Maximum distance allowed by monotonic flash alignment."""
+    matched_counts_by_node: dict[str, int]
+    """Monotonic pair count retained for each node."""
+    unmatched_counts_by_node: dict[str, int]
+    """Observed flashes not retained by monotonic pairing."""
+    required_matches: int
+    """Minimum complete comparisons required by the coverage gate."""
+    coverage_passed: bool
+    """Whether every node covers at least 80 percent of the largest sequence."""
+    failure_reasons: tuple[str, ...]
+    """Human-readable reasons for a failed acceptance verdict."""
     passed: bool
-    """Whether at least one match exists and the maximum passes the gate."""
+    """Whether timing and coverage both pass the acceptance gate."""
     target_met: bool
     """Whether at least one match exists and the maximum meets the target."""
 
@@ -86,10 +122,12 @@ class NodeProbeEvidence:
     """Number of successfully decoded frames in the probe window."""
     onsets_ns: tuple[int, ...]
     """Detected flash onsets in the node clock domain."""
+    onset_uncertainties_ns: tuple[int, ...]
+    """Per-onset exposure-timing uncertainty before clock mapping."""
     offset_ns: int
-    """Additive offset used to map node time to coordinator time."""
+    """Final additive offset retained as a mapping fallback."""
     uncertainty_ns: int
-    """Time-sync uncertainty reported for the capture."""
+    """Final time-sync uncertainty retained as a mapping fallback."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,9 +151,12 @@ def detect_flash_onsets(
 ) -> list[FlashOnset]:
     """Detect dark-to-bright crossings and refine them within each exposure.
 
-    A normalized luma fraction of one means the flash covered the entire
-    exposure, placing its onset at the frame's leading edge. A fraction of
-    zero places onset at the trailing edge.
+    The point estimate treats the decoded PTS as the exposure midpoint and
+    the frame period as the exposure duration: a normalized luma fraction of
+    one places onset at the leading edge, and zero at the trailing edge.
+    Neither assumption is proven by today's MCAP payload, so every onset
+    carries half a frame period of uncertainty. AVFoundation exposure start
+    and duration metadata would replace both assumptions when recorded.
 
     Args:
         frames: Time-ordered frame midpoints and mean luminance values.
@@ -143,7 +184,7 @@ def detect_flash_onsets(
     ]
     if not frame_intervals_ns:
         return []
-    exposure_ns: int = round(median(frame_intervals_ns))
+    frame_period_ns: int = round(median(frame_intervals_ns))
     fractions: list[float] = [
         min(1.0, max(0.0, (frame.mean_luma - dark_luma) / luma_range))
         for frame in frames
@@ -156,12 +197,13 @@ def detect_flash_onsets(
         if previous_fraction >= threshold_fraction or fraction < threshold_fraction:
             continue
         frame: LumaFrame = frames[frame_index]
-        relative_to_midpoint_ns: int = round((0.5 - fraction) * exposure_ns)
+        relative_to_midpoint_ns: int = round((0.5 - fraction) * frame_period_ns)
         onsets.append(
             FlashOnset(
                 time_ns=frame.midpoint_ns + relative_to_midpoint_ns,
                 frame_midpoint_ns=frame.midpoint_ns,
                 luma_fraction=fraction,
+                uncertainty_ns=frame_period_ns // 2,
             )
         )
     return onsets
@@ -171,14 +213,20 @@ def compare_flash_onsets(
     onsets_by_node: dict[str, Sequence[int]],
     offsets_by_node: dict[str, int],
     *,
+    histories_by_node: dict[str, Sequence[SyncHistoryEntry]] | None = None,
+    uncertainties_by_node: dict[str, int] | None = None,
+    onset_uncertainties_by_node: dict[str, Sequence[int]] | None = None,
     threshold_ns: int = DEFAULT_THRESHOLD_NS,
     target_ns: int = DEFAULT_TARGET_NS,
 ) -> ProbeResult:
-    """Map node onsets to coordinator time and pair each nearest flash.
+    """Map node onsets and align flashes monotonically within half a period.
 
     Args:
         onsets_by_node: Node-clock flash onset times for each node.
         offsets_by_node: Additive node-to-coordinator clock offsets.
+        histories_by_node: Affine mappings published during the capture.
+        uncertainties_by_node: Final mapping uncertainty fallback for each node.
+        onset_uncertainties_by_node: Exposure-timing uncertainty for each onset.
         threshold_ns: Maximum passing cross-node delta.
         target_ns: Desired cross-node delta.
 
@@ -196,69 +244,218 @@ def compare_flash_onsets(
     ]
     if missing_offsets:
         raise ValueError(f"missing sync offsets for: {', '.join(missing_offsets)}")
-    mapped_by_node: dict[str, list[int]] = {
-        node_id: sorted(
-            onset_ns + offsets_by_node[node_id]
-            for onset_ns in onsets_by_node[node_id]
+    histories: dict[str, Sequence[SyncHistoryEntry]] = histories_by_node or {}
+    fallback_uncertainties: dict[str, int] = uncertainties_by_node or {}
+    onset_uncertainties: dict[str, Sequence[int]] = onset_uncertainties_by_node or {}
+    mapped_times_by_node: dict[str, list[_MappedTime]] = {}
+    for node_id in node_ids:
+        node_onset_uncertainties: Sequence[int] = onset_uncertainties.get(
+            node_id,
+            [0] * len(onsets_by_node[node_id]),
         )
-        for node_id in node_ids
+        if len(node_onset_uncertainties) != len(onsets_by_node[node_id]):
+            raise ValueError(f"onset uncertainty count does not match {node_id}")
+        mapped_times: list[_MappedTime] = []
+        onset_ns: int
+        onset_uncertainty_ns: int
+        for onset_ns, onset_uncertainty_ns in zip(
+            onsets_by_node[node_id],
+            node_onset_uncertainties,
+            strict=True,
+        ):
+            mapped: _MappedTime = _map_node_time(
+                onset_ns,
+                fallback_offset_ns=offsets_by_node[node_id],
+                fallback_uncertainty_ns=fallback_uncertainties.get(node_id, 0),
+                history=histories.get(node_id, ()),
+            )
+            mapped_times.append(
+                _MappedTime(
+                    coordinator_ns=mapped.coordinator_ns,
+                    uncertainty_ns=mapped.uncertainty_ns + onset_uncertainty_ns,
+                )
+            )
+        mapped_times_by_node[node_id] = sorted(
+            mapped_times,
+            key=lambda mapped: mapped.coordinator_ns,
+        )
+    mapped_by_node: dict[str, list[int]] = {
+        node_id: [mapped.coordinator_ns for mapped in mapped_times]
+        for node_id, mapped_times in mapped_times_by_node.items()
     }
+    uncertainty_by_node_index: dict[str, list[int]] = {
+        node_id: [mapped.uncertainty_ns for mapped in mapped_times]
+        for node_id, mapped_times in mapped_times_by_node.items()
+    }
+    cadence_intervals_ns: list[int] = [
+        right_ns - left_ns
+        for onsets_ns in mapped_by_node.values()
+        for left_ns, right_ns in zip(onsets_ns, onsets_ns[1:])
+        if right_ns > left_ns
+    ]
+    pairing_window_ns: int = (
+        round(median(cadence_intervals_ns)) // 2
+        if cadence_intervals_ns
+        else threshold_ns
+    )
     reference_node: str = min(
         node_ids,
         key=lambda node_id: (-len(mapped_by_node[node_id]), node_id),
     )
-    used_indices_by_node: dict[str, set[int]] = {
-        node_id: set() for node_id in node_ids if node_id != reference_node
+    aligned_by_node: dict[str, dict[int, int]] = {
+        node_id: dict(
+            _align_flash_sequences(
+                mapped_by_node[reference_node],
+                mapped_by_node[node_id],
+                max_distance_ns=pairing_window_ns,
+            )
+        )
+        for node_id in node_ids
+        if node_id != reference_node
     }
     flashes: list[FlashComparison] = []
+    reference_index: int
     reference_onset_ns: int
-    for reference_onset_ns in mapped_by_node[reference_node]:
+    for reference_index, reference_onset_ns in enumerate(mapped_by_node[reference_node]):
         onset_ns_by_node: dict[str, int] = {reference_node: reference_onset_ns}
-        selected_indices: dict[str, int] = {}
+        uncertainty_ns_by_node: dict[str, int] = {
+            reference_node: uncertainty_by_node_index[reference_node][reference_index]
+        }
         for node_id in node_ids:
             if node_id == reference_node:
                 continue
-            available_indices: list[int] = [
-                index
-                for index in range(len(mapped_by_node[node_id]))
-                if index not in used_indices_by_node[node_id]
-            ]
-            if not available_indices:
+            selected_index: int | None = aligned_by_node[node_id].get(reference_index)
+            if selected_index is None:
                 break
-            selected_index: int = min(
-                available_indices,
-                key=lambda index: (
-                    abs(mapped_by_node[node_id][index] - reference_onset_ns),
-                    index,
-                ),
-            )
-            selected_indices[node_id] = selected_index
             onset_ns_by_node[node_id] = mapped_by_node[node_id][selected_index]
+            uncertainty_ns_by_node[node_id] = uncertainty_by_node_index[node_id][selected_index]
         if len(onset_ns_by_node) != len(node_ids):
             continue
-        for node_id, selected_index in selected_indices.items():
-            used_indices_by_node[node_id].add(selected_index)
         onset_values_ns: list[int] = list(onset_ns_by_node.values())
+        endpoint_uncertainties_ns: list[int] = sorted(
+            uncertainty_ns_by_node.values(),
+            reverse=True,
+        )
+        combined_uncertainty_ns: int = sum(endpoint_uncertainties_ns[:2])
+        delta_ns: int = max(onset_values_ns) - min(onset_values_ns)
         flashes.append(
             FlashComparison(
                 flash_index=len(flashes) + 1,
                 onset_ns_by_node=onset_ns_by_node,
-                delta_ns=max(onset_values_ns) - min(onset_values_ns),
+                delta_ns=delta_ns,
+                combined_uncertainty_ns=combined_uncertainty_ns,
+                adjusted_delta_ns=delta_ns + combined_uncertainty_ns,
             )
         )
     deltas_ns: list[int] = [flash.delta_ns for flash in flashes]
+    adjusted_deltas_ns: list[int] = [flash.adjusted_delta_ns for flash in flashes]
     mean_delta_ns: float = sum(deltas_ns) / len(deltas_ns) if deltas_ns else 0.0
     max_delta_ns: int = max(deltas_ns, default=0)
+    mean_adjusted_delta_ns: float = (
+        sum(adjusted_deltas_ns) / len(adjusted_deltas_ns)
+        if adjusted_deltas_ns
+        else 0.0
+    )
+    max_adjusted_delta_ns: int = max(adjusted_deltas_ns, default=0)
     has_evidence: bool = bool(flashes)
+    max_flash_count: int = max(len(onsets_ns) for onsets_ns in mapped_by_node.values())
+    required_matches: int = (4 * max_flash_count + 4) // 5
+    pair_counts_by_node: dict[str, int] = {
+        node_id: len(alignment)
+        for node_id, alignment in aligned_by_node.items()
+    }
+    reference_match_count: int = min(
+        pair_counts_by_node.values(),
+        default=len(mapped_by_node[reference_node]),
+    )
+    matched_counts_by_node: dict[str, int] = {
+        node_id: (
+            reference_match_count
+            if node_id == reference_node
+            else pair_counts_by_node[node_id]
+        )
+        for node_id in node_ids
+    }
+    unmatched_counts_by_node: dict[str, int] = {
+        node_id: len(mapped_by_node[node_id]) - matched_counts_by_node[node_id]
+        for node_id in node_ids
+    }
+    coverage_passed: bool = (
+        has_evidence
+        and all(
+            matched_count >= required_matches
+            for matched_count in matched_counts_by_node.values()
+        )
+    )
+    failure_reasons: list[str] = []
+    if not coverage_passed:
+        coverage_details: str = "; ".join(
+            f"{node_id} matched {matched_counts_by_node[node_id]}/{max_flash_count}"
+            for node_id in node_ids
+        )
+        failure_reasons.append(f"coverage below 80%: {coverage_details}")
+    if has_evidence and max_adjusted_delta_ns > threshold_ns:
+        failure_reasons.append(
+            f"timing plus uncertainty {max_adjusted_delta_ns / 1_000_000.0:.2f} ms exceeds "
+            f"{threshold_ns / 1_000_000.0:.2f} ms gate"
+        )
     return ProbeResult(
         flashes=tuple(flashes),
         mean_delta_ns=mean_delta_ns,
         max_delta_ns=max_delta_ns,
+        mean_adjusted_delta_ns=mean_adjusted_delta_ns,
+        max_adjusted_delta_ns=max_adjusted_delta_ns,
         threshold_ns=threshold_ns,
         target_ns=target_ns,
-        passed=has_evidence and max_delta_ns <= threshold_ns,
-        target_met=has_evidence and max_delta_ns <= target_ns,
+        pairing_window_ns=pairing_window_ns,
+        matched_counts_by_node=matched_counts_by_node,
+        unmatched_counts_by_node=unmatched_counts_by_node,
+        required_matches=required_matches,
+        coverage_passed=coverage_passed,
+        failure_reasons=tuple(failure_reasons),
+        passed=coverage_passed and max_adjusted_delta_ns <= threshold_ns,
+        target_met=coverage_passed and max_adjusted_delta_ns <= target_ns,
     )
+
+
+def _align_flash_sequences(
+    reference_ns: Sequence[int],
+    candidate_ns: Sequence[int],
+    *,
+    max_distance_ns: int,
+) -> Alignment:
+    """Maximize monotonic matches, then minimize their total time distance."""
+    empty: tuple[int, int, Alignment] = (0, 0, ())
+    table: list[list[tuple[int, int, Alignment]]] = [
+        [empty for _candidate in range(len(candidate_ns) + 1)]
+        for _reference in range(len(reference_ns) + 1)
+    ]
+    reference_count: int
+    candidate_count: int
+    for reference_count in range(1, len(reference_ns) + 1):
+        for candidate_count in range(1, len(candidate_ns) + 1):
+            options: list[tuple[int, int, Alignment]] = [
+                table[reference_count - 1][candidate_count],
+                table[reference_count][candidate_count - 1],
+            ]
+            distance_ns: int = abs(
+                reference_ns[reference_count - 1]
+                - candidate_ns[candidate_count - 1]
+            )
+            if distance_ns <= max_distance_ns:
+                previous: tuple[int, int, Alignment] = table[reference_count - 1][candidate_count - 1]
+                options.append(
+                    (
+                        previous[0] + 1,
+                        previous[1] + distance_ns,
+                        previous[2] + ((reference_count - 1, candidate_count - 1),),
+                    )
+                )
+            table[reference_count][candidate_count] = min(
+                options,
+                key=lambda option: (-option[0], option[1], option[2]),
+            )
+    return table[-1][-1][2]
 
 
 def decode_luma_frames(events: Sequence[VideoSampleEvent]) -> list[LumaFrame]:
@@ -362,6 +559,7 @@ def analyze_capture(
     sync_nodes: dict[str, Any] = sync_nodes_value
     offsets_by_node: dict[str, int] = {}
     uncertainties_by_node: dict[str, int] = {}
+    histories_by_node: dict[str, list[SyncHistoryEntry]] = {}
     for node_id, node_value in sync_nodes.items():
         if not isinstance(node_id, str) or not isinstance(node_value, dict):
             raise ValueError("sync report node entry is malformed")
@@ -369,13 +567,31 @@ def analyze_capture(
             raise ValueError(f"node {node_id} has only arrival-time anchoring")
         offsets_by_node[node_id] = int(node_value["offset_ns"])
         uncertainties_by_node[node_id] = int(node_value["uncertainty_ns"])
+        history_value: object = node_value.get("history", [])
+        if not isinstance(history_value, list):
+            raise ValueError(f"node {node_id} has malformed sync history")
+        history: list[SyncHistoryEntry] = []
+        history_entry_value: object
+        for history_entry_value in history_value:
+            if not isinstance(history_entry_value, dict):
+                raise ValueError(f"node {node_id} has malformed sync history")
+            history_entry: dict[str, Any] = history_entry_value
+            history.append(
+                SyncHistoryEntry(
+                    coordinator_ns=int(history_entry["coordinator_ns"]),
+                    offset_ns=int(history_entry["offset_ns"]),
+                    uncertainty_ns=int(history_entry["uncertainty_ns"]),
+                    drift_ppm=float(history_entry["drift_ppm"]),
+                )
+            )
+        histories_by_node[node_id] = history
     events_by_node_stream: dict[str, dict[str, list[VideoSampleEvent]]] = defaultdict(
         lambda: defaultdict(list)
     )
     recording_directory: Path
     for recording_directory in recording_directories:
         segment_path: Path
-        for segment_path in _segment_paths(recording_directory):
+        for segment_path in sorted_segment_paths(recording_directory):
             event: object
             for event in iter_segment_events(segment_path, only=VIDEO_SCHEMA):
                 if isinstance(event, VideoSampleEvent) and event.node_id in offsets_by_node:
@@ -395,7 +611,11 @@ def analyze_capture(
         ]
         raise ValueError(f"no decodable video frames for: {', '.join(empty_nodes)}")
     first_mapped_ns: int = min(
-        frame.midpoint_ns + offsets_by_node[node_id]
+        _map_node_time_ns(
+            frame.midpoint_ns,
+            fallback_offset_ns=offsets_by_node[node_id],
+            history=histories_by_node[node_id],
+        )
         for node_id, frames in decoded_by_node.items()
         for frame in frames
     )
@@ -407,15 +627,26 @@ def analyze_capture(
     )
     nodes: dict[str, NodeProbeEvidence] = {}
     onsets_by_node: dict[str, list[int]] = {}
+    onset_uncertainties_by_node: dict[str, list[int]] = {}
     for node_id, frames in decoded_by_node.items():
         offset_ns: int = offsets_by_node[node_id]
         window_frames: list[LumaFrame] = [
             frame
             for frame in frames
-            if frame.midpoint_ns + offset_ns >= window_start_ns
+            if _map_node_time_ns(
+                frame.midpoint_ns,
+                fallback_offset_ns=offset_ns,
+                history=histories_by_node[node_id],
+            )
+            >= window_start_ns
             and (
                 window_end_ns is None
-                or frame.midpoint_ns + offset_ns <= window_end_ns
+                or _map_node_time_ns(
+                    frame.midpoint_ns,
+                    fallback_offset_ns=offset_ns,
+                    history=histories_by_node[node_id],
+                )
+                <= window_end_ns
             )
         ]
         onsets: list[FlashOnset] = detect_flash_onsets(
@@ -426,16 +657,23 @@ def analyze_capture(
             raise ValueError(f"no flash onsets detected for node {node_id}")
         selected_stream_id: str = selected_events_by_node[node_id][0]
         onsets_by_node[node_id] = [onset.time_ns for onset in onsets]
+        onset_uncertainties_by_node[node_id] = [
+            onset.uncertainty_ns for onset in onsets
+        ]
         nodes[node_id] = NodeProbeEvidence(
             stream_id=selected_stream_id,
             frame_count=len(window_frames),
             onsets_ns=tuple(onsets_by_node[node_id]),
+            onset_uncertainties_ns=tuple(onset_uncertainties_by_node[node_id]),
             offset_ns=offset_ns,
             uncertainty_ns=uncertainties_by_node[node_id],
         )
     comparison: ProbeResult = compare_flash_onsets(
         onsets_by_node,
         offsets_by_node,
+        histories_by_node=histories_by_node,
+        uncertainties_by_node=uncertainties_by_node,
+        onset_uncertainties_by_node=onset_uncertainties_by_node,
     )
     return CaptureProbeAnalysis(
         capture_id=str(sync_payload["capture_id"]),
@@ -457,13 +695,25 @@ def analysis_json(analysis: CaptureProbeAnalysis) -> dict[str, object]:
         "target_met": comparison.target_met,
         "mean_delta_ms": comparison.mean_delta_ns / 1_000_000.0,
         "max_delta_ms": comparison.max_delta_ns / 1_000_000.0,
+        "mean_adjusted_delta_ms": comparison.mean_adjusted_delta_ns / 1_000_000.0,
+        "max_adjusted_delta_ms": comparison.max_adjusted_delta_ns / 1_000_000.0,
+        "pairing_window_ms": comparison.pairing_window_ns / 1_000_000.0,
+        "required_matches": comparison.required_matches,
+        "coverage_passed": comparison.coverage_passed,
+        "failure_reasons": list(comparison.failure_reasons),
         "nodes": {
             node_id: {
                 "stream_id": node.stream_id,
                 "frame_count": node.frame_count,
                 "flash_count": len(node.onsets_ns),
+                "matched_flash_count": comparison.matched_counts_by_node[node_id],
+                "unmatched_flash_count": comparison.unmatched_counts_by_node[node_id],
                 "offset_ms": node.offset_ns / 1_000_000.0,
-                "uncertainty_ms": node.uncertainty_ns / 1_000_000.0,
+                "mapping_uncertainty_ms": node.uncertainty_ns / 1_000_000.0,
+                "exposure_timing_uncertainty_ms": [
+                    uncertainty_ns / 1_000_000.0
+                    for uncertainty_ns in node.onset_uncertainties_ns
+                ],
             }
             for node_id, node in analysis.nodes.items()
         },
@@ -475,6 +725,8 @@ def analysis_json(analysis: CaptureProbeAnalysis) -> dict[str, object]:
                     for node_id, onset_ns in flash.onset_ns_by_node.items()
                 },
                 "delta_ms": flash.delta_ns / 1_000_000.0,
+                "combined_uncertainty_ms": flash.combined_uncertainty_ns / 1_000_000.0,
+                "adjusted_delta_ms": flash.adjusted_delta_ns / 1_000_000.0,
             }
             for flash in comparison.flashes
         ],
@@ -522,16 +774,65 @@ def _load_capture_sync_report(
     return reference_payload, [path.parent for path, _payload in selected]
 
 
-def _segment_paths(recording_directory: Path) -> list[Path]:
-    """Return accepted MCAP segments in deterministic numeric order."""
-    paths: list[Path] = list(recording_directory.glob("*.mcap"))
+def _map_node_time(
+    node_time_ns: int,
+    *,
+    fallback_offset_ns: int,
+    fallback_uncertainty_ns: int,
+    history: Sequence[SyncHistoryEntry],
+) -> _MappedTime:
+    """Map one node timestamp with the affine estimate valid at that instant."""
+    if not history:
+        return _MappedTime(
+            coordinator_ns=node_time_ns + fallback_offset_ns,
+            uncertainty_ns=fallback_uncertainty_ns,
+        )
+    entries: list[SyncHistoryEntry] = sorted(
+        history,
+        key=lambda entry: entry.coordinator_ns,
+    )
 
-    def sort_key(path: Path) -> tuple[int, str]:
-        """Sort conventional segment names numerically, then arbitrary names."""
-        stem_suffix: str = path.stem.removeprefix("segment-")
-        return (int(stem_suffix), path.name) if stem_suffix.isdigit() else (2**63 - 1, path.name)
+    def mapped_with(entry: SyncHistoryEntry) -> int:
+        """Apply one mapping around its coordinator-domain anchor."""
+        node_projected_ns: int = node_time_ns + entry.offset_ns
+        drift_adjustment_ns: int = round(
+            entry.drift_ppm
+            * 1e-6
+            * (node_projected_ns - entry.coordinator_ns)
+        )
+        return node_projected_ns + drift_adjustment_ns
 
-    return sorted(paths, key=sort_key)
+    valid_entries: list[SyncHistoryEntry] = [
+        entry
+        for entry in entries
+        if entry.coordinator_ns <= mapped_with(entry)
+    ]
+    selected: SyncHistoryEntry = valid_entries[-1] if valid_entries else entries[0]
+    coordinator_ns: int = mapped_with(selected)
+    gap_ns: int = abs(coordinator_ns - selected.coordinator_ns)
+    widened_uncertainty_ns: int = selected.uncertainty_ns + round(
+        gap_ns * TIME_SYNC_ASSUMED_DRIFT_PPM / 1_000_000.0
+    )
+    return _MappedTime(
+        coordinator_ns=coordinator_ns,
+        uncertainty_ns=widened_uncertainty_ns,
+    )
+
+
+def _map_node_time_ns(
+    node_time_ns: int,
+    *,
+    fallback_offset_ns: int,
+    history: Sequence[SyncHistoryEntry],
+) -> int:
+    """Map one node timestamp when only its projected time is needed."""
+    mapped: _MappedTime = _map_node_time(
+        node_time_ns,
+        fallback_offset_ns=fallback_offset_ns,
+        fallback_uncertainty_ns=0,
+        history=history,
+    )
+    return mapped.coordinator_ns
 
 
 def _select_stream(

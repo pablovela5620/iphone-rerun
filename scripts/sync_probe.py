@@ -9,7 +9,9 @@ Open the URL printed by ``serve`` in kiosk/fullscreen mode on the TV. Record
 the page with at least two nodes, stop the capture, wait for accepted MCAP
 segments and ``sync_report.json`` sidecars, then run ``analyze`` on that
 capture store's ``accepted`` directory. The command exits nonzero when the
-worst paired flash exceeds 33 ms; it separately reports the 10 ms target.
+coverage falls below 80 percent or the worst observed delta plus mapping and
+exposure-timing uncertainty exceeds 33 ms. It reports the 10 ms target with
+the same uncertainty arithmetic.
 """
 
 from collections.abc import Callable
@@ -108,15 +110,27 @@ def analyze(arguments: Analyze) -> bool:
     flash_delta_ms: float
     for flash in result.comparison.flashes:
         flash_delta_ms = flash.delta_ns / 1_000_000.0
-        print(f"flash {flash.flash_index}: delta {flash_delta_ms:.2f} ms")
+        uncertainty_ms: float = flash.combined_uncertainty_ns / 1_000_000.0
+        adjusted_delta_ms: float = flash.adjusted_delta_ns / 1_000_000.0
+        print(
+            f"flash {flash.flash_index}: observed {flash_delta_ms:.2f} ms + "
+            f"uncertainty {uncertainty_ms:.2f} ms = {adjusted_delta_ms:.2f} ms"
+        )
     verdict: str = "PASS" if result.comparison.passed else "FAIL"
     target: str = "met" if result.comparison.target_met else "missed"
     print(
-        f"{verdict}: mean {result.comparison.mean_delta_ns / 1_000_000.0:.2f} ms, "
-        f"max {result.comparison.max_delta_ns / 1_000_000.0:.2f} ms "
-        f"(gate 33.00 ms; 10.00 ms target {target})",
+        f"{verdict}: observed mean {result.comparison.mean_delta_ns / 1_000_000.0:.2f} ms, "
+        f"observed max {result.comparison.max_delta_ns / 1_000_000.0:.2f} ms, "
+        f"uncertainty-adjusted max "
+        f"{result.comparison.max_adjusted_delta_ns / 1_000_000.0:.2f} ms "
+        f"(gate {result.comparison.threshold_ns / 1_000_000.0:.2f} ms; "
+        f"target {result.comparison.target_ns / 1_000_000.0:.2f} ms {target}; "
+        f"coverage {'met' if result.comparison.coverage_passed else 'missed'})",
         flush=True,
     )
+    reason: str
+    for reason in result.comparison.failure_reasons:
+        print(f"reason: {reason}", flush=True)
     if arguments.json is not None:
         print(f"JSON evidence: {arguments.json}", flush=True)
     return result.comparison.passed

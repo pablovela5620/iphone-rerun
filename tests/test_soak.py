@@ -2,6 +2,7 @@
 
 import importlib
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
@@ -114,3 +115,65 @@ def test_read_status_tolerates_torn_invalid_and_wrong_schema_files(
     for contents in ("{", "{}", to_json(incompatible)):
         status_file.write_text(contents)
         assert soak.read_status() is None
+
+
+def test_soak_selection_excludes_persistently_disconnected_nodes() -> None:
+    """Only live entries become advancement or recovery targets."""
+    snapshot: CoordinatorStatus = status("session-1", 7)
+    streaming_node = snapshot.nodes["phone-1"]
+    snapshot = replace(
+        snapshot,
+        nodes={
+            "phone-a": streaming_node,
+            "phone-b": replace(streaming_node, stream_epoch=8),
+            "phone-offline": replace(streaming_node, state="disconnected"),
+        },
+    )
+
+    assert soak.live_node_ids(snapshot) == ("phone-a", "phone-b")
+    assert soak.streaming_node_ids(snapshot) == ("phone-a", "phone-b")
+
+
+def test_recovery_waits_for_every_previously_streaming_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Independent sample baselines prevent one fast node masking another."""
+    initial: CoordinatorStatus = status("session-1", 7)
+    node = replace(initial.nodes["phone-1"], last_frame_age_seconds=0.1)
+
+    def snapshot(phone_a_samples: int, phone_b_samples: int) -> CoordinatorStatus:
+        """Build one fresh two-node recovery observation."""
+        return replace(
+            initial,
+            written_at=time.time(),
+            nodes={
+                "phone-a": replace(node, sample_count=phone_a_samples),
+                "phone-b": replace(node, sample_count=phone_b_samples),
+            },
+        )
+
+    observations: list[CoordinatorStatus] = [
+        snapshot(100, 100),
+        snapshot(111, 105),
+        snapshot(112, 111),
+    ]
+    reads: int = 0
+
+    def read_observation() -> CoordinatorStatus:
+        """Return successive snapshots and expose how many were required."""
+        nonlocal reads
+        observation: CoordinatorStatus = observations[reads]
+        reads += 1
+        return observation
+
+    monkeypatch.setattr(soak, "read_status", read_observation)
+    monkeypatch.setattr(soak.time, "sleep", lambda _seconds: None)
+
+    recovered: CoordinatorStatus = soak.wait_for_streaming(
+        minimum_new_samples=10,
+        required_node_ids=("phone-a", "phone-b"),
+    )
+
+    assert reads == 3
+    assert recovered.nodes["phone-a"].sample_count == 112
+    assert recovered.nodes["phone-b"].sample_count == 111

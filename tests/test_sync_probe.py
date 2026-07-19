@@ -1,6 +1,7 @@
 """Pure-logic tests for the multi-node flash synchronization probe."""
 
 from iphone_rerun.sync_probe import LumaFrame, compare_flash_onsets, detect_flash_onsets
+from iphone_rerun.sync_report import SyncHistoryEntry
 
 
 def test_flash_onset_uses_partial_exposure_luma_for_sub_frame_time() -> None:
@@ -19,10 +20,11 @@ def test_flash_onset_uses_partial_exposure_luma_for_sub_frame_time() -> None:
     assert onsets[0].frame_midpoint_ns == 80_000_000
     assert onsets[0].luma_fraction == 0.6
     assert onsets[0].time_ns == 76_000_000
+    assert onsets[0].uncertainty_ns == 20_000_000
 
 
-def test_nearest_flash_pairing_maps_offsets_and_applies_gate() -> None:
-    """Mapped nearest onsets produce per-flash, mean, max, and gate evidence."""
+def test_flash_alignment_maps_offsets_and_applies_gate() -> None:
+    """Mapped onsets produce per-flash, mean, max, and gate evidence."""
     result = compare_flash_onsets(
         onsets_by_node={
             "phone-a": [1_000_000_000, 3_000_000_000],
@@ -35,4 +37,145 @@ def test_nearest_flash_pairing_maps_offsets_and_applies_gate() -> None:
     assert result.mean_delta_ns == 20_000_000.0
     assert result.max_delta_ns == 40_000_000
     assert not result.passed
+    assert not result.target_met
+
+
+def test_flash_pairing_applies_the_mapping_valid_at_each_onset() -> None:
+    """An offset step does not retroactively move pre-step flashes."""
+    result = compare_flash_onsets(
+        onsets_by_node={
+            "phone-a": [900_000_000, 2_700_000_000],
+            "phone-b": [950_000_000, 2_950_000_000],
+        },
+        offsets_by_node={"phone-a": 300_000_000, "phone-b": 50_000_000},
+        histories_by_node={
+            "phone-a": [
+                SyncHistoryEntry(
+                    coordinator_ns=0,
+                    offset_ns=100_000_000,
+                    uncertainty_ns=1_000_000,
+                    drift_ppm=0.0,
+                ),
+                SyncHistoryEntry(
+                    coordinator_ns=2_500_000_000,
+                    offset_ns=300_000_000,
+                    uncertainty_ns=1_000_000,
+                    drift_ppm=0.0,
+                ),
+            ],
+            "phone-b": [
+                SyncHistoryEntry(
+                    coordinator_ns=0,
+                    offset_ns=50_000_000,
+                    uncertainty_ns=1_000_000,
+                    drift_ppm=0.0,
+                )
+            ],
+        },
+    )
+
+    assert [comparison.delta_ns for comparison in result.flashes] == [0, 0]
+
+
+def test_flash_mapping_extrapolates_drift_from_the_selected_anchor() -> None:
+    """The selected history entry applies its affine drift term."""
+    result = compare_flash_onsets(
+        onsets_by_node={
+            "phone-a": [1_900_000_000],
+            "phone-b": [2_000_100_000],
+        },
+        offsets_by_node={"phone-a": 100_000_000, "phone-b": 0},
+        histories_by_node={
+            "phone-a": [
+                SyncHistoryEntry(
+                    coordinator_ns=1_000_000_000,
+                    offset_ns=100_000_000,
+                    uncertainty_ns=0,
+                    drift_ppm=100.0,
+                )
+            ]
+        },
+    )
+
+    assert result.flashes[0].delta_ns == 0
+
+
+def test_flash_mapping_widens_uncertainty_before_first_history_entry() -> None:
+    """Cross-gap fallback carries age-based drift uncertainty into the gate."""
+    result = compare_flash_onsets(
+        onsets_by_node={"phone-a": [1_000_000_000], "phone-b": [1_000_000_000]},
+        offsets_by_node={"phone-a": 0, "phone-b": 0},
+        uncertainties_by_node={"phone-a": 1_000_000, "phone-b": 1_000_000},
+        histories_by_node={
+            "phone-a": [
+                SyncHistoryEntry(
+                    coordinator_ns=2_000_000_000,
+                    offset_ns=0,
+                    uncertainty_ns=1_000_000,
+                    drift_ppm=0.0,
+                )
+            ]
+        },
+    )
+
+    assert result.flashes[0].combined_uncertainty_ns == 2_050_000
+
+
+def test_missed_flash_alignment_avoids_false_pair_and_fails_coverage() -> None:
+    """A missing flash stays unmatched instead of creating a one-period delta."""
+    result = compare_flash_onsets(
+        onsets_by_node={
+            "phone-a": [0, 1_000_000_000, 2_000_000_000, 3_000_000_000],
+            "phone-b": [0, 2_020_000_000, 3_020_000_000],
+        },
+        offsets_by_node={"phone-a": 0, "phone-b": 0},
+    )
+
+    assert [comparison.delta_ns for comparison in result.flashes] == [
+        0,
+        20_000_000,
+        20_000_000,
+    ]
+    assert result.unmatched_counts_by_node == {"phone-a": 1, "phone-b": 0}
+    assert result.required_matches == 4
+    assert not result.coverage_passed
+    assert not result.passed
+    assert result.failure_reasons == (
+        "coverage below 80%: phone-a matched 3/4; phone-b matched 3/4",
+    )
+
+
+def test_mapping_uncertainty_pushes_borderline_delta_over_gate() -> None:
+    """The acceptance and target gates include both endpoint uncertainties."""
+    result = compare_flash_onsets(
+        onsets_by_node={"phone-a": [1_000_000_000], "phone-b": [1_030_000_000]},
+        offsets_by_node={"phone-a": 0, "phone-b": 0},
+        uncertainties_by_node={"phone-a": 2_000_000, "phone-b": 2_000_000},
+    )
+
+    assert result.flashes[0].delta_ns == 30_000_000
+    assert result.flashes[0].combined_uncertainty_ns == 4_000_000
+    assert result.flashes[0].adjusted_delta_ns == 34_000_000
+    assert result.max_adjusted_delta_ns == 34_000_000
+    assert not result.passed
+    assert not result.target_met
+    assert result.failure_reasons == (
+        "timing plus uncertainty 34.00 ms exceeds 33.00 ms gate",
+    )
+
+
+def test_exposure_timing_uncertainty_is_included_in_target_arithmetic() -> None:
+    """Sub-frame point agreement does not imply sub-frame precision."""
+    result = compare_flash_onsets(
+        onsets_by_node={"phone-a": [1_000_000_000], "phone-b": [1_000_000_000]},
+        offsets_by_node={"phone-a": 0, "phone-b": 0},
+        onset_uncertainties_by_node={
+            "phone-a": [16_000_000],
+            "phone-b": [16_000_000],
+        },
+    )
+
+    assert result.max_delta_ns == 0
+    assert result.max_adjusted_delta_ns == 32_000_000
+    assert result.passed
     assert not result.target_met

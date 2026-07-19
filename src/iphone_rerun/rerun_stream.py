@@ -13,8 +13,8 @@ import rerun as rr
 from rerun.recording_stream import BinaryStream
 
 from iphone_rerun.arkit_logging import ArkitNodeLogger
-from iphone_rerun.blueprint import make_composed_blueprint
-from iphone_rerun.camera_geometry import BlueprintLayout, NodeMode
+from iphone_rerun.blueprint import BlueprintSender
+from iphone_rerun.camera_geometry import NodeMode
 from iphone_rerun.clock_map import (
     ClockRegistry,
     ClockSync,
@@ -99,54 +99,6 @@ class BinarySink(Protocol):
 
     def read(self) -> bytes | None:
         """Read currently buffered bytes when available."""
-
-
-@dataclass(slots=True)
-class BlueprintSender:
-    """Deduplicate and replay the current composed viewer layout."""
-
-    recording: RecordingSink
-    """Recording receiving viewer blueprints."""
-    layouts_by_node: dict[str, BlueprintLayout] = field(default_factory=dict)
-    """Latest layout sent for each node."""
-    _sent_key: frozenset[BlueprintLayout] | None = None
-    """Membership, mode, and depth set represented by the last blueprint."""
-
-    def reset(self, recording: RecordingSink) -> None:
-        """Reset layout state and switch the recording sink."""
-        self.recording = recording
-        self.layouts_by_node.clear()
-        self._sent_key = None
-
-    def send(
-        self,
-        node_id: str,
-        camera: CameraMode | str,
-        *,
-        has_depth: bool | None = None,
-        force: bool = False,
-    ) -> None:
-        """Send one changed layout, preserving same-mode depth when omitted."""
-        existing: BlueprintLayout | None = self.layouts_by_node.get(node_id)
-        resolved_depth: bool = (
-            existing.has_depth
-            if has_depth is None and existing is not None and existing.camera == camera
-            else bool(has_depth)
-        )
-        layout: BlueprintLayout = BlueprintLayout(node_id=node_id, camera=camera, has_depth=resolved_depth)
-        if not force and self.layouts_by_node.get(node_id) == layout:
-            return
-        self.layouts_by_node[node_id] = layout
-        current_key: frozenset[BlueprintLayout] = frozenset(self.layouts_by_node.values())
-        if force or self._sent_key != current_key:
-            self.recording.send_blueprint(make_composed_blueprint(list(current_key)))
-            self._sent_key = current_key
-
-    def replay(self) -> None:
-        """Resend the current composed layout once for a late-joining viewer."""
-        if self.layouts_by_node:
-            self.recording.send_blueprint(make_composed_blueprint(list(self.layouts_by_node.values())))
-            self._sent_key = frozenset(self.layouts_by_node.values())
 
 
 @dataclass(slots=True)
@@ -371,7 +323,7 @@ class VideoLogger:
         with self._lock:
             self._set_time(sample)
             depth: DepthMapSnapshot = self._dual.remember_depth(sample)
-            self._blueprints.send(sample.node_id, CameraMode.DUAL, has_depth=True)
+            self._blueprints.observe_depth(sample.node_id, CameraMode.DUAL)
             self._dual.ensure_lowres_pinhole(sample.node_id, sample.session_id, sample.stream_epoch, depth)
             self._log_depth_image(sample, dual_depth_entity(sample.node_id))
 
@@ -457,7 +409,7 @@ class VideoLogger:
                 if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
                     self._arkit.clear_replay(sample.node_id)
         self._mode_by_node[sample.node_id] = NodeMode(sample.session_id, sample.stream_epoch, camera)
-        self._blueprints.send(sample.node_id, camera)
+        self._blueprints.observe_camera(sample.node_id, camera)
 
     def replay_static_state(self) -> None:
         """Re-log complete current state for every node and mode."""

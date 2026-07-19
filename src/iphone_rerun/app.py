@@ -47,11 +47,7 @@ from iphone_rerun.streams import (
     CameraMode,
     POSE_MOTION,
 )
-from iphone_rerun.status import (
-    CoordinatorStatus,
-    NodeStatus,
-    StreamStatus,
-)
+from iphone_rerun.status import CoordinatorStatus, NodeStatus
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
 STATUS_SCHEMA_VERSION: Final[int] = 8
@@ -211,58 +207,14 @@ def build_status(
         else 0.0
     )
     receive_max: float = max(receive_to_viewer_ms, default=0.0)
-    nodes: dict[str, NodeStatus] = {}
-    for node_id, node_health in health.nodes.items():
-        streams: dict[str, StreamStatus] = {
-            stream_id: StreamStatus(
-                stream_epoch=stream_health.stream_epoch,
-                last_sequence=stream_health.last_sequence,
-                sample_count=stream_health.sample_count,
-                approx_rate_hz=stream_health.approx_rate_hz,
-                observed_drops=stream_health.observed_drops,
-                last_frame_age_seconds=(
-                    None
-                    if stream_health.last_sample_monotonic is None
-                    else max(0.0, now - stream_health.last_sample_monotonic)
-                ),
-                local_drops=stream_health.local_drops,
-                queue_depth=stream_health.queue_depth,
-                reported_rate_hz=stream_health.reported_rate_hz,
-            )
-            for stream_id, stream_health in node_health.streams.items()
-        }
-        nodes[node_id] = NodeStatus(
-            state=node_health.state,
-            model=node_health.model,
-            camera=str(node_health.camera),
-            stream_epoch=node_health.stream_epoch,
-            last_sequence=node_health.last_sequence,
-            sample_count=node_health.sample_count,
-            keyframe_count=node_health.keyframe_count,
-            last_frame_age_seconds=node_health.last_frame_age_seconds(now),
-            approx_rate_hz=node_health.approx_rate_hz,
-            local_drops=node_health.local_drops,
-            observed_drops=node_health.observed_drops,
-            capture_to_send_ms_mean=node_health.capture_to_send_ms_mean,
-            capture_to_send_ms_max=node_health.capture_to_send_ms_max,
+    nodes: dict[str, NodeStatus] = {
+        node_id: node_health.to_status(
+            now,
             receive_to_viewer_ms_mean=receive_mean,
             receive_to_viewer_ms_max=receive_max,
-            last_error=node_health.last_error,
-            streams=streams,
-            capabilities=dict(node_health.capabilities),
-            applied_configuration=dict(node_health.applied_configuration),
-            thermal_state=node_health.thermal_state,
-            battery_level=node_health.battery_level,
-            recording=node_health.recording,
-            sync=node_health.sync,
-            association_matches=node_health.association_matches,
-            association_video_orphans=node_health.association_video_orphans,
-            association_pose_orphans=node_health.association_pose_orphans,
-            association_video_evictions=node_health.association_video_evictions,
-            association_pose_evictions=node_health.association_pose_evictions,
-            logging_dropped_events=node_health.logging_dropped_events,
-            calibrations=dict(node_health.calibrations),
         )
+        for node_id, node_health in health.nodes.items()
+    }
     return CoordinatorStatus(
         schema_version=STATUS_SCHEMA_VERSION,
         state=health.state,

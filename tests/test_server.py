@@ -12,7 +12,12 @@ import grpc
 import pytest
 
 from iphone_rerun.association import FrameAssociator
-from iphone_rerun.node_health import CalibrationLedger, NodeHealth, StreamHealth
+from iphone_rerun.node_health import (
+    CalibrationLedger,
+    CoordinatorHealth,
+    NodeHealth,
+    StreamHealth,
+)
 from iphone_rerun.observations import ObservedIdentity, read_live_observations
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.samples import (
@@ -35,7 +40,7 @@ from iphone_rerun.streams import (
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
-from iphone_rerun.status import AppliedStreamStatus
+from iphone_rerun.status import AppliedStreamStatus, CaptureStatus
 from iphone_rerun.v1 import (
     calibration_pb2,
     capability_pb2,
@@ -55,6 +60,37 @@ from support import (
     sample_identity,
     video_sample,
 )
+
+
+def test_health_snapshot_never_reports_idle_with_an_active_capture() -> None:
+    """Aggregate state and capture status come from one atomic snapshot."""
+    coordinator: CoordinatorServer = CoordinatorServer()
+    coordinator._ever_registered_node = True
+    finished: threading.Event = threading.Event()
+
+    def toggle_capture() -> None:
+        for index in range(20_000):
+            with coordinator._health_lock:
+                coordinator._capture = CaptureStatus(
+                    active=index % 2 == 0,
+                    started_at=1.0 if index % 2 == 0 else None,
+                    capture_id="capture",
+                )
+            if index % 100 == 0:
+                time.sleep(0)
+        finished.set()
+
+    writer: threading.Thread = threading.Thread(target=toggle_capture)
+    writer.start()
+    impossible_snapshots: list[bool] = []
+    while not finished.is_set():
+        snapshot: CoordinatorHealth = coordinator.health
+        impossible_snapshots.append(
+            snapshot.state == "idle" and snapshot.capture.active
+        )
+    writer.join(timeout=1.0)
+
+    assert not any(impossible_snapshots)
 
 
 @pytest.mark.anyio

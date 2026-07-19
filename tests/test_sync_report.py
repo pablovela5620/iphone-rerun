@@ -4,13 +4,13 @@ import json
 from pathlib import Path
 
 from iphone_rerun.status import SyncStatus
-from iphone_rerun.sync_report import build_sync_report, write_sync_report
+from iphone_rerun.sync_report import SyncHistoryEntry, build_sync_report, write_sync_report
 
 
-def test_sync_report_contains_deltas_and_flags_threshold_violations(
+def test_sync_report_flags_per_node_quality_and_contains_mapping_history(
     tmp_path: Path,
 ) -> None:
-    """Large uncertainty and cross-node offset delta remain explicit."""
+    """Uncertainty and staleness gate nodes without comparing boot epochs."""
     report = build_sync_report(
         capture_id="capture-1",
         session_id="session-1",
@@ -32,6 +32,18 @@ def test_sync_report_contains_deltas_and_flags_threshold_violations(
             ),
         },
         samples_by_node={"phone-a": 8, "phone-b": 4},
+        estimate_age_seconds_by_node={"phone-a": 1.0, "phone-b": 151.0},
+        history_by_node={
+            "phone-a": [
+                SyncHistoryEntry(
+                    coordinator_ns=100,
+                    offset_ns=0,
+                    uncertainty_ns=1_000,
+                    drift_ppm=0.1,
+                )
+            ],
+            "phone-b": [],
+        },
     )
     path: Path = tmp_path / "accepted" / "recording" / "sync_report.json"
     write_sync_report(path, report)
@@ -40,5 +52,15 @@ def test_sync_report_contains_deltas_and_flags_threshold_violations(
     assert payload["threshold_ns"] == 33_000_000
     assert payload["target_ns"] == 10_000_000
     assert payload["nodes"]["phone-a"]["samples"] == 8
-    assert payload["cross_node_delta_ns"] == {"phone-a|phone-b": 40_000_000}
-    assert payload["flagged"] == ["phone-b", "phone-a|phone-b"]
+    assert payload["nodes"]["phone-a"]["history"] == [
+        {
+            "coordinator_ns": 100,
+            "offset_ns": 0,
+            "uncertainty_ns": 1_000,
+            "drift_ppm": 0.1,
+        }
+    ]
+    assert payload["nodes"]["phone-a"]["stale"] is False
+    assert payload["nodes"]["phone-b"]["stale"] is True
+    assert "cross_node_delta_ns" not in payload
+    assert payload["flagged"] == ["phone-b"]

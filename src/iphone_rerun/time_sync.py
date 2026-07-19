@@ -12,12 +12,25 @@ conversion participates in sample placement.
 """
 
 from dataclasses import dataclass, field
+from typing import Final
+
+
+TIME_SYNC_MAX_SAMPLE_AGE: Final[int] = 150_000_000_000
+"""Maximum fresh-sample age in coordinator monotonic nanoseconds."""
+TIME_SYNC_ASSUMED_DRIFT_PPM: Final[float] = 50.0
+"""Uncertainty growth bound used when every retained sample is stale."""
+TIME_SYNC_STEP_NS: Final[int] = 5_000_000
+"""Offset discontinuity requiring two-sample sleep/wake confirmation."""
+TIME_SYNC_WINDOW_SIZE: Final[int] = 64
+"""Default bounded estimator and pending-ping capacity."""
 
 
 @dataclass(frozen=True, slots=True)
 class TimeSyncEstimate:
     """Latest bounded-window clock mapping for one node."""
 
+    anchor_coordinator_ns: int
+    """Coordinator midpoint at which ``offset_ns`` was measured."""
     offset_ns: int
     """Nanoseconds added to node source time to obtain coordinator time."""
     uncertainty_ns: int
@@ -52,10 +65,14 @@ class _TimeSyncSample:
 class TimeSyncEngine:
     """Retain a bounded sample window and derive one clock estimate."""
 
-    window_size: int = 64
+    window_size: int = TIME_SYNC_WINDOW_SIZE
     """Maximum number of four-timestamp samples retained."""
     _samples: list[_TimeSyncSample] = field(default_factory=list)
     """Oldest-to-newest valid samples in the current window."""
+    _step_candidate: _TimeSyncSample | None = None
+    """First consecutive sample beyond the published offset step bound."""
+    _step_reference_offset_ns: int = 0
+    """Published offset against which the step candidate is confirmed."""
 
     def __post_init__(self) -> None:
         """Validate the configured window bound."""
@@ -104,23 +121,61 @@ class TimeSyncEngine:
             rtt_ns=rtt_ns,
             refresh_id=refresh_id,
         )
+        if self._step_candidate is not None:
+            if (
+                abs(sample.offset_ns - self._step_reference_offset_ns)
+                > TIME_SYNC_STEP_NS
+            ):
+                self._samples = [self._step_candidate, sample]
+                self._step_candidate = None
+                return self.estimate(
+                    coordinator_now_ns=sample.coordinator_midpoint_ns
+                )
+            self._step_candidate = None
+        if self._samples:
+            published: TimeSyncEstimate = self.estimate(
+                coordinator_now_ns=sample.coordinator_midpoint_ns
+            )
+            if abs(sample.offset_ns - published.offset_ns) > TIME_SYNC_STEP_NS:
+                self._step_candidate = sample
+                self._step_reference_offset_ns = published.offset_ns
         self._samples.append(sample)
         if len(self._samples) > self.window_size:
             del self._samples[: len(self._samples) - self.window_size]
-        return self.estimate()
+        return self.estimate(coordinator_now_ns=sample.coordinator_midpoint_ns)
 
-    def estimate(self) -> TimeSyncEstimate:
+    def estimate(self, coordinator_now_ns: int | None = None) -> TimeSyncEstimate:
         """Return the current estimate.
+
+        Args:
+            coordinator_now_ns: Coordinator monotonic time used for freshness.
+                The newest retained midpoint is used when omitted.
 
         Raises:
             RuntimeError: If no valid probe has been observed.
         """
         if not self._samples:
             raise RuntimeError("time synchronization has no samples")
-        winning: _TimeSyncSample = min(self._samples, key=lambda sample: sample.rtt_ns)
+        now_ns: int = (
+            self._samples[-1].coordinator_midpoint_ns
+            if coordinator_now_ns is None
+            else coordinator_now_ns
+        )
+        fresh_samples: list[_TimeSyncSample] = [
+            sample
+            for sample in self._samples
+            if now_ns - sample.coordinator_midpoint_ns <= TIME_SYNC_MAX_SAMPLE_AGE
+        ]
+        candidates: list[_TimeSyncSample] = fresh_samples or self._samples
+        winning: _TimeSyncSample = min(candidates, key=lambda sample: sample.rtt_ns)
+        uncertainty_ns: int = winning.rtt_ns // 2
+        if not fresh_samples:
+            age_ns: int = max(0, now_ns - winning.coordinator_midpoint_ns)
+            uncertainty_ns += round(age_ns * TIME_SYNC_ASSUMED_DRIFT_PPM / 1_000_000.0)
         return TimeSyncEstimate(
+            anchor_coordinator_ns=winning.coordinator_midpoint_ns,
             offset_ns=winning.offset_ns,
-            uncertainty_ns=winning.rtt_ns // 2,
+            uncertainty_ns=uncertainty_ns,
             drift_ppm=self._drift_ppm(),
             rtt_min_ms=winning.rtt_ns / 1_000_000.0,
             rtt_ns=winning.rtt_ns,

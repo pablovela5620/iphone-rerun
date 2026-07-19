@@ -20,3 +20,30 @@ def test_clock_registry_stores_replaces_and_clears_sync() -> None:
 
     registry.clear()
     assert registry.sync("other") is None
+
+
+def test_clock_sync_applies_drift_over_thirty_minutes() -> None:
+    """Affine projection keeps a 20 ppm clock aligned over a long capture."""
+    registry: ClockRegistry = ClockRegistry()
+    anchor_coordinator_ns: int = 1_000_000_000
+    offset_ns: int = 5_000_000
+    registry.set_sync(
+        "phone",
+        anchor_coordinator_ns=anchor_coordinator_ns,
+        offset_ns=offset_ns,
+        uncertainty_ns=100,
+        drift_ppm=20.0,
+    )
+    mapping: ClockSync | None = registry.sync("phone")
+    assert mapping is not None
+    node_at_anchor_ns: int = anchor_coordinator_ns - offset_ns
+    future_node_ns: int = node_at_anchor_ns + 30 * 60 * 1_000_000_000
+    expected_coordinator_ns: int = (
+        anchor_coordinator_ns + 30 * 60 * 1_000_000_000 + 36_000_000
+    )
+
+    error_ns: int = abs(
+        mapping.coordinator_time_ns(future_node_ns) - expected_coordinator_ns
+    )
+
+    assert error_ns < 1_000_000

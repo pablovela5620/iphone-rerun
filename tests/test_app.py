@@ -150,6 +150,31 @@ def test_node_table_renders_connected_and_disconnected_schema_eight_nodes() -> N
     assert "arrival" in table
 
 
+def test_status_markdown_reuses_a_materialized_health_snapshot() -> None:
+    """UI refresh can render status and nodes from one server snapshot."""
+    health: CoordinatorHealth = CoordinatorHealth(
+        state="idle",
+        session_id="session-1",
+        capture=CaptureStatus(active=False, started_at=None, capture_id="capture-1"),
+        nodes={},
+    )
+
+    class SnapshotServer:
+        auto_start: bool = False
+
+        @property
+        def health(self) -> CoordinatorHealth:
+            raise AssertionError("health snapshot was materialized twice")
+
+    runtime: CoordinatorRuntime = make_runtime(server=SnapshotServer())
+
+    markdown: str = runtime.status_markdown(health)
+
+    assert "idle" in markdown
+    assert "session-1" in markdown
+    assert "capture-1" in markdown
+
+
 def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
     """The UI exposes only session capture controls beside the persistent roster."""
     health: CoordinatorHealth = CoordinatorHealth(
@@ -172,7 +197,7 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
         def __init__(self) -> None:
             """Skip coordinator resources for static UI inspection."""
 
-        def status_markdown(self) -> str:
+        def status_markdown(self, health: CoordinatorHealth | None = None) -> str:
             return "coordinator status"
 
         def start_capture(self) -> str:

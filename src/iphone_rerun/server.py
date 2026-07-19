@@ -28,6 +28,7 @@ from iphone_rerun.node_health import (
     CalibrationAdmission,
     CalibrationLedger,
     CoordinatorHealth,
+    CoordinatorHealthState,
     HealthState,
     NodeHealth,
     StreamHealth,
@@ -65,9 +66,18 @@ from iphone_rerun.status import (
 from iphone_rerun.streams import (
     CameraMode,
 )
-from iphone_rerun.sync_report import SyncReport, build_sync_report, write_sync_report
+from iphone_rerun.sync_report import (
+    SyncHistoryEntry,
+    SyncReport,
+    build_sync_report,
+    write_sync_report,
+)
 from iphone_rerun.transfer_server import TransferServicer
-from iphone_rerun.time_sync import TimeSyncEngine, TimeSyncEstimate
+from iphone_rerun.time_sync import (
+    TIME_SYNC_WINDOW_SIZE,
+    TimeSyncEngine,
+    TimeSyncEstimate,
+)
 from iphone_rerun.v1 import (
     capability_pb2,
     calibration_pb2,
@@ -93,6 +103,8 @@ THERMAL_STATE_NAMES: Final[dict[int, ThermalStatus]] = {
 TIME_SYNC_BURST_COUNT: Final[int] = 8
 TIME_SYNC_BURST_INTERVAL_SECONDS: Final[float] = 0.1
 TIME_SYNC_REFRESH_SECONDS: Final[float] = 30.0
+PENDING_TIME_PING_CAP: Final[int] = TIME_SYNC_WINDOW_SIZE
+SYNC_HISTORY_CAPACITY: Final[int] = 512
 
 
 @dataclass(slots=True)
@@ -113,12 +125,50 @@ class NodeConnection:
     """Latest validated handshake metadata for this node."""
     generation: int = 0
     """Process-monotonic Control generation used by data fencing."""
-    time_sync: TimeSyncEngine = field(default_factory=TimeSyncEngine)
-    """Bounded pure-logic time synchronization engine."""
     pending_time_pings: dict[str, tuple[int, int]] = field(default_factory=dict)
     """Probe identifiers mapped to refresh id and coordinator send time."""
     sync_task: asyncio.Task[None] | None = None
     """Burst and periodic ping producer owned by this connection."""
+
+
+@dataclass(frozen=True, slots=True)
+class NodeStats:
+    """Connection-generation rolling state for one registered node."""
+
+    sample_times: deque[float] = field(
+        default_factory=lambda: deque(maxlen=ROLLING_SAMPLE_COUNT)
+    )
+    """Recent accepted video receive times used for aggregate rate."""
+    stream_sample_times: dict[str, deque[float]] = field(default_factory=dict)
+    """Recent accepted receive times keyed by logical stream identifier."""
+    capture_to_send_ms: deque[float] = field(
+        default_factory=lambda: deque(maxlen=ROLLING_SAMPLE_COUNT)
+    )
+    """Recent video capture-to-send latencies in milliseconds."""
+    time_sync: TimeSyncEngine = field(default_factory=TimeSyncEngine)
+    """Bounded pure-logic time synchronization engine."""
+    sync_refresh_id: int = 0
+    """Latest periodic time-sync refresh identifier."""
+    sync_samples: int = 0
+    """Probe samples retained by the current estimator."""
+    last_sync_coordinator_ns: int | None = None
+    """Coordinator monotonic publication time of the latest estimate."""
+    streaming_since_monotonic: float | None = None
+    """Receive-clock time at which streaming began without a sample."""
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureSyncStats:
+    """Report-only synchronization state retained across reconnects."""
+
+    samples: int = 0
+    """Probe samples retained by the latest estimator publication."""
+    last_estimate_coordinator_ns: int | None = None
+    """Coordinator monotonic receive time of the latest publication."""
+    history: deque[SyncHistoryEntry] = field(
+        default_factory=lambda: deque(maxlen=SYNC_HISTORY_CAPACITY)
+    )
+    """Affine mappings published while the current capture is active."""
 
 
 class IdentitySample(Protocol):
@@ -213,16 +263,16 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             started_at=None,
             capture_id="",
         )
+        self._start_capture_future: asyncio.Task[str] | None = None
+        """Single capture preparation shared by concurrent START callers."""
+        self._inactive_stop_command_id: str = ""
+        """Idempotent STOP replayed while the desired capture state is inactive."""
         self._capture_recording_ids: set[str] = set()
         self._capture_node_ids: set[str] = set()
-        self._sample_times_by_node: dict[str, deque[float]] = {}
-        self._stream_sample_times: dict[tuple[str, str], deque[float]] = {}
-        self._capture_to_send_ms_by_node: dict[str, deque[float]] = {}
-        self._capture_to_send_ms_sum_by_node: dict[str, float] = {}
-        self._sync_samples_by_node: dict[str, int] = {}
-        self._sync_refresh_by_node: dict[str, int] = {}
+        self._capture_sync_by_node: dict[str, CaptureSyncStats] = {}
+        self._stats_by_node: dict[str, NodeStats] = {}
+        self._ever_registered_node: bool = False
         self._stale_session_logged: bool = False
-        self._streaming_since_monotonic_by_node: dict[str, float] = {}
 
     @property
     def port(self) -> int:
@@ -239,6 +289,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     def health(self) -> CoordinatorHealth:
         """Return detached per-node snapshots and coordinator derivation."""
         nodes: dict[str, NodeHealth] = {}
+        streaming_since_by_node: dict[str, float | None] = {}
         with self._health_lock:
             for node_id, health in self._health_by_node.items():
                 snapshot: NodeHealth = replace(health)
@@ -253,20 +304,32 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 )
                 snapshot.applied_configuration = dict(health.applied_configuration)
                 nodes[node_id] = snapshot
+                stats: NodeStats | None = self._stats_by_node.get(node_id)
+                streaming_since_by_node[node_id] = (
+                    None if stats is None else stats.streaming_since_monotonic
+                )
+            capture: CaptureStatus = self._capture
+            ever_registered_node: bool = self._ever_registered_node
         now: float = time.monotonic()
         for node_id, snapshot in nodes.items():
             if snapshot.state != "streaming":
                 continue
             advancement_time: float | None = snapshot.last_sample_monotonic
             if advancement_time is None:
-                advancement_time = self._streaming_since_monotonic_by_node.get(node_id)
+                advancement_time = streaming_since_by_node.get(node_id)
             if advancement_time is not None and now - advancement_time > STALL_SECONDS:
                 snapshot.state = "stalled"
-        aggregate_state = "waiting" if not nodes else "capturing" if self._capture.active else "idle"
+        aggregate_state: CoordinatorHealthState = (
+            "waiting"
+            if not ever_registered_node
+            else "capturing"
+            if capture.active
+            else "idle"
+        )
         return CoordinatorHealth(
             state=aggregate_state,
             session_id=self.session_id,
-            capture=self._capture,
+            capture=capture,
             nodes=nodes,
         )
 
@@ -317,6 +380,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
 
     def _write_sync_report(self, capture: CaptureStatus) -> None:
         """Write one capture report beside every known accepted recording."""
+        now_ns: int = time.monotonic_ns()
         with self._health_lock:
             sync_by_node: dict[str, SyncStatus] = {
                 node_id: health.sync
@@ -329,13 +393,28 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 for health in self._health_by_node.values()
                 if health.recording.active and health.recording.recording_id
             )
-            samples_by_node: dict[str, int] = dict(self._sync_samples_by_node)
+            samples_by_node: dict[str, int] = {
+                node_id: stats.samples
+                for node_id, stats in self._capture_sync_by_node.items()
+            }
+            estimate_age_seconds_by_node: dict[str, float] = {
+                node_id: max(0, now_ns - stats.last_estimate_coordinator_ns)
+                / 1_000_000_000.0
+                for node_id, stats in self._capture_sync_by_node.items()
+                if stats.last_estimate_coordinator_ns is not None
+            }
+            history_by_node: dict[str, list[SyncHistoryEntry]] = {
+                node_id: list(stats.history)
+                for node_id, stats in self._capture_sync_by_node.items()
+            }
         report: SyncReport = build_sync_report(
             capture_id=capture.capture_id,
             session_id=self.session_id,
             written_at=time.time(),
             sync_by_node=sync_by_node,
             samples_by_node=samples_by_node,
+            estimate_age_seconds_by_node=estimate_age_seconds_by_node,
+            history_by_node=history_by_node,
         )
         for recording_id in recording_ids:
             write_sync_report(
@@ -363,8 +442,14 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
 
     async def stop(self) -> None:
         """Stop accepting RPCs and disconnect active streams."""
-        if self._capture.active:
-            self._write_sync_report(self._capture)
+        with self._health_lock:
+            active_capture: CaptureStatus | None = (
+                self._capture if self._capture.active else None
+            )
+        if active_capture is not None:
+            await asyncio.get_running_loop().run_in_executor(
+                None, self._write_sync_report, active_capture
+            )
         server: grpc.aio.Server | None = self._server
         self._server = None
         self._bound_port = None
@@ -383,48 +468,90 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         Raises:
             RuntimeError: If no node has a live Control stream.
         """
-        connections: list[NodeConnection] = list(self._connections.values())
-        if not connections:
-            raise RuntimeError("no node is connected")
-        if self._capture.active:
-            for connection in connections:
-                self._enqueue_command(
-                    control_pb2.COMMAND_TYPE_START,
-                    connection,
-                    command_id=self._capture.capture_id,
+        in_flight: asyncio.Task[str] | None = self._start_capture_future
+        if in_flight is None:
+            in_flight = asyncio.create_task(self._start_capture_once())
+            self._start_capture_future = in_flight
+        try:
+            return await asyncio.shield(in_flight)
+        finally:
+            if in_flight.done() and self._start_capture_future is in_flight:
+                self._start_capture_future = None
+
+    async def _start_capture_once(self) -> str:
+        """Prepare and commit one capture for all coalesced START callers."""
+        while True:
+            connections: list[NodeConnection] = list(self._connections.values())
+            if not connections:
+                raise RuntimeError("no node is connected")
+            with self._health_lock:
+                active_capture: CaptureStatus | None = (
+                    self._capture if self._capture.active else None
                 )
-            return self._capture.capture_id
-        cameras: list[CameraMode | str] = [
-            camera
-            for connection in connections
-            if (camera := self.camera_for(connection.hello.node_id)) != ""
-        ]
-        prepared: bool = await asyncio.get_running_loop().run_in_executor(
-            None,
-            self._on_capture_start,
-            cameras,
-        )
-        if not prepared:
-            raise RuntimeError("capture preparation failed; retry START")
-        if any(
-            self._connections.get(connection.hello.node_id) is not connection
-            for connection in connections
-        ):
-            raise RuntimeError("connection changed while preparing START; retry")
+            if active_capture is not None:
+                for connection in connections:
+                    self._enqueue_command(
+                        control_pb2.COMMAND_TYPE_START,
+                        connection,
+                        command_id=active_capture.capture_id,
+                    )
+                return active_capture.capture_id
+            cameras: list[CameraMode | str] = [
+                camera
+                for connection in connections
+                if (camera := self.camera_for(connection.hello.node_id)) != ""
+            ]
+            prepared: bool = await asyncio.get_running_loop().run_in_executor(
+                None,
+                self._on_capture_start,
+                cameras,
+            )
+            if not prepared:
+                raise RuntimeError("capture preparation failed; retry START")
+            with self._health_lock:
+                capture_after_prepare: CaptureStatus = self._capture
+            if capture_after_prepare.active:
+                return capture_after_prepare.capture_id
+            if any(
+                self._connections.get(connection.hello.node_id) is not connection
+                for connection in connections
+            ):
+                raise RuntimeError("connection changed while preparing START; retry")
+            if set(self._connections) != {
+                connection.hello.node_id for connection in connections
+            }:
+                continue
+            break
         capture_id: str = uuid4().hex
-        self._capture = CaptureStatus(
-            active=True,
-            started_at=time.time(),
-            capture_id=capture_id,
-        )
         with self._health_lock:
-            self._capture_node_ids = set(self._connections)
+            if self._capture.active:
+                return self._capture.capture_id
+            self._capture = CaptureStatus(
+                active=True,
+                started_at=time.time(),
+                capture_id=capture_id,
+            )
+            self._capture_node_ids = {
+                connection.hello.node_id for connection in connections
+            }
             self._capture_recording_ids = {
                 health.recording.recording_id
                 for health in self._health_by_node.values()
                 if health.recording.active and health.recording.recording_id
             }
-        for connection in list(self._connections.values()):
+            capture_sync_by_node: dict[str, CaptureSyncStats] = {}
+            for node_id in self._capture_node_ids:
+                node_stats: NodeStats | None = self._stats_by_node.get(node_id)
+                capture_sync_by_node[node_id] = CaptureSyncStats(
+                    samples=0 if node_stats is None else node_stats.sync_samples,
+                    last_estimate_coordinator_ns=(
+                        None
+                        if node_stats is None
+                        else node_stats.last_sync_coordinator_ns
+                    ),
+                )
+            self._capture_sync_by_node = capture_sync_by_node
+        for connection in connections:
             self._enqueue_command(
                 control_pb2.COMMAND_TYPE_START,
                 connection,
@@ -441,22 +568,26 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         Raises:
             RuntimeError: If no node has a live Control stream.
         """
-        if not self._capture.active:
-            raise RuntimeError("capture is not active")
-        stopped_capture: CaptureStatus = self._capture
         command_id: str = uuid4().hex
+        with self._health_lock:
+            if not self._capture.active:
+                raise RuntimeError("capture is not active")
+            stopped_capture: CaptureStatus = self._capture
+            self._inactive_stop_command_id = command_id
+            self._capture = CaptureStatus(
+                active=False,
+                started_at=None,
+                capture_id=stopped_capture.capture_id,
+            )
         for connection in list(self._connections.values()):
             self._enqueue_command(
                 control_pb2.COMMAND_TYPE_STOP,
                 connection,
                 command_id=command_id,
             )
-        self._capture = CaptureStatus(
-            active=False,
-            started_at=None,
-            capture_id=stopped_capture.capture_id,
+        await asyncio.get_running_loop().run_in_executor(
+            None, self._write_sync_report, stopped_capture
         )
-        self._write_sync_report(stopped_capture)
         return command_id
 
     async def request_configuration(self, streams: dict[str, bool]) -> str:
@@ -508,9 +639,20 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             connection = self._connections.get(node_id)
         if connection is None:
             raise RuntimeError("no node is connected")
-        refresh_id: int = self._sync_refresh_by_node.get(connection.hello.node_id, 0) + 1
-        self._sync_refresh_by_node[connection.hello.node_id] = refresh_id
+        refresh_id: int = self._next_refresh_id(connection.hello.node_id)
         return self._enqueue_time_ping(connection, refresh_id)
+
+    def _next_refresh_id(self, node_id: str) -> int:
+        """Advance and return one registered node's time-sync refresh id."""
+        with self._health_lock:
+            stats: NodeStats | None = self._stats_by_node.get(node_id)
+            if stats is None:
+                raise RuntimeError(f"node {node_id!r} has no registered statistics")
+            refresh_id: int = stats.sync_refresh_id + 1
+            self._stats_by_node[node_id] = replace(
+                stats, sync_refresh_id=refresh_id
+            )
+        return refresh_id
 
     @staticmethod
     def _enqueue_command(
@@ -528,6 +670,42 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         connection.pending_commands.add(resolved_command_id)
         connection.queue.put_nowait(control_pb2.CoordinatorMessage(command=command))
         return resolved_command_id
+
+    def _register_node(self, connection: NodeConnection) -> str:
+        """Register one Control generation and reset its rolling state."""
+        hello: control_pb2.NodeHello = connection.hello
+        node_id: str = hello.node_id
+        self._connections[node_id] = connection
+        self.clock_registry.clear_node(node_id)
+        self._admission.reset_node_timestamps(node_id)
+        camera: CameraMode | str = camera_mode_from_wire(hello.camera)
+        with self._health_lock:
+            calibrations: CalibrationLedger = CalibrationLedger(
+                session_id=self.session_id
+            )
+            calibrations.reset(node_id, self.session_id)
+            self._calibrations_by_node[node_id] = calibrations
+            self._health_by_node[node_id] = NodeHealth(
+                state="connected",
+                session_id=self.session_id,
+                node_id=node_id,
+                model=hello.model,
+                camera=camera,
+                capabilities=capabilities_from_proto(hello.capabilities.streams),
+                recording=recording_from_proto(hello.recording),
+            )
+            self._stats_by_node[node_id] = NodeStats()
+            self._ever_registered_node = True
+            if (
+                self._capture.active
+                and hello.recording.active
+                and hello.recording.recording_id
+            ):
+                self._capture_recording_ids.add(hello.recording.recording_id)
+            if self._capture.active:
+                self._capture_node_ids.add(node_id)
+                self._capture_sync_by_node[node_id] = CaptureSyncStats()
+        return node_id
 
     async def Control(
         self,
@@ -561,35 +739,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             hello=hello,
             generation=self._control_generation,
         )
-        self._connections[node_id] = connection
-        self.clock_registry.clear_node(node_id)
-        self._admission.reset_node_timestamps(node_id)
-        camera: CameraMode | str = camera_mode_from_wire(hello.camera)
-        with self._health_lock:
-            calibrations: CalibrationLedger = CalibrationLedger(session_id=self.session_id)
-            calibrations.reset(node_id, self.session_id)
-            self._calibrations_by_node[node_id] = calibrations
-            self._health_by_node[node_id] = NodeHealth(
-                state="connected",
-                session_id=self.session_id,
-                node_id=node_id,
-                model=hello.model,
-                camera=camera,
-                capabilities=capabilities_from_proto(hello.capabilities.streams),
-                recording=recording_from_proto(hello.recording),
-            )
-            if (
-                self._capture.active
-                and hello.recording.active
-                and hello.recording.recording_id
-            ):
-                self._capture_recording_ids.add(hello.recording.recording_id)
-            if self._capture.active:
-                self._capture_node_ids.add(node_id)
-        self._sample_times_by_node[node_id] = deque(maxlen=ROLLING_SAMPLE_COUNT)
-        self._capture_to_send_ms_by_node[node_id] = deque(maxlen=ROLLING_SAMPLE_COUNT)
-        self._capture_to_send_ms_sum_by_node[node_id] = 0.0
-        self._streaming_since_monotonic_by_node.pop(node_id, None)
+        self._register_node(connection)
 
         consumer_task: asyncio.Task[None] = asyncio.create_task(
             self._consume_control(
@@ -614,11 +764,20 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                         connection,
                         command_id=self._capture.capture_id,
                     )
-            elif self.auto_start:
-                try:
-                    await self.start_capture()
-                except RuntimeError:
-                    return
+            else:
+                if hello.recording.active:
+                    if not self._inactive_stop_command_id:
+                        self._inactive_stop_command_id = uuid4().hex
+                    self._enqueue_command(
+                        control_pb2.COMMAND_TYPE_STOP,
+                        connection,
+                        command_id=self._inactive_stop_command_id,
+                    )
+                if self.auto_start:
+                    try:
+                        await self.start_capture()
+                    except RuntimeError:
+                        return
             connection.sync_task = asyncio.create_task(
                 self._run_time_sync(node_id, connection)
             )
@@ -649,10 +808,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 self._connections.pop(node_id, None)
                 recording_id: str = hello.recording.recording_id
                 with self._health_lock:
+                    self._stats_by_node.pop(node_id, None)
                     health: NodeHealth | None = self._health_by_node.get(node_id)
                     if health is not None:
                         health.state = "disconnected"
                         recording_id = health.recording.recording_id or recording_id
+                self.clock_registry.clear_node(node_id)
                 self._persist_live_observations(recording_id)
 
     async def _consume_control(
@@ -699,8 +860,11 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         connection: NodeConnection,
     ) -> None:
         """Send the initial probe burst and periodic refreshes while connected."""
-        refresh_id: int = self._sync_refresh_by_node.get(node_id, 0)
-        self._sync_refresh_by_node[node_id] = refresh_id
+        with self._health_lock:
+            stats: NodeStats | None = self._stats_by_node.get(node_id)
+            if stats is None:
+                return
+            refresh_id: int = stats.sync_refresh_id
         for probe_index in range(TIME_SYNC_BURST_COUNT):
             if self._connections.get(node_id) is not connection:
                 return
@@ -711,8 +875,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             await asyncio.sleep(TIME_SYNC_REFRESH_SECONDS)
             if self._connections.get(node_id) is not connection:
                 return
-            refresh_id = self._sync_refresh_by_node.get(node_id, refresh_id) + 1
-            self._sync_refresh_by_node[node_id] = refresh_id
+            refresh_id = self._next_refresh_id(node_id)
             self._enqueue_time_ping(connection, refresh_id)
 
     @staticmethod
@@ -720,7 +883,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Queue one timestamped ping and retain its immutable send metadata."""
         ping_id: str = uuid4().hex
         coordinator_send_ns: int = time.monotonic_ns()
-        if len(connection.pending_time_pings) >= 64:
+        if len(connection.pending_time_pings) >= PENDING_TIME_PING_CAP:
             oldest_ping_id: str = next(iter(connection.pending_time_pings))
             connection.pending_time_pings.pop(oldest_ping_id)
         connection.pending_time_pings[ping_id] = (refresh_id, coordinator_send_ns)
@@ -756,8 +919,12 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 if health is not None:
                     health.last_error = "time-sync pong send timestamp does not match ping"
             return
+        with self._health_lock:
+            stats: NodeStats | None = self._stats_by_node.get(node_id)
+        if stats is None:
+            return
         try:
-            estimate: TimeSyncEstimate = connection.time_sync.observe(
+            estimate: TimeSyncEstimate = stats.time_sync.observe(
                 coordinator_send_ns,
                 pong.node_receive_ns,
                 pong.node_send_ns,
@@ -781,11 +948,36 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             health = self._health_by_node.get(node_id)
             if health is not None:
                 health.sync = sync
-            self._sync_samples_by_node[node_id] = estimate.samples
+            current_stats: NodeStats | None = self._stats_by_node.get(node_id)
+            if current_stats is stats:
+                if self._capture.active and node_id in self._capture_node_ids:
+                    capture_stats: CaptureSyncStats = self._capture_sync_by_node.setdefault(
+                        node_id, CaptureSyncStats()
+                    )
+                    capture_stats.history.append(
+                        SyncHistoryEntry(
+                            coordinator_ns=estimate.anchor_coordinator_ns,
+                            offset_ns=estimate.offset_ns,
+                            uncertainty_ns=estimate.uncertainty_ns,
+                            drift_ppm=estimate.drift_ppm,
+                        )
+                    )
+                    self._capture_sync_by_node[node_id] = replace(
+                        capture_stats,
+                        samples=estimate.samples,
+                        last_estimate_coordinator_ns=coordinator_receive_ns,
+                    )
+                self._stats_by_node[node_id] = replace(
+                    stats,
+                    sync_samples=estimate.samples,
+                    last_sync_coordinator_ns=coordinator_receive_ns,
+                )
         self.clock_registry.set_sync(
             node_id,
             estimate.offset_ns,
             estimate.uncertainty_ns,
+            anchor_coordinator_ns=estimate.anchor_coordinator_ns,
+            drift_ppm=estimate.drift_ppm,
         )
 
     def _apply_calibration(
@@ -924,10 +1116,16 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 stream_health.local_drops = telemetry.local_drops
                 stream_health.queue_depth = telemetry.queue_depth
                 stream_health.reported_rate_hz = telemetry.rate_hz
+            stats: NodeStats | None = self._stats_by_node.get(node_id)
             if health.state == "streaming" and previous_state != "streaming":
-                self._streaming_since_monotonic_by_node[node_id] = time.monotonic()
-            elif health.state != "streaming":
-                self._streaming_since_monotonic_by_node.pop(node_id, None)
+                if stats is not None:
+                    self._stats_by_node[node_id] = replace(
+                        stats, streaming_since_monotonic=time.monotonic()
+                    )
+            elif health.state != "streaming" and stats is not None:
+                self._stats_by_node[node_id] = replace(
+                    stats, streaming_since_monotonic=None
+                )
         if recording_to_persist:
             self._persist_live_observations(recording_to_persist)
 
@@ -1209,37 +1407,24 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         """Update per-stream health and video-only flat health fields."""
         node_id: str = identity.node_id
         is_video: bool = identity.stream_id.startswith("video/")
-        sample_times: deque[float] = self._sample_times_by_node.setdefault(
-            node_id,
-            deque(maxlen=ROLLING_SAMPLE_COUNT),
-        )
-        if is_video:
-            sample_times.append(receive_monotonic)
-        stream_key: tuple[str, str] = (identity.node_id, identity.stream_id)
-        stream_times: deque[float] = self._stream_sample_times.setdefault(
-            stream_key,
-            deque(maxlen=ROLLING_SAMPLE_COUNT),
-        )
-        stream_times.append(receive_monotonic)
-        rate_hz: float = _rolling_rate(sample_times)
-        stream_rate_hz: float = _rolling_rate(stream_times)
-        capture_to_send_times: deque[float] = self._capture_to_send_ms_by_node.setdefault(
-            node_id,
-            deque(maxlen=ROLLING_SAMPLE_COUNT),
-        )
-        if is_video and capture_to_send_ns is not None:
-            capture_to_send_ms: float = capture_to_send_ns / 1_000_000.0
-            capture_sum: float = self._capture_to_send_ms_sum_by_node.get(node_id, 0.0)
-            if len(capture_to_send_times) == ROLLING_SAMPLE_COUNT:
-                capture_sum -= capture_to_send_times[0]
-            capture_to_send_times.append(capture_to_send_ms)
-            capture_sum += capture_to_send_ms
-            self._capture_to_send_ms_sum_by_node[node_id] = capture_sum
         with self._health_lock:
             health: NodeHealth | None = self._health_by_node.get(node_id)
+            stats: NodeStats | None = self._stats_by_node.get(node_id)
             calibrations: CalibrationLedger | None = self._calibrations_by_node.get(node_id)
-            if health is None:
+            if health is None or stats is None:
                 return
+            if is_video:
+                stats.sample_times.append(receive_monotonic)
+            stream_times: deque[float] = stats.stream_sample_times.setdefault(
+                identity.stream_id,
+                deque(maxlen=ROLLING_SAMPLE_COUNT),
+            )
+            stream_times.append(receive_monotonic)
+            rate_hz: float = _rolling_rate(stats.sample_times)
+            stream_rate_hz: float = _rolling_rate(stream_times)
+            if is_video and capture_to_send_ns is not None:
+                capture_to_send_ms: float = capture_to_send_ns / 1_000_000.0
+                stats.capture_to_send_ms.append(capture_to_send_ms)
             stream_health: StreamHealth = self._stream_health(health, identity)
             stream_health.stream_epoch = identity.stream_epoch
             stream_health.last_sequence = identity.sequence
@@ -1264,10 +1449,10 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
                 if capture_to_send_ns is not None:
                     health.last_capture_to_send_ns = capture_to_send_ns
                     health.capture_to_send_ms_mean = (
-                        self._capture_to_send_ms_sum_by_node[node_id]
-                        / len(capture_to_send_times)
+                        sum(stats.capture_to_send_ms)
+                        / len(stats.capture_to_send_ms)
                     )
-                    health.capture_to_send_ms_max = max(capture_to_send_times)
+                    health.capture_to_send_ms_max = max(stats.capture_to_send_ms)
 
     def _stream_health(
         self,

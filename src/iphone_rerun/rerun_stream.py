@@ -129,6 +129,8 @@ class BlueprintSender:
             else bool(has_depth)
         )
         layout: BlueprintLayout = BlueprintLayout(node_id=node_id, camera=camera, has_depth=resolved_depth)
+        if not force and self.layouts_by_node.get(node_id) == layout:
+            return
         self.layouts_by_node[node_id] = layout
         current_key: frozenset[BlueprintLayout] = frozenset(self.layouts_by_node.values())
         if force or self._sent_key != current_key:
@@ -171,6 +173,10 @@ class VideoLogger:
     """Arrival-anchored offset retained for nodes without synchronization."""
     _logged_sync_by_node: dict[str, ClockSync] = field(default_factory=dict)
     """Last synchronization values emitted into this recording."""
+    _sync_cache_by_node: dict[str, ClockSync | None] = field(default_factory=dict)
+    """Mappings refreshed only after the registry generation changes."""
+    _clock_registry_generation: int = -1
+    """Last lock-free registry generation observed by the sample path."""
     _color_by_node: dict[str, tuple[int, int, int]] = field(default_factory=dict)
     """Stable first-seen identity color for each node in this recording."""
     _styled_imu_paths: set[str] = field(default_factory=set)
@@ -233,6 +239,8 @@ class VideoLogger:
         self._base_mapped_ns = None
         self._fallback_offset_ns_by_node.clear()
         self._logged_sync_by_node.clear()
+        self._sync_cache_by_node.clear()
+        self._clock_registry_generation = -1
         self._color_by_node.clear()
         self._styled_imu_paths.clear()
         self._latest_time_seconds = 0.0
@@ -406,7 +414,13 @@ class VideoLogger:
 
     def _set_node_time(self, node_id: str, source_timestamp_ns: int, *, arrival_ns: int | None = None) -> float:
         """Map one node timestamp onto the recording's shared timeline."""
-        sync: ClockSync | None = self.clock_registry.sync(node_id)
+        generation: int = self.clock_registry.generation
+        if generation != self._clock_registry_generation:
+            self._sync_cache_by_node.clear()
+            self._clock_registry_generation = generation
+        if node_id not in self._sync_cache_by_node:
+            self._sync_cache_by_node[node_id] = self.clock_registry.sync(node_id)
+        sync: ClockSync | None = self._sync_cache_by_node[node_id]
         if sync is None:
             received_ns: int = time.monotonic_ns() if arrival_ns is None else arrival_ns
             fallback_offset_ns: int = self._fallback_offset_ns_by_node.setdefault(
@@ -414,7 +428,7 @@ class VideoLogger:
             )
             mapped_ns: int = source_timestamp_ns + fallback_offset_ns
         else:
-            mapped_ns = source_timestamp_ns + sync.offset_ns
+            mapped_ns = sync.coordinator_time_ns(source_timestamp_ns)
         if self._base_mapped_ns is None:
             self._base_mapped_ns = mapped_ns
         relative_seconds: float = (mapped_ns - self._base_mapped_ns) / 1_000_000_000.0

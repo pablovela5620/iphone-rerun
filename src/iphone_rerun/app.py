@@ -30,7 +30,7 @@ from iphone_rerun.logging_queue import (
     RerunLogEvent,
     SampleLogEvent,
 )
-from iphone_rerun.node_health import CoordinatorHealth
+from iphone_rerun.node_health import CoordinatorHealth, HealthState
 from iphone_rerun.rerun_stream import VideoLogger
 from iphone_rerun.samples import (
     ArkitPoseEvent,
@@ -98,14 +98,16 @@ LEGACY_MODE_POLICY: Final[ModePolicy] = ModePolicy(
 if set(MODE_POLICIES) != set(CameraMode):
     raise RuntimeError("MODE_POLICIES must define every CameraMode")
 
-NODE_STATE_MARKERS: Final[Mapping[str, str]] = MappingProxyType({
-    "ready": "🟢",
-    "streaming": "🔵",
-    "stalled": "🟠",
-    "disconnected": "⚫",
-    "connected": "🟡",
-    "error": "🔴",
-})
+NODE_STATE_MARKERS: Final[Mapping[HealthState, str]] = MappingProxyType(
+    {
+        "ready": "🟢",
+        "streaming": "🔵",
+        "stalled": "🟠",
+        "disconnected": "⚫",
+        "connected": "🟡",
+        "error": "🔴",
+    }
+)
 """Color markers used for node lifecycle states in the coordinator UI."""
 
 
@@ -649,12 +651,12 @@ class CoordinatorRuntime:
         )
         return future.result(timeout=10.0)
 
-    def status_markdown(self) -> str:
+    def status_markdown(self, health: CoordinatorHealth | None = None) -> str:
         """Render the session-scoped coordinator summary as Markdown."""
-        health: CoordinatorHealth = self.server.health
+        snapshot: CoordinatorHealth = self.server.health if health is None else health
         return (
-            f"**State:** {health.state} · **Session:** {health.session_id} · "
-            f"**Capture:** {health.capture.capture_id or '—'} · "
+            f"**State:** {snapshot.state} · **Session:** {snapshot.session_id} · "
+            f"**Capture:** {snapshot.capture.capture_id or '—'} · "
             f"**Auto-start:** {'on' if self.server.auto_start else 'off'}"
         )
 
@@ -764,7 +766,7 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             """Refresh coordinator, nodes, and truthful auto-start button states."""
             health: CoordinatorHealth = runtime.server.health
             return (
-                runtime.status_markdown(),
+                runtime.status_markdown(health),
                 node_table_markdown(health),
                 *_set_capturing(health.capture.active),
             )

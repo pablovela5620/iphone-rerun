@@ -10,7 +10,7 @@ from typing import Any
 import rerun as rr
 
 from iphone_rerun.camera_geometry import BlueprintLayout
-from iphone_rerun.clock_map import ClockRegistry
+from iphone_rerun.clock_map import ClockRegistry, ClockSync
 from iphone_rerun.dual_logging import DepthMapSnapshot
 from iphone_rerun.logging_queue import DisposableEventQueue, LoggingEnvelope
 from iphone_rerun.rerun_stream import VideoLogger, _mode_application_id
@@ -362,6 +362,38 @@ def test_sync_scalars_log_once_per_mapping_update() -> None:
         "sync/phone/offset_ms",
         "sync/phone/uncertainty_ms",
     ]
+
+
+def test_clock_mapping_cache_refreshes_only_when_registry_generation_changes() -> None:
+    """Stable mappings avoid registry locks while updates refresh the cache."""
+
+    class CountingClockRegistry(ClockRegistry):
+        sync_calls: int = 0
+
+        def sync(self, node_id: str) -> ClockSync | None:
+            """Count mapping reads delegated to the lock-owning registry."""
+            self.sync_calls += 1
+            return super().sync(node_id)
+
+    recording: FakeRecording = FakeRecording()
+    registry: CountingClockRegistry = CountingClockRegistry()
+    registry.set_sync("phone", offset_ns=1_000_000, uncertainty_ns=2_000_000)
+    logger: VideoLogger = VideoLogger(
+        recording=recording,
+        stream=FakeBinaryStream(),
+        _lock=Lock(),
+        application_id="iphone-rerun-test",
+        _recording_id="fake-recording",
+        clock_registry=registry,
+    )
+    sample: PoseSampleEvent = replace(pose_event(), node_id="phone")
+
+    logger.log_pose(sample)
+    logger.log_pose(replace(sample, sequence=2, capture_id=2))
+    registry.set_sync("phone", offset_ns=3_000_000, uncertainty_ns=4_000_000)
+    logger.log_pose(replace(sample, sequence=3, capture_id=3))
+
+    assert registry.sync_calls == 2
 
 
 def test_node_blueprint_sent_once_per_camera_mode_not_per_epoch() -> None:

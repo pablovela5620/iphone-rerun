@@ -22,6 +22,7 @@ from iphone_rerun.data_streams import DataStreams
 from iphone_rerun.health_store import HealthStore
 from iphone_rerun.node_registry import NodeConnection, NodeRegistry
 from iphone_rerun.samples import CalibrationEvent
+from iphone_rerun.streams import CONFIDENCE_ARKIT, DEPTH_ARKIT, DEPTH_LIDAR
 from iphone_rerun.time_sync_session import TimeSyncSession, TimeSyncUpdate
 from iphone_rerun.v1 import capability_pb2, control_pb2
 
@@ -40,6 +41,7 @@ class ControlSession:
         clock_registry: ClockRegistry,
         auto_start: Callable[[], bool],
         on_calibration: Callable[[CalibrationEvent], None],
+        enable_depth: bool = True,
     ) -> None:
         """Wire one Control owner to the process-lifetime components."""
         self.session_id: str = session_id
@@ -50,6 +52,29 @@ class ControlSession:
         self.clock_registry: ClockRegistry = clock_registry
         self.auto_start: Callable[[], bool] = auto_start
         self.on_calibration: Callable[[CalibrationEvent], None] = on_calibration
+        self.enable_depth: bool = enable_depth
+
+    def _queue_depth_enable(self, connection: NodeConnection) -> None:
+        """Ask one welcomed node to enable its supported depth streams.
+
+        Phones ship depth and confidence disabled by default; nodes without the
+        capability mark the request unsupported and change nothing.
+        """
+        command_id: str = uuid4().hex
+        connection.pending_configurations.add(command_id)
+        connection.queue.put_nowait(
+            control_pb2.CoordinatorMessage(
+                configure=control_pb2.Configure(
+                    command_id=command_id,
+                    request=capability_pb2.ConfigurationRequest(
+                        streams=[
+                            capability_pb2.StreamConfigRequest(stream_id=stream_id, enabled=True)
+                            for stream_id in (DEPTH_ARKIT, DEPTH_LIDAR, CONFIDENCE_ARKIT)
+                        ]
+                    ),
+                )
+            )
+        )
 
     async def request_configuration(self, streams: dict[str, bool]) -> str:
         """Request a complete stream configuration from every connected node."""
@@ -153,6 +178,8 @@ class ControlSession:
                     return
             elif not isinstance(action, Noop):
                 raise AssertionError(f"unhandled welcome action: {action!r}")
+            if self.enable_depth:
+                self._queue_depth_enable(connection)
             if connection.time_sync is not None:
                 connection.time_sync.start()
             while True:

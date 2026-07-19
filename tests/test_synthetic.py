@@ -188,6 +188,29 @@ async def test_synthetic_full_multimodal_lifecycle_over_loopback(
 
 
 @pytest.mark.anyio
+async def test_welcome_auto_enables_supported_depth_streams(tmp_path: Path) -> None:
+    """A depth-capable node is asked to enable depth right after welcome."""
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=20, duration_seconds=0.1
+    )
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, auto_start=True,
+        transfer_root=tmp_path / "transfer",
+    )
+    await server.start()
+    node: SyntheticNode = SyntheticNode(port=server.port, fps=100, samples=samples)
+    await node.start()
+    await wait_until(
+        lambda: DEPTH_ARKIT in server.health.nodes["synthetic-cam"].applied_configuration
+    )
+    applied = server.health.nodes["synthetic-cam"].applied_configuration
+    assert applied[DEPTH_ARKIT].enabled is True
+    assert applied[CONFIDENCE_ARKIT].enabled is True
+    await node.close()
+    await server.stop()
+
+
+@pytest.mark.anyio
 async def test_synthetic_capability_subset_never_emits_unadvertised_depth(
     tmp_path: Path,
 ) -> None:

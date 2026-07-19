@@ -119,6 +119,19 @@ class RigRegistry:
         descriptor.rig.pose_stream = pose_stream
         return pose_stream
 
+    def set_pose_matrix(self, node_id: str, world_T_rig: np.ndarray) -> RigPoseStream:
+        """Store one canonical pose from a composed world-from-rig matrix."""
+        transform: np.ndarray = np.asarray(world_T_rig, dtype=np.float64)
+        if transform.shape != (4, 4) or not np.isfinite(transform).all():
+            raise ValueError("world_T_rig must be a finite 4x4 transform")
+        descriptor: RigDescriptor = self.descriptor(node_id)
+        pose_stream: RigPoseStream = RigPoseStream(
+            world_t_rig=transform[None, :3, 3].copy(),
+            world_R_rig=transform[None, :3, :3].copy(),
+        )
+        descriptor.rig.pose_stream = pose_stream
+        return pose_stream
+
     def clear(self) -> None:
         """Discard every recording-scoped index."""
         self._by_node.clear()

@@ -15,6 +15,7 @@ from iphone_rerun.camera_geometry import (
     calibration_key,
     pinhole_archetype,
     pinhole_parameters,
+    quaternion_rotation_matrix,
     scaled_pinhole,
 )
 from iphone_rerun.samples import ArkitPoseEvent, ConfidenceSampleEvent, DepthSampleEvent
@@ -32,10 +33,10 @@ class ReplaySnapshot:
     """Capture epoch owning the node-local ARKit world."""
     time_seconds: float
     """Latest logged node time at which the snapshot must be replayed."""
-    translation: tuple[float, float, float]
-    """Latest camera translation in the node-local world."""
-    quaternion_xyzw: tuple[float, float, float, float]
-    """Latest camera rotation in xyzw order."""
+    vioworld_T_rig: np.ndarray
+    """Latest raw ARKit VIO world-from-rig pose."""
+    world_T_rig: np.ndarray
+    """Latest pose after applying a frozen board-world anchor, when present."""
     pinhole: Pinhole
     """Latest exact camera pinhole."""
     lowres_pinhole: Pinhole | None
@@ -71,6 +72,8 @@ class ArkitNodeLogger:
     """Confidence paths with static annotations already logged."""
     _color_by_node: dict[str, tuple[int, int, int]] = field(default_factory=dict)
     """Viewer identity accent color per node."""
+    _anchor_by_node: dict[str, np.ndarray] = field(default_factory=dict)
+    """Frozen board-world-from-VIO-world transforms per ARKit node."""
 
     def __post_init__(self) -> None:
         """Validate capacity."""
@@ -87,6 +90,7 @@ class ArkitNodeLogger:
         self.replay_by_node.clear()
         self._confidence_annotations_logged.clear()
         self._color_by_node.clear()
+        self._anchor_by_node.clear()
 
     def set_node_color(self, node_id: str, color_rgb: tuple[int, int, int]) -> None:
         """Set the viewer identity accent used for one node's trajectory."""
@@ -107,14 +111,22 @@ class ArkitNodeLogger:
         previous_snapshot: ReplaySnapshot | None = self.replay_by_node.get(sample.node_id)
         rig_id: str = self.rigs.descriptor(sample.node_id).entity_id
         prefix: str = f"world/{rig_id}"
-        self._log_transform(prefix, sample.translation, sample.quaternion_xyzw)
+        vioworld_T_rig: np.ndarray = np.eye(4, dtype=np.float64)
+        vioworld_T_rig[:3, :3] = quaternion_rotation_matrix(sample.quaternion_xyzw)
+        vioworld_T_rig[:3, 3] = sample.translation
+        anchor: np.ndarray | None = self._anchor_by_node.get(sample.node_id)
+        world_T_rig: np.ndarray = vioworld_T_rig if anchor is None else anchor @ vioworld_T_rig
+        if anchor is None:
+            self._log_transform(prefix, sample.translation, sample.quaternion_xyzw)
+        else:
+            self._log_transform_matrix(prefix, world_T_rig)
         pinhole: Pinhole = pinhole_parameters(
             "arkit",
             *sample.intrinsics_fx_fy_cx_cy,
             *sample.resolution_wh,
         )
         self.rigs.set_camera(sample.node_id, 0, "arkit", pinhole)
-        self.rigs.set_pose(sample.node_id, sample.translation, sample.quaternion_xyzw)
+        self.rigs.set_pose_matrix(sample.node_id, world_T_rig)
         calibration: CalibrationKey = calibration_key(pinhole)
         world_key: WorldKey = (sample.node_id, sample.stream_epoch)
         if self._last_calibration_by_world.get(world_key) != calibration:
@@ -123,7 +135,7 @@ class ArkitNodeLogger:
         trajectory: deque[tuple[float, float, float]] = self._trajectory_by_world.setdefault(
             world_key, deque(maxlen=self.trajectory_capacity)
         )
-        trajectory.append(sample.translation)
+        trajectory.append(tuple(float(value) for value in world_T_rig[:3, 3]))
         pose_count: int = self._trajectory_pose_count_by_world.get(world_key, 0) + 1
         self._trajectory_pose_count_by_world[world_key] = pose_count
         if pose_count == 1 or pose_count % TRAJECTORY_LOG_STRIDE == 0:
@@ -135,12 +147,44 @@ class ArkitNodeLogger:
         self.replay_by_node[sample.node_id] = ReplaySnapshot(
             epoch=sample.stream_epoch,
             time_seconds=time_seconds,
-            translation=sample.translation,
-            quaternion_xyzw=sample.quaternion_xyzw,
+            vioworld_T_rig=vioworld_T_rig,
+            world_T_rig=world_T_rig,
             pinhole=pinhole,
             lowres_pinhole=lowres_pinhole,
             trajectory=tuple(trajectory),
         )
+
+    def freeze_alignment(
+        self,
+        node_id: str,
+        world_T_vioworld: np.ndarray,
+        world_T_rig_at_freeze: np.ndarray,
+        time_seconds: float,
+    ) -> None:
+        """Freeze one ARKit anchor and rebase at the exact paired pose time."""
+        anchor: np.ndarray = np.asarray(world_T_vioworld, dtype=np.float64).copy()
+        self._anchor_by_node[node_id] = anchor
+        snapshot: ReplaySnapshot | None = self.replay_by_node.get(node_id)
+        if snapshot is None:
+            return
+        world_T_rig: np.ndarray = np.asarray(world_T_rig_at_freeze, dtype=np.float64).copy()
+        rig_id: str = self.rigs.descriptor(node_id).entity_id
+        prefix: str = f"world/{rig_id}"
+        self._log_transform_matrix(prefix, world_T_rig)
+        world_position: tuple[float, float, float] = tuple(
+            float(value) for value in world_T_rig[:3, 3]
+        )
+        world_key: WorldKey = (node_id, snapshot.epoch)
+        self._trajectory_by_world[world_key] = deque([world_position], maxlen=self.trajectory_capacity)
+        self._trajectory_pose_count_by_world[world_key] = 1
+        self._log_trajectory(prefix, (world_position,))
+        self.replay_by_node[node_id] = replace(
+            snapshot,
+            time_seconds=time_seconds,
+            world_T_rig=world_T_rig,
+            trajectory=(world_position,),
+        )
+        self.rigs.set_pose_matrix(node_id, world_T_rig)
 
     def ensure_lowres_pinhole(self, sample: DepthSampleEvent, pose: ArkitPoseEvent) -> None:
         """Log depth intrinsics derived only from the exact associated pose."""
@@ -190,7 +234,7 @@ class ArkitNodeLogger:
             rig_id: str = self.rigs.descriptor(node_id).entity_id
             prefix: str = f"world/{rig_id}"
             self.recording.set_time("video", duration=snapshot.time_seconds)
-            self._log_transform(prefix, snapshot.translation, snapshot.quaternion_xyzw)
+            self._log_transform_matrix(prefix, snapshot.world_T_rig)
             self.recording.log(arkit_pinhole_entity(rig_id), pinhole_archetype(snapshot.pinhole))
             if snapshot.lowres_pinhole is not None:
                 self.recording.log(arkit_pinhole_lowres_entity(rig_id), pinhole_archetype(snapshot.lowres_pinhole))
@@ -203,6 +247,16 @@ class ArkitNodeLogger:
         self.recording.log(
             prefix,
             rr.Transform3D(translation=translation, quaternion=rr.Quaternion(xyzw=list(quaternion_xyzw))),
+        )
+
+    def _log_transform_matrix(self, prefix: str, world_T_rig: np.ndarray) -> None:
+        """Log one composed world-from-rig matrix."""
+        self.recording.log(
+            prefix,
+            rr.Transform3D(
+                translation=world_T_rig[:3, 3],
+                mat3x3=world_T_rig[:3, :3],
+            ),
         )
 
     def _log_trajectory(self, prefix: str, trajectory: tuple[tuple[float, float, float], ...]) -> None:

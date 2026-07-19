@@ -178,8 +178,8 @@ class DualRigLogger:
             assert len(calibration.parent_from_camera) == 16, "validated Mat4 invariant"
             matrix_4x4 = np.asarray(calibration.parent_from_camera, dtype=np.float64).reshape((4, 4), order="F")
             extrinsics = Extrinsics(
-                cam_R_world=matrix_4x4[:3, :3],
-                cam_t_world=matrix_4x4[:3, 3],
+                world_R_cam=matrix_4x4[:3, :3],
+                world_t_cam=matrix_4x4[:3, 3],
             )
         pinhole: Pinhole = pinhole_parameters(
             camera,

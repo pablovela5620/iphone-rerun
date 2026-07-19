@@ -66,7 +66,7 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
     ultrawide: CameraSensor = rig.calibration.cameras[0]
     assert isinstance(ultrawide.pinhole, PinholeParameters)
     assert ultrawide.index == 1
-    assert ultrawide.pinhole.extrinsics.cam_t_world.tolist() == pytest.approx([-0.014, 0.0, 0.0])
+    assert ultrawide.pinhole.extrinsics.world_t_cam.tolist() == pytest.approx([-0.014, 0.0, 0.0])
 
     ultrawide_logs: list[tuple[Any, bool]] = [
         (archetype, static)

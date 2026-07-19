@@ -12,7 +12,18 @@ import numpy as np
 import rerun as rr
 from rerun.recording_stream import BinaryStream
 
+from iphone_rerun.alignment import (
+    AlignmentFrameObservation,
+    AlignmentFreeze,
+    AlignmentProjection,
+)
+from iphone_rerun.apriltag.viz import (
+    log_board_static,
+    log_detections_2d,
+    log_projected_board_2d,
+)
 from iphone_rerun.arkit_logging import ArkitNodeLogger
+from iphone_rerun.board import AprilTagBoardSpec
 from iphone_rerun.blueprint import BlueprintSender
 from iphone_rerun.camera_geometry import NodeMode
 from iphone_rerun.clock_map import (
@@ -40,6 +51,7 @@ from iphone_rerun.streams import (
     arkit_pinhole_entity,
     arkit_pinhole_lowres_entity,
     dual_depth_entity,
+    dual_pinhole_entity,
     dual_video_entity,
 )
 
@@ -145,6 +157,8 @@ class VideoLogger:
     """Recording-scoped node-to-rig join-order mapping."""
     _world_logged: bool = False
     """Whether shared-world coordinates were emitted for this recording."""
+    _alignment_frozen_nodes: set[str] = field(default_factory=set)
+    """Nodes whose capture-scoped alignment callback was already applied."""
     _arkit: ArkitNodeLogger = field(init=False)
     """ARKit state owner, always called under ``_lock``."""
     _dual: DualRigLogger = field(init=False)
@@ -204,6 +218,7 @@ class VideoLogger:
         self._mode_by_node.clear()
         self.rigs.clear()
         self._world_logged = False
+        self._alignment_frozen_nodes.clear()
         self._arkit.reset(self.recording)
         self._dual.reset(self.recording)
         self._blueprints.reset(self.recording)
@@ -312,6 +327,97 @@ class VideoLogger:
             else:
                 self._record_mode(sample, CameraMode.ARKIT)
                 self._arkit.log_pose(sample, relative_seconds)
+
+    def on_alignment_board(self, board: AprilTagBoardSpec) -> None:
+        """Log capture-static board geometry in the shared world."""
+        with self._lock:
+            if not self._world_logged:
+                self.recording.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+                self._world_logged = True
+            log_board_static(self.recording, board)
+
+    def on_alignment_detections(self, observation: AlignmentFrameObservation) -> None:
+        """Log 2D tag QA overlays at the sampled frame timestamp."""
+        with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(
+                observation.frame.node_id,
+                observation.mode,
+            )
+            self._set_node_time(
+                observation.frame.node_id,
+                observation.frame.source_timestamp_ns,
+            )
+            pinhole_path: str = self._alignment_pinhole_path(
+                descriptor.entity_id,
+                observation.lens,
+                observation.mode,
+            )
+            log_detections_2d(self.recording, pinhole_path, observation.detections)
+
+    def on_alignment_projection(self, projection: AlignmentProjection) -> None:
+        """Log a solved projected-board QA overlay once at freeze."""
+        with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(
+                projection.frame.node_id,
+                projection.mode,
+            )
+            self._set_node_time(
+                projection.frame.node_id,
+                projection.frame.source_timestamp_ns,
+            )
+            pinhole_path: str = self._alignment_pinhole_path(
+                descriptor.entity_id,
+                projection.lens,
+                projection.mode,
+            )
+            log_projected_board_2d(
+                self.recording,
+                pinhole_path,
+                projection.board,
+                projection.solve.cam_T_board,
+                projection.intrinsics,
+            )
+
+    def on_alignment_freeze(self, freeze: AlignmentFreeze) -> None:
+        """Rebase ARKit or log one parked dual-rig transform at freeze."""
+        with self._lock:
+            if freeze.node_id in self._alignment_frozen_nodes:
+                return
+            descriptor: RigDescriptor = self._register_node_locked(freeze.node_id, freeze.mode)
+            timestamp_ns: int = (
+                freeze.paired_pose_timestamp_ns
+                if freeze.mode == CameraMode.ARKIT and freeze.paired_pose_timestamp_ns is not None
+                else freeze.source_timestamp_ns
+            )
+            relative_seconds: float = self._set_node_time(freeze.node_id, timestamp_ns)
+            if freeze.mode == CameraMode.ARKIT:
+                self._arkit.freeze_alignment(
+                    freeze.node_id,
+                    freeze.frozen_transform,
+                    freeze.world_T_rig_at_freeze,
+                    relative_seconds,
+                )
+            else:
+                self.recording.log(
+                    descriptor.path,
+                    rr.Transform3D(
+                        translation=freeze.world_T_rig_at_freeze[:3, 3],
+                        mat3x3=freeze.world_T_rig_at_freeze[:3, :3],
+                    ),
+                )
+                self.rigs.set_pose_matrix(freeze.node_id, freeze.world_T_rig_at_freeze)
+            self._alignment_frozen_nodes.add(freeze.node_id)
+
+    @staticmethod
+    def _alignment_pinhole_path(
+        rig_id: str,
+        lens: str,
+        mode: CameraMode | str,
+    ) -> str:
+        """Return the source pinhole path for an alignment overlay."""
+        if mode == CameraMode.DUAL:
+            return dual_pinhole_entity(rig_id, lens)
+        return arkit_pinhole_entity(rig_id)
 
     def log_imu(self, sample: ImuSampleEvent) -> None:
         """Log raw acceleration and angular velocity as scalar components."""

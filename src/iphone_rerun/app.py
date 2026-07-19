@@ -9,13 +9,15 @@ from _thread import LockType
 from collections import OrderedDict, deque
 from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType, MappingProxyType
 from typing import Final, Protocol, runtime_checkable
 
 import gradio as gr
 import gradio_rerun
+import tyro
+from iphone_rerun.alignment import AlignmentConfig, AlignmentCoordinator
 from iphone_rerun.association import DepthBackfill, FrameAssociator
 from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.discovery import (
@@ -54,6 +56,20 @@ STATUS_SCHEMA_VERSION: Final[int] = 8
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    """Coordinator process and physical alignment-board configuration."""
+
+    host: str = "0.0.0.0"
+    port: int = DEFAULT_COORDINATOR_PORT
+    auto_start: bool = field(
+        default_factory=lambda: os.environ.get("IPHONE_RERUN_AUTO_START", "").lower()
+        in {"1", "true"}
+    )
+    transfer_root: Path = Path("coordinator-recordings")
+    board: AlignmentConfig = field(default_factory=AlignmentConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,9 +284,16 @@ class CoordinatorRuntime:
         host: str = "0.0.0.0",
         port: int = DEFAULT_COORDINATOR_PORT,
         auto_start: bool = False,
+        transfer_root: Path = Path("coordinator-recordings"),
+        board: AlignmentConfig | None = None,
     ) -> None:
         """Start the coordinator services and background workers."""
         self.logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun")
+        self.alignment: AlignmentCoordinator = AlignmentCoordinator(
+            config=AlignmentConfig() if board is None else board,
+            artifact_root=transfer_root,
+            sink=self.logger,
+        )
         self._stop_event: threading.Event = threading.Event()
         self._close_condition: threading.Condition = threading.Condition()
         self._closing: bool = False
@@ -302,6 +325,7 @@ class CoordinatorRuntime:
             on_calibration=self._on_calibration,
             on_capture_start=self._rotate_recording,
             auto_start=auto_start,
+            transfer_root=transfer_root,
             clock_registry=self.logger.clock_registry,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -367,6 +391,10 @@ class CoordinatorRuntime:
                 return False
             try:
                 try:
+                    alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
+                    if alignment is not None:
+                        alignment.wait_idle()
+                        alignment.persist()
                     recording_id: str = self.logger.rotate_recording(camera_modes)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
@@ -456,9 +484,16 @@ class CoordinatorRuntime:
         """Map one event known to belong to the active viewer recording."""
         current: bool = self._is_current_logging_generation(envelope)
         sink: LoggingSink = self.logger if current else _NULL_LOGGER
+        alignment: AlignmentCoordinator | None = (
+            getattr(self, "alignment", None) if current else None
+        )
+        if alignment is not None:
+            self._ensure_alignment_capture(alignment)
         event: RerunLogEvent = envelope.event
         if isinstance(event, CalibrationEvent):
             sink.on_calibration(event)
+            if alignment is not None:
+                alignment.observe_calibration(event)
             return
         camera: CameraMode | str | None = envelope.camera
         if camera is None:
@@ -471,10 +506,14 @@ class CoordinatorRuntime:
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
             sink.log_video(event, camera=camera)
+            if alignment is not None:
+                alignment.offer_video(event, camera)
             if policy.wants_video_association:
                 self.associator.add_video(event)
         elif isinstance(event, PoseSampleEvent):
             sink.log_pose(event)
+            if alignment is not None and isinstance(event, ArkitPoseEvent):
+                alignment.observe_pose(event)
             backfill: DepthBackfill | None = (
                 self.associator.add_pose(event)
                 if isinstance(event, ArkitPoseEvent)
@@ -533,6 +572,12 @@ class CoordinatorRuntime:
                     associated_with_depth=policy.expects_pose,
                 )
         self._track_receive(event.receive_monotonic)
+
+    def _ensure_alignment_capture(self, alignment: AlignmentCoordinator) -> None:
+        """Adopt auto-start capture IDs before the first sampled frame arrives."""
+        capture_id: str = self.server.health.capture.capture_id
+        if capture_id and capture_id != alignment.capture_id:
+            alignment.start_capture(capture_id)
 
     def _is_current_logging_generation(self, envelope: LoggingEnvelope) -> bool:
         """Return whether another capture boundary has not superseded an envelope."""
@@ -598,14 +643,23 @@ class CoordinatorRuntime:
         future: Future[str] = asyncio.run_coroutine_threadsafe(
             self.server.start_capture(), self.loop
         )
-        return future.result(timeout=10.0)
+        capture_id: str = future.result(timeout=10.0)
+        alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
+        if alignment is not None and alignment.capture_id != capture_id:
+            alignment.start_capture(capture_id)
+        return capture_id
 
     def stop_capture(self) -> str:
         """Thread-safely request device capture STOP."""
         future: Future[str] = asyncio.run_coroutine_threadsafe(
             self.server.stop_capture(), self.loop
         )
-        return future.result(timeout=10.0)
+        command_id: str = future.result(timeout=10.0)
+        alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
+        if alignment is not None:
+            alignment.wait_idle()
+            alignment.persist()
+        return command_id
 
     def status_markdown(self, health: CoordinatorHealth | None = None) -> str:
         """Render the session-scoped coordinator summary as Markdown."""
@@ -663,6 +717,9 @@ class CoordinatorRuntime:
                     self.thread.join(timeout=10.0)
                     for worker_thread in self._worker_threads:
                         worker_thread.join(timeout=2.0)
+                    alignment: AlignmentCoordinator | None = getattr(self, "alignment", None)
+                    if alignment is not None:
+                        alignment.close()
         finally:
             with condition:
                 self._closed = True
@@ -757,7 +814,7 @@ def _install_sigterm_handler() -> _ShutdownSignalState:
     return state
 
 
-def main() -> None:
+def main(config: AppConfig | None = None) -> None:
     """Start the web UI, optionally auto-starting via IPHONE_RERUN_AUTO_START.
 
     ``IPHONE_RERUN_AUTO_START`` enables handshake-triggered capture only for
@@ -767,10 +824,19 @@ def main() -> None:
     shutdown: _ShutdownSignalState = _install_sigterm_handler()
     try:
         try:
-            auto_start: bool = os.environ.get(
-                "IPHONE_RERUN_AUTO_START", ""
-            ).lower() in {"1", "true"}
-            runtime = CoordinatorRuntime(auto_start=auto_start)
+            if config is None:
+                auto_start: bool = os.environ.get(
+                    "IPHONE_RERUN_AUTO_START", ""
+                ).lower() in {"1", "true"}
+                runtime = CoordinatorRuntime(auto_start=auto_start)
+            else:
+                runtime = CoordinatorRuntime(
+                    host=config.host,
+                    port=config.port,
+                    auto_start=config.auto_start,
+                    transfer_root=config.transfer_root,
+                    board=config.board,
+                )
         except RuntimeError as error:
             print(str(error), flush=True)
             raise SystemExit(1) from None
@@ -788,4 +854,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(tyro.cli(AppConfig))

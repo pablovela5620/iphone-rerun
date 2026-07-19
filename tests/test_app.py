@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 import iphone_rerun.app as app_module
+from iphone_rerun.alignment import AlignmentCoordinator
 from iphone_rerun.app import MODE_POLICIES, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.logging_queue import LoggingEnvelope
@@ -328,6 +329,104 @@ def test_queued_video_uses_camera_captured_at_admission() -> None:
     runtime._log_event(LoggingEnvelope(sample, sample.admission_camera, 1, 0))
 
     assert logger.video_cameras == [CameraMode.ARKIT]
+
+
+def test_current_generation_feeds_alignment_only_after_normal_logging() -> None:
+    """Calibration, pose, and video reach alignment after their normal log calls."""
+    order: list[str] = []
+
+    class OrderedLogger(RecordingLogger):
+        def on_calibration(self, event: CalibrationEvent) -> None:
+            order.append("log-calibration")
+            super().on_calibration(event)
+
+        def log_pose(self, event: PoseSampleEvent) -> None:
+            order.append("log-pose")
+            super().log_pose(event)
+
+        def log_video(self, event: VideoSampleEvent, *, camera: str | CameraMode) -> None:
+            order.append("log-video")
+            super().log_video(event, camera=camera)
+
+    class RecordingAlignment(AlignmentCoordinator):
+        def __init__(self) -> None:
+            self._test_capture_id: str | None = None
+
+        @property
+        def capture_id(self) -> str | None:
+            return self._test_capture_id
+
+        def start_capture(self, capture_id: str) -> None:
+            self._test_capture_id = capture_id
+            order.append("start-alignment")
+
+        def observe_calibration(self, _event: CalibrationEvent) -> None:
+            order.append("align-calibration")
+
+        def observe_pose(self, _event: ArkitPoseEvent) -> None:
+            order.append("align-pose")
+
+        def offer_video(self, _event: VideoSampleEvent, _mode: CameraMode | str) -> None:
+            order.append("offer-video")
+
+    health: CoordinatorHealth = CoordinatorHealth(
+        state="capturing",
+        session_id="session",
+        capture=CaptureStatus(active=True, started_at=1.0, capture_id="capture-1"),
+        nodes={},
+    )
+
+    class ActiveServer(ArkitServer):
+        pass
+
+    server: ActiveServer = ActiveServer()
+    server.health = health
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=OrderedLogger(),
+        server=server,
+        alignment=RecordingAlignment(),
+    )
+    pose, _depth, _confidence = multimodal_events()
+    calibration: CalibrationEvent = CalibrationEvent(
+        node_id="phone",
+        session_id="session",
+        stream_epoch=1,
+        stream_id="video/wide",
+        intrinsics_fx_fy_cx_cy=(1.0, 1.0, 0.0, 0.0),
+        resolution_wh=(1, 1),
+        parent_stream_id="",
+        parent_from_camera=(),
+        calibration_id=1,
+    )
+    video: VideoSampleEvent = VideoSampleEvent(
+        node_id="phone",
+        stream_id="video/wide",
+        session_id="session",
+        stream_epoch=1,
+        sequence=1,
+        capture_id=1,
+        source_timestamp_ns=1,
+        clock_domain_id="clock",
+        receive_monotonic=1.0,
+        keyframe=True,
+        codec_config_id=1,
+        payload=b"frame",
+        send_timestamp_ns=2,
+    )
+
+    runtime._log_event(LoggingEnvelope.for_calibration(calibration, 0))
+    runtime._log_event(LoggingEnvelope(pose, CameraMode.ARKIT, 1, 0))
+    runtime._log_event(LoggingEnvelope(video, CameraMode.ARKIT, 1, 0))
+
+    assert order == [
+        "start-alignment",
+        "log-calibration",
+        "align-calibration",
+        "log-pose",
+        "align-pose",
+        "log-video",
+        "offer-video",
+    ]
 
 
 def test_rotation_discards_queued_and_in_flight_events_from_previous_recording() -> None:

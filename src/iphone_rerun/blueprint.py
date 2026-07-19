@@ -97,7 +97,7 @@ def _camera_column(layout: BlueprintLayout) -> rrb.Vertical:
             pinhole: str = arkit_pinhole_entity(rig_id)
             lowres_pinhole: str = arkit_pinhole_lowres_entity(rig_id)
             views: list[rrb.Spatial2DView] = [
-                rrb.Spatial2DView(name="camera", origin=pinhole, contents=["$origin/video"])
+                rrb.Spatial2DView(name="camera", origin=pinhole, contents=["$origin/**"])
             ]
             if layout.has_depth:
                 views.extend(

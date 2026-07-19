@@ -27,6 +27,7 @@ codegen-check = "python scripts/codegen.py --check"
 fetch-mcap-cli = "python scripts/fetch_mcap_cli.py"
 replay = "python scripts/replay_recording.py"
 sync-probe = "python scripts/sync_probe.py"
+alignment-report = "python scripts/alignment_report.py"
 codegen-check-python = "python scripts/codegen.py --check --skip-swift"
 # Portable CI entry points (CI steps stay `pixi run <task>`): every
 # platform runs `check`; macOS additionally runs `check-macos`.

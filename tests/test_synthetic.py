@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from iphone_rerun.node_registry import NodeConnection
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.synthetic import (
     SyntheticSample,
@@ -101,6 +102,44 @@ async def test_synthetic_node_stop_restart_and_idempotent_start(tmp_path: Path) 
     await node.close()
     await wait_until(lambda: server.health.nodes["synthetic-cam"].state == "disconnected")
     await server.stop()
+
+
+@pytest.mark.anyio
+async def test_synthetic_node_deletes_recordings_and_acknowledges_through_control(
+    tmp_path: Path,
+) -> None:
+    """A requested deletion reaches the node and its matching ack updates health."""
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1",
+        port=0,
+        transfer_root=tmp_path / "transfer",
+    )
+    await server.start()
+    node: SyntheticNode = SyntheticNode(port=server.port)
+    node.recording_id = "sealed-recording"
+    try:
+        await node.start()
+        command_id: str = await server.request_delete_recordings()
+
+        await wait_until(
+            lambda: any(
+                command_type == control_pb2.COMMAND_TYPE_DELETE_RECORDINGS
+                and ack_command_id == command_id
+                for command_type, _state, ack_command_id in node.ack_history
+            )
+        )
+        await wait_until(
+            lambda: server.health.nodes["synthetic-cam"].last_ack_state
+            == control_pb2.NODE_STATE_READY
+        )
+
+        connection: NodeConnection | None = server.node_registry.get("synthetic-cam")
+        assert connection is not None
+        assert command_id not in connection.pending_commands
+        assert node.recording_id == ""
+    finally:
+        await node.close()
+        await server.stop()
 
 
 @pytest.mark.anyio

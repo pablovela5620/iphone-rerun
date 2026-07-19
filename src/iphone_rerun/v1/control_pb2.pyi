@@ -31,6 +31,7 @@ class CommandType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     COMMAND_TYPE_UNSPECIFIED: _ClassVar[CommandType]
     COMMAND_TYPE_START: _ClassVar[CommandType]
     COMMAND_TYPE_STOP: _ClassVar[CommandType]
+    COMMAND_TYPE_DELETE_RECORDINGS: _ClassVar[CommandType]
 PROTOCOL_VERSION_UNSPECIFIED: ProtocolVersion
 PROTOCOL_VERSION_1: ProtocolVersion
 PROTOCOL_VERSION_2: ProtocolVersion
@@ -45,6 +46,7 @@ NODE_STATE_ERROR: NodeState
 COMMAND_TYPE_UNSPECIFIED: CommandType
 COMMAND_TYPE_START: CommandType
 COMMAND_TYPE_STOP: CommandType
+COMMAND_TYPE_DELETE_RECORDINGS: CommandType
 
 class NodeHello(_message.Message):
     __slots__ = ("protocol_version", "node_id", "model", "camera", "capabilities", "recording")

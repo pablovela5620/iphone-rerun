@@ -251,7 +251,7 @@ class SyntheticNode:
         stub: service_pb2_grpc.CoordinatorServiceStub,
         connection_index: int,
     ) -> None:
-        """Apply and acknowledge an idempotent START or STOP."""
+        """Apply and acknowledge one idempotent coordinator command."""
         if command.type == control_pb2.COMMAND_TYPE_START:
             if not self._streaming:
                 self.recording_id = uuid4().hex
@@ -265,6 +265,14 @@ class SyntheticNode:
         elif command.type == control_pb2.COMMAND_TYPE_STOP:
             await self._stop_sender()
             applied_state = control_pb2.NODE_STATE_READY
+        elif command.type == control_pb2.COMMAND_TYPE_DELETE_RECORDINGS:
+            if not self._streaming:
+                self.recording_id = ""
+            applied_state = (
+                control_pb2.NODE_STATE_STREAMING
+                if self._streaming
+                else control_pb2.NODE_STATE_READY
+            )
         else:
             applied_state = control_pb2.NODE_STATE_ERROR
         self.ack_history.append((command.type, applied_state, command.command_id))

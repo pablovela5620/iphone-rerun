@@ -209,6 +209,9 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
         def stop_capture(self) -> str:
             return "stopped"
 
+        def free_node_storage(self) -> str:
+            return "delete-requested"
+
         def stream_chunks(self) -> Any:
             yield b"chunk"
 
@@ -229,7 +232,7 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
     assert "## Nodes" in markdown
     assert "phone-a" in markdown
     assert "phone-b" in markdown
-    assert button_labels == ["Start capture", "Stop capture"]
+    assert button_labels == ["Start capture", "Stop capture", "Free node storage"]
     assert all(component["type"] != "checkbox" for component in components)
     assert all(
         dependency.get("api_name") != "apply_configuration"
@@ -237,8 +240,8 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
     )
 
 
-def test_runtime_start_and_stop_use_session_broadcast_api() -> None:
-    """The sole capture pair calls the coordinator's broadcast boundaries."""
+def test_runtime_controls_use_session_broadcast_api() -> None:
+    """The session controls call the coordinator's broadcast boundaries."""
     calls: list[str] = []
 
     class BroadcastServer:
@@ -250,6 +253,10 @@ def test_runtime_start_and_stop_use_session_broadcast_api() -> None:
             calls.append("stop-broadcast")
             return "stop-1"
 
+        async def request_delete_recordings(self) -> str:
+            calls.append("delete-broadcast")
+            return "delete-1"
+
     loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
     runtime: CoordinatorRuntime = make_runtime(server=BroadcastServer(), loop=loop)
     loop_thread: threading.Thread = threading.Thread(target=loop.run_forever)
@@ -257,12 +264,13 @@ def test_runtime_start_and_stop_use_session_broadcast_api() -> None:
     try:
         assert runtime.start_capture() == "capture-1"
         assert runtime.stop_capture() == "stop-1"
+        assert runtime.free_node_storage() == "delete-1"
     finally:
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(timeout=1.0)
         loop.close()
 
-    assert calls == ["start-broadcast", "stop-broadcast"]
+    assert calls == ["start-broadcast", "stop-broadcast", "delete-broadcast"]
 
 
 @pytest.mark.parametrize("pose_first", [True, False])

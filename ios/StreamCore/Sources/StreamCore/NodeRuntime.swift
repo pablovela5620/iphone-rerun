@@ -190,6 +190,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
     private var connectionRunner: Task<Void, Error>?
     var controlContinuation: AsyncStream<IphoneRerun_V1_NodeMessage>.Continuation?
     var transferTask: Task<Void, Never>?
+    var inFlightTransferSegmentURL: URL?
     var recorder: RecorderActor?
     nonisolated(unsafe) var recorderIngress: RecorderIngress?
 
@@ -693,6 +694,17 @@ public actor NodeRuntime<Transport: ClientTransport> {
             }
             transition(to: .ready)
             sendAck(commandID: command.commandID, state: .ready)
+        case .deleteRecordings:
+            do {
+                try await deleteStoredRecordings()
+                sendAck(commandID: command.commandID, state: currentProtobufState)
+            } catch {
+                sendAck(
+                    commandID: command.commandID,
+                    state: currentProtobufState,
+                    error: String(describing: error)
+                )
+            }
         case .unspecified, .UNRECOGNIZED:
             sendAck(commandID: command.commandID, state: streaming ? .streaming : .ready, error: "unsupported command")
         }
@@ -820,6 +832,42 @@ public actor NodeRuntime<Transport: ClientTransport> {
     }
 
     private var recordingDefaultsKey: String { "StreamCore.activeRecording.\(identity.nodeID)" }
+
+    private var currentProtobufState: IphoneRerun_V1_NodeState {
+        if streaming { return .streaming }
+        if case .error = state { return .error }
+        return .ready
+    }
+
+    private func deleteStoredRecordings() async throws {
+        guard let root = recordingStorageRoot,
+              FileManager.default.fileExists(atPath: root.path) else { return }
+        let activeDirectory = await recorder?.directory.standardizedFileURL
+        let protectedSegment = inFlightTransferSegmentURL?.standardizedFileURL
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey]
+        )
+        for entry in entries {
+            let standardizedEntry = entry.standardizedFileURL
+            if standardizedEntry == activeDirectory { continue }
+            if protectedSegment?.deletingLastPathComponent() == standardizedEntry {
+                let recordingFiles = try FileManager.default.contentsOfDirectory(
+                    at: entry,
+                    includingPropertiesForKeys: nil
+                )
+                for file in recordingFiles
+                where file.standardizedFileURL != protectedSegment {
+                    try FileManager.default.removeItem(at: file)
+                }
+            } else {
+                try FileManager.default.removeItem(at: entry)
+            }
+        }
+        if activeDirectory == nil {
+            recordingDefaults?.removeObject(forKey: recordingDefaultsKey)
+        }
+    }
 
     private func startRecorderIfNeeded() async {
         guard recorder == nil, let root = recordingStorageRoot else { return }

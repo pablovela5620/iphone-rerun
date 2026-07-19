@@ -704,6 +704,15 @@ class CoordinatorRuntime:
         self.alignment.persist()
         return command_id
 
+    def free_node_storage(self) -> str:
+        """Thread-safely request local recording deletion from every node."""
+        future: Future[str] = asyncio.run_coroutine_threadsafe(
+            self.server.request_delete_recordings(), self.loop
+        )
+        command_id: str = future.result(timeout=10.0)
+        print(f"requested node recording deletion: command_id={command_id}", flush=True)
+        return command_id
+
     def status_markdown(self, health: CoordinatorHealth | None = None) -> str:
         """Render the session-scoped coordinator summary as Markdown."""
         snapshot: CoordinatorHealth = self.server.health if health is None else health
@@ -795,6 +804,7 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
         with gr.Row():
             capture_start: gr.Button = gr.Button("Start capture", variant="primary")
             capture_stop: gr.Button = gr.Button("Stop capture", interactive=False)
+            free_storage: gr.Button = gr.Button("Free node storage")
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
         start_event = capture_start.click(
@@ -819,6 +829,11 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             outputs=[capture_start, capture_stop],
             show_progress="hidden",
         )
+        free_storage.click(
+            fn=runtime.free_node_storage,
+            show_progress="hidden",
+        )
+
         def refresh() -> "tuple[str, str, gr.Button, gr.Button]":
             """Refresh coordinator, nodes, and truthful auto-start button states."""
             health: CoordinatorHealth = runtime.server.health

@@ -100,6 +100,24 @@ class ControlSession:
             connection.queue.put_nowait(control_pb2.CoordinatorMessage(configure=configure))
         return command_id
 
+    async def request_delete_recordings(self, node_id: str | None = None) -> str:
+        """Request local recording deletion from one node or every node."""
+        connections: list[NodeConnection]
+        if node_id is None or node_id == "all":
+            connections = self.registry.connections()
+        else:
+            selected_connection: NodeConnection | None = self.registry.get(node_id)
+            connections = [] if selected_connection is None else [selected_connection]
+        if not connections:
+            raise RuntimeError("no matching node is connected")
+        command_id: str = uuid4().hex
+        for connection in connections:
+            connection.enqueue_command(
+                control_pb2.COMMAND_TYPE_DELETE_RECORDINGS,
+                command_id=command_id,
+            )
+        return command_id
+
     async def send_time_ping(self, node_id: str | None = None) -> str:
         """Queue one NTP-style time ping for one connected node."""
         connections: list[NodeConnection] = self.registry.connections()
@@ -226,6 +244,11 @@ class ControlSession:
                 if ack.command_id in connection.pending_commands:
                     connection.pending_commands.discard(ack.command_id)
                     self.health.apply_ack(node_id, ack)
+                    print(
+                        f"command ack: node={node_id} command_id={ack.command_id} "
+                        f"state={ack.applied_state} error={ack.error or 'none'}",
+                        flush=True,
+                    )
             elif message_type == "status":
                 recording_id: str = self.health.apply_status(node_id, message.status)
                 self.data_streams.persist_live_observations(recording_id)

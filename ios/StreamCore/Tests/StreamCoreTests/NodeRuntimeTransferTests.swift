@@ -98,6 +98,41 @@ private actor CancellationTrackingTransferService:
     ) async throws {}
 }
 
+private actor BlockingUploadTransferService:
+    IphoneRerun_V1_TransferService.SimpleServiceProtocol
+{
+    private var uploadBegan = false
+    private var released = false
+
+    func uploadStarted() -> Bool { uploadBegan }
+    func release() { released = true }
+
+    func reportInventory(
+        request: IphoneRerun_V1_TransferInventory,
+        context: ServerContext
+    ) async throws -> IphoneRerun_V1_TransferPlan {
+        var plan = IphoneRerun_V1_TransferPlan()
+        plan.recordingID = request.recordingID
+        plan.segments = request.segments.map { descriptor in
+            var item = IphoneRerun_V1_SegmentPlan()
+            item.segmentID = descriptor.segmentID
+            return item
+        }
+        return plan
+    }
+
+    func uploadSegment(
+        request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
+        response: RPCWriter<IphoneRerun_V1_SegmentAck>,
+        context: ServerContext
+    ) async throws {
+        uploadBegan = true
+        while !released {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
 @Test func publicStopClearsBackgroundTransfer() async throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("public-stop-transfer-\(UUID().uuidString)", isDirectory: true)
@@ -154,6 +189,125 @@ private enum RetryTransferError: Error {
             }
         }
         #expect(counts.starts == 0)
+        #expect(await runtime.snapshot().state == .ready)
+    }
+}
+
+@Test func deleteRecordingsPreservesActiveCaptureAndAcknowledgesCurrentState() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("delete-recordings-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try await makeSealedRecording(root: root, recordingID: "sealed-one")
+    try await makeSealedRecording(root: root, recordingID: "sealed-two")
+
+    let suite = "delete-recordings-tests-\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defaults.set("active-recording", forKey: "StreamCore.activeRecording.node-1")
+    let service = MockCoordinator()
+    let transferService = MockTransferService()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(),
+        recordingStorageRoot: root,
+        recordingDefaults: defaults,
+        service: service,
+        additionalServices: [transferService]
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("ready") { await runtime.snapshot().state == .ready }
+        service.send(.start, id: "start")
+        try await eventually("streaming") { await runtime.snapshot().state == .streaming }
+
+        service.send(.deleteRecordings, id: "delete-recordings")
+
+        try await eventually("deletion ack") {
+            await service.messages().contains {
+                $0.ack.commandID == "delete-recordings"
+                    && $0.ack.appliedState == .streaming
+                    && $0.ack.error.isEmpty
+            }
+        }
+        let remaining = try FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey]
+        ).map(\.lastPathComponent).sorted()
+        #expect(remaining == ["active-recording"])
+        #expect(await runtime.snapshot().state == .streaming)
+    }
+}
+
+@Test func deleteRecordingsPreservesOnlyAnInFlightTransferSegment() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("delete-during-transfer-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try await makeSealedRecording(root: root, recordingID: "a-in-flight")
+    try await makeSealedRecording(root: root, recordingID: "z-delete")
+
+    let service = MockCoordinator()
+    let transferService = BlockingUploadTransferService()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        epochStore: InMemoryEpochStore(),
+        recordingStorageRoot: root,
+        service: service,
+        additionalServices: [transferService]
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("ready") { await runtime.snapshot().state == .ready }
+        try await eventually("segment upload begins") {
+            await transferService.uploadStarted()
+        }
+
+        service.send(.deleteRecordings, id: "delete-during-transfer")
+
+        try await eventually("deletion ack") {
+            await service.messages().contains {
+                $0.ack.commandID == "delete-during-transfer"
+                    && $0.ack.appliedState == .ready
+                    && $0.ack.error.isEmpty
+            }
+        }
+        let remaining = try FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil
+        ).map(\.lastPathComponent).sorted()
+        #expect(remaining == ["a-in-flight"])
+        let protectedFiles = try FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent("a-in-flight"),
+            includingPropertiesForKeys: nil
+        ).map(\.lastPathComponent).sorted()
+        #expect(protectedFiles == ["segment-000000.mcap"])
+        await transferService.release()
+    }
+}
+
+@Test func deleteRecordingsAcknowledgesFilesystemFailureWithoutChangingState() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("delete-recordings-file-\(UUID().uuidString)")
+    try Data([1]).write(to: root)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let service = MockCoordinator()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        transferAttemptLimit: 1,
+        epochStore: InMemoryEpochStore(),
+        recordingStorageRoot: root,
+        service: service
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("ready") { await runtime.snapshot().state == .ready }
+
+        service.send(.deleteRecordings, id: "delete-fails")
+
+        try await eventually("failure ack") {
+            await service.messages().contains {
+                $0.ack.commandID == "delete-fails"
+                    && $0.ack.appliedState == .ready
+                    && !$0.ack.error.isEmpty
+            }
+        }
         #expect(await runtime.snapshot().state == .ready)
     }
 }

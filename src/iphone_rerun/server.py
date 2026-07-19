@@ -190,6 +190,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
     async def request_configuration(self, streams: dict[str, bool]) -> str:
         return await self.control_session.request_configuration(streams)
 
+    async def request_delete_recordings(self, node_id: str | None = None) -> str:
+        return await self.control_session.request_delete_recordings(node_id)
+
     async def send_time_ping(self, node_id: str | None = None) -> str:
         return await self.control_session.send_time_ping(node_id)
 

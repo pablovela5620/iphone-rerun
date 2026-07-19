@@ -35,6 +35,8 @@ Mat4: TypeAlias = ndarray
 ALIGNMENT_SCHEMA_VERSION: Final[str] = "iphone-rerun-alignment:v1"
 FLAT_VIEW_HINT_REJECTIONS: Final[int] = 30
 """Solve-gate rejection count that triggers the one-time repositioning hint."""
+SOLVE_GATE_REASON: Final[str] = "solve_or_reprojection_gate"
+"""Rejection reason shared by the solve gate and the flat-view hint check."""
 RUB_T_RDF: Final[Mat4] = np.diag(np.asarray([1.0, -1.0, -1.0, 1.0], dtype=np.float64))
 
 
@@ -102,10 +104,19 @@ class AlignmentProjection:
 
 @runtime_checkable
 class AlignmentSink(Protocol):
-    """Logging callback required when a node alignment freezes."""
+    """Logging callbacks the alignment coordinator drives on its sink."""
+
+    def on_alignment_board(self, board: AprilTagBoardSpec) -> None:
+        """Log the static board geometry for a new capture."""
+
+    def on_alignment_detections(self, observation: "AlignmentFrameObservation") -> None:
+        """Log one sampled frame's 2D tag detections."""
 
     def on_alignment_freeze(self, freeze: AlignmentFreeze) -> None:
         """Log or retain one newly frozen node transform."""
+
+    def on_alignment_projection(self, projection: "AlignmentProjection") -> None:
+        """Log one frozen solve's projected-board QA overlay."""
 
 
 @serde.serde
@@ -214,7 +225,6 @@ class _NodeAlignmentState:
     first_solve_timestamp_ns: int | None = None
     frozen_timestamp_ns: int | None = None
     paired_pose_timestamp_ns: int | None = None
-    last_solve: BoardPoseSolve | None = None
     world_T_rig_at_freeze: Mat4 | None = None
     freeze_emitted: bool = False
     projection_emitted: bool = False
@@ -282,9 +292,8 @@ class AlignmentCoordinator:
                 self._rotation_resolved = self.config.tag_rotation_deg is not None
                 board: AprilTagBoardSpec = self._board
             self.persist()
-            callback = getattr(self.sink, "on_alignment_board", None)
-            if callback is not None and self.config.enabled:
-                callback(board)
+            if self.sink is not None and self.config.enabled:
+                self.sink.on_alignment_board(board)
 
     def observe_pose(self, pose: ArkitPoseEvent) -> None:
         """Retain a bounded time-ordered ARKit pose history for pairing."""
@@ -348,7 +357,7 @@ class AlignmentCoordinator:
         viewed too flat (mirror-ambiguous) or too poorly to trust; no amount of
         waiting fixes physics, only the operator can.
         """
-        rejections: int = snapshot.rejected_counts.get("solve_or_reprojection_gate", 0)
+        rejections: int = snapshot.rejected_counts.get(SOLVE_GATE_REASON, 0)
         if rejections != FLAT_VIEW_HINT_REJECTIONS or snapshot.accepted_count >= self.config.min_solves:
             return
         print(
@@ -408,7 +417,6 @@ class AlignmentCoordinator:
                     cam_T_rig = np.eye(4, dtype=np.float64)
                 candidate = world_T_rig_from_camera(rub_T_board, np.asarray(cam_T_rig, dtype=np.float64))
             state.intrinsics = intrinsics
-            state.last_solve = solve
             if state.first_solve_timestamp_ns is None:
                 state.first_solve_timestamp_ns = source_timestamp_ns
             snapshot = state.convergence.add(
@@ -441,9 +449,7 @@ class AlignmentCoordinator:
         if freeze is not None:
             self.persist()
         if freeze is not None and self.sink is not None:
-            callback = getattr(self.sink, "on_alignment_freeze", None)
-            if callback is not None:
-                callback(freeze)
+            self.sink.on_alignment_freeze(freeze)
         return snapshot
 
     def snapshot(self, node_id: str, lens: str) -> PoseConvergenceSnapshot | None:
@@ -480,9 +486,10 @@ class AlignmentCoordinator:
             board,
             label=f"{frame.node_id}:{lens}",
         )
-        callback = getattr(self.sink, "on_alignment_detections", None)
-        if callback is not None:
-            callback(AlignmentFrameObservation(frame=frame, lens=lens, mode=mode, detections=detections))
+        if self.sink is not None:
+            self.sink.on_alignment_detections(
+                AlignmentFrameObservation(frame=frame, lens=lens, mode=mode, detections=detections)
+            )
         with self._lock:
             if any(
                 state.node_id == frame.node_id and state.convergence.frozen
@@ -524,7 +531,7 @@ class AlignmentCoordinator:
             max_reproj_rmse_px=self.config.max_reproj_rmse_px,
         )
         if solve is None:
-            snapshot = self.reject(frame.node_id, lens, mode, "solve_or_reprojection_gate")
+            snapshot = self.reject(frame.node_id, lens, mode, SOLVE_GATE_REASON)
             self._maybe_hint_flat_view(frame.node_id, lens, snapshot)
             return
         cam_T_rig: Mat4 | None = None
@@ -549,9 +556,8 @@ class AlignmentCoordinator:
                 state.projection_emitted = True
                 emit_projection = True
         if emit_projection:
-            projection_callback = getattr(self.sink, "on_alignment_projection", None)
-            if projection_callback is not None:
-                projection_callback(
+            if self.sink is not None:
+                self.sink.on_alignment_projection(
                     AlignmentProjection(
                         frame=frame,
                         lens=lens,

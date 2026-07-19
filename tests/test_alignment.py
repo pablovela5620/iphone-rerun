@@ -36,8 +36,17 @@ class RecordingAlignmentSink:
     def __init__(self) -> None:
         self.freezes: list[AlignmentFreeze] = []
 
+    def on_alignment_board(self, board: AprilTagBoardSpec) -> None:
+        pass
+
+    def on_alignment_detections(self, observation: AlignmentFrameObservation) -> None:
+        pass
+
     def on_alignment_freeze(self, freeze: AlignmentFreeze) -> None:
         self.freezes.append(freeze)
+
+    def on_alignment_projection(self, projection: AlignmentProjection) -> None:
+        pass
 
 
 def _pose_matrix(pose: ArkitPoseEvent) -> np.ndarray:
@@ -342,9 +351,9 @@ def test_alignment_viz_logs_board_detection_and_projection_paths() -> None:
     assert "world/rig_00/cam_00/pinhole/board_axes" in paths
 
 
-def test_flat_view_hint_prints_once_at_rejection_threshold(capsys) -> None:
+def test_flat_view_hint_prints_once_at_rejection_threshold(capsys, tmp_path: Path) -> None:
     """Persistent solve-gate rejections tell the operator to angle the phone."""
-    coordinator = AlignmentCoordinator()
+    coordinator = AlignmentCoordinator(artifact_root=tmp_path)
     coordinator.start_capture("cap-hint")
     for _ in range(FLAT_VIEW_HINT_REJECTIONS + 5):
         snapshot = coordinator.reject("phone-1", "wide", "arkit-rgb", "solve_or_reprojection_gate")

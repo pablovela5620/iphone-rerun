@@ -7,7 +7,6 @@ import numpy as np
 from simplecv.camera_parameters import PinholeParameters
 from simplecv.rig import INDEX_WIDTH, CameraSensor, Rig, RigCalibration, RigPoseStream, SensorKind, entity_id
 
-from iphone_rerun.camera_geometry import quaternion_rotation_matrix
 from iphone_rerun.streams import CameraMode
 
 RIG_SCHEMA_VERSION: Final[str] = "iphone-rerun-rig:v1"
@@ -103,21 +102,6 @@ class RigRegistry:
         cameras_by_index[index] = camera
         descriptor.rig.calibration.cameras = [cameras_by_index[key] for key in sorted(cameras_by_index)]
         return camera
-
-    def set_pose(
-        self,
-        node_id: str,
-        translation_xyz: tuple[float, float, float],
-        quaternion_xyzw: tuple[float, float, float, float],
-    ) -> RigPoseStream:
-        """Store the latest live pose in a bounded one-sample canonical pose stream."""
-        descriptor: RigDescriptor = self.descriptor(node_id)
-        pose_stream: RigPoseStream = RigPoseStream(
-            world_t_rig=np.asarray([translation_xyz], dtype=np.float64),
-            world_R_rig=np.asarray([quaternion_rotation_matrix(quaternion_xyzw)], dtype=np.float64),
-        )
-        descriptor.rig.pose_stream = pose_stream
-        return pose_stream
 
     def set_pose_matrix(self, node_id: str, world_T_rig: np.ndarray) -> RigPoseStream:
         """Store one canonical pose from a composed world-from-rig matrix."""

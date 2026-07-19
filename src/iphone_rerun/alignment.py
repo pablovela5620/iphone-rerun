@@ -497,11 +497,16 @@ class AlignmentCoordinator:
                     self._board = replace(self._board, tag_rotation_deg=rotation)
                     self._rotation_resolved = True
                     board = self._board
+        with self._lock:
+            previous_solve: BoardPoseSolve | None = self._state(
+                frame.node_id, lens, mode
+            ).last_solve
         solve: BoardPoseSolve | None = solve_board_pose(
             detections,
             board,
             intrinsics,
             max_reproj_rmse_px=self.config.max_reproj_rmse_px,
+            prior_cam_T_board=None if previous_solve is None else previous_solve.cam_T_board,
         )
         if solve is None:
             self.reject(frame.node_id, lens, mode, "solve_or_reprojection_gate")

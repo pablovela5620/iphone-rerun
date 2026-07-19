@@ -299,3 +299,15 @@ def test_near_frontal_ambiguous_pose_is_rejected_oblique_accepted() -> None:
     )
     assert oblique is not None
     assert np.linalg.norm(oblique.cam_T_board[:3, 3] - oblique_cam_T_board[:3, 3]) < 0.02
+
+    # A prior pose breaks the frontal tie instead of rejecting the frame.
+    disambiguated: BoardPoseSolve | None = solve_board_pose(
+        synthetic_detections(frontal_cam_T_board, [14]),
+        board,
+        intrinsics,
+        prior_cam_T_board=frontal_cam_T_board,
+    )
+    assert disambiguated is not None
+    assert rotation_error_deg(
+        disambiguated.cam_T_board[:3, :3], frontal_cam_T_board[:3, :3]
+    ) < 5.0

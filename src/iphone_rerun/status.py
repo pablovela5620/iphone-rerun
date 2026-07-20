@@ -1,9 +1,11 @@
 """Typed coordinator automation status schema."""
 
 from dataclasses import dataclass, field
-from typing import Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 import serde
+
+from iphone_rerun.clock_map import ClockSync
 
 ThermalStatus: TypeAlias = Literal["unspecified", "nominal", "fair", "serious", "critical"]
 
@@ -103,21 +105,30 @@ class CalibrationStatus:
     """Node-owned calibration revision."""
 
 
-@serde.serde
-@dataclass(frozen=True, slots=True)
-class SyncStatus:
-    """Coordinator mapping of one node's source clock."""
+SyncStatus: TypeAlias = ClockSync
+"""Status-boundary alias for the canonical node clock mapping."""
 
-    offset_ns: int = 0
-    """Nanoseconds added to node source time to obtain coordinator time."""
-    uncertainty_ns: int = 0
-    """Estimated mapping uncertainty in nanoseconds."""
-    drift_ppm: float = 0.0
-    """Estimated additive-offset drift in parts per million."""
-    rtt_min_ms: float = 0.0
-    """Minimum observed network round-trip time in milliseconds."""
-    synchronized: bool = False
-    """Whether a valid time-sync exchange has completed."""
+
+def _serialize_sync_status(sync: ClockSync) -> dict[str, int | float | bool]:
+    """Serialize only the legacy schema-eight synchronization fields."""
+    return {
+        "offset_ns": sync.offset_ns,
+        "uncertainty_ns": sync.uncertainty_ns,
+        "drift_ppm": sync.drift_ppm,
+        "rtt_min_ms": sync.rtt_min_ms,
+        "synchronized": sync.synchronized,
+    }
+
+
+def _deserialize_sync_status(value: dict[str, Any]) -> ClockSync:
+    """Parse a schema-eight synchronization entry into ``ClockSync``."""
+    return ClockSync(
+        offset_ns=int(value["offset_ns"]),
+        uncertainty_ns=int(value["uncertainty_ns"]),
+        drift_ppm=float(value["drift_ppm"]),
+        rtt_min_ms=float(value["rtt_min_ms"]),
+        synchronized=bool(value["synchronized"]),
+    )
 
 
 @serde.serde
@@ -182,7 +193,10 @@ class NodeStatus:
     """Battery fraction, or negative one when unavailable."""
     recording: RecordingStatus
     """Latest node-owned device-local recording state."""
-    sync: SyncStatus
+    sync: SyncStatus = serde.field(
+        serializer=_serialize_sync_status,
+        deserializer=_deserialize_sync_status,
+    )
     """Latest node-source to coordinator clock mapping."""
     association_matches: int = 0
     """Exact ARKit video/pose capture-key matches."""

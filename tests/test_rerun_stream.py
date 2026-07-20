@@ -282,8 +282,8 @@ def test_clock_offsets_map_two_nodes_onto_one_shared_timeline() -> None:
     """Synchronized node clocks share the first mapped sample as time zero."""
     recording: FakeRecording = FakeRecording()
     registry: ClockRegistry = ClockRegistry()
-    registry.set_sync("phone-a", offset_ns=5_000_000_000, uncertainty_ns=1_000_000)
-    registry.set_sync("phone-b", offset_ns=-2_000_000_000, uncertainty_ns=2_000_000)
+    registry.set_sync("phone-a", ClockSync(offset_ns=5_000_000_000, uncertainty_ns=1_000_000))
+    registry.set_sync("phone-b", ClockSync(offset_ns=-2_000_000_000, uncertainty_ns=2_000_000))
     logger: VideoLogger = VideoLogger(
         recording=recording,
         stream=FakeBinaryStream(),
@@ -339,7 +339,7 @@ def test_sync_scalars_log_once_per_mapping_update() -> None:
     """Repeated samples do not duplicate unchanged synchronization diagnostics."""
     recording: FakeRecording = FakeRecording()
     registry: ClockRegistry = ClockRegistry()
-    registry.set_sync("phone", offset_ns=1_000_000, uncertainty_ns=2_000_000)
+    registry.set_sync("phone", ClockSync(offset_ns=1_000_000, uncertainty_ns=2_000_000))
     logger: VideoLogger = VideoLogger(
         recording=recording,
         stream=FakeBinaryStream(),
@@ -352,7 +352,7 @@ def test_sync_scalars_log_once_per_mapping_update() -> None:
 
     logger.log_pose(sample)
     logger.log_pose(replace(sample, sequence=2, capture_id=2))
-    registry.set_sync("phone", offset_ns=3_000_000, uncertainty_ns=4_000_000)
+    registry.set_sync("phone", ClockSync(offset_ns=3_000_000, uncertainty_ns=4_000_000))
     logger.log_pose(replace(sample, sequence=3, capture_id=3))
 
     sync_paths: list[str] = [path for path, _archetype, _static in recording.logs if path.startswith("sync/")]
@@ -377,7 +377,7 @@ def test_clock_mapping_cache_refreshes_only_when_registry_generation_changes() -
 
     recording: FakeRecording = FakeRecording()
     registry: CountingClockRegistry = CountingClockRegistry()
-    registry.set_sync("phone", offset_ns=1_000_000, uncertainty_ns=2_000_000)
+    registry.set_sync("phone", ClockSync(offset_ns=1_000_000, uncertainty_ns=2_000_000))
     logger: VideoLogger = VideoLogger(
         recording=recording,
         stream=FakeBinaryStream(),
@@ -390,7 +390,7 @@ def test_clock_mapping_cache_refreshes_only_when_registry_generation_changes() -
 
     logger.log_pose(sample)
     logger.log_pose(replace(sample, sequence=2, capture_id=2))
-    registry.set_sync("phone", offset_ns=3_000_000, uncertainty_ns=4_000_000)
+    registry.set_sync("phone", ClockSync(offset_ns=3_000_000, uncertainty_ns=4_000_000))
     logger.log_pose(replace(sample, sequence=3, capture_id=3))
 
     assert registry.sync_calls == 2

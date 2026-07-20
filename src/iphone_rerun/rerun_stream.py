@@ -13,9 +13,14 @@ import rerun as rr
 from rerun.recording_stream import BinaryStream
 
 from iphone_rerun.arkit_logging import ArkitNodeLogger
-from iphone_rerun.blueprint import make_composed_blueprint
-from iphone_rerun.camera_geometry import BlueprintLayout, NodeMode
-from iphone_rerun.clock_map import ClockRegistry, ClockSync
+from iphone_rerun.blueprint import BlueprintSender
+from iphone_rerun.camera_geometry import NodeMode
+from iphone_rerun.clock_map import (
+    ClockRegistry,
+    ClockSync,
+    MappedTime,
+    NodeClockMapper,
+)
 from iphone_rerun.dual_logging import DepthMapSnapshot, DualRigLogger
 from iphone_rerun.samples import (
     ArkitPoseEvent,
@@ -97,54 +102,6 @@ class BinarySink(Protocol):
 
 
 @dataclass(slots=True)
-class BlueprintSender:
-    """Deduplicate and replay the current composed viewer layout."""
-
-    recording: RecordingSink
-    """Recording receiving viewer blueprints."""
-    layouts_by_node: dict[str, BlueprintLayout] = field(default_factory=dict)
-    """Latest layout sent for each node."""
-    _sent_key: frozenset[BlueprintLayout] | None = None
-    """Membership, mode, and depth set represented by the last blueprint."""
-
-    def reset(self, recording: RecordingSink) -> None:
-        """Reset layout state and switch the recording sink."""
-        self.recording = recording
-        self.layouts_by_node.clear()
-        self._sent_key = None
-
-    def send(
-        self,
-        node_id: str,
-        camera: CameraMode | str,
-        *,
-        has_depth: bool | None = None,
-        force: bool = False,
-    ) -> None:
-        """Send one changed layout, preserving same-mode depth when omitted."""
-        existing: BlueprintLayout | None = self.layouts_by_node.get(node_id)
-        resolved_depth: bool = (
-            existing.has_depth
-            if has_depth is None and existing is not None and existing.camera == camera
-            else bool(has_depth)
-        )
-        layout: BlueprintLayout = BlueprintLayout(node_id=node_id, camera=camera, has_depth=resolved_depth)
-        if not force and self.layouts_by_node.get(node_id) == layout:
-            return
-        self.layouts_by_node[node_id] = layout
-        current_key: frozenset[BlueprintLayout] = frozenset(self.layouts_by_node.values())
-        if force or self._sent_key != current_key:
-            self.recording.send_blueprint(make_composed_blueprint(list(current_key)))
-            self._sent_key = current_key
-
-    def replay(self) -> None:
-        """Resend the current composed layout once for a late-joining viewer."""
-        if self.layouts_by_node:
-            self.recording.send_blueprint(make_composed_blueprint(list(self.layouts_by_node.values())))
-            self._sent_key = frozenset(self.layouts_by_node.values())
-
-
-@dataclass(slots=True)
 class VideoLogger:
     """Log samples and expose serialized RRD bytes through one lock.
 
@@ -169,14 +126,10 @@ class VideoLogger:
     """Unread tail bytes retained across rotation."""
     _base_mapped_ns: int | None = None
     """First coordinator-mapped timestamp shared by every node."""
-    _fallback_offset_ns_by_node: dict[str, int] = field(default_factory=dict)
-    """Arrival-anchored offset retained for nodes without synchronization."""
     _logged_sync_by_node: dict[str, ClockSync] = field(default_factory=dict)
     """Last synchronization values emitted into this recording."""
-    _sync_cache_by_node: dict[str, ClockSync | None] = field(default_factory=dict)
-    """Mappings refreshed only after the registry generation changes."""
-    _clock_registry_generation: int = -1
-    """Last lock-free registry generation observed by the sample path."""
+    _clock_mapper: NodeClockMapper = field(init=False)
+    """Recording-scoped canonical synchronized and arrival clock mapper."""
     _color_by_node: dict[str, tuple[int, int, int]] = field(default_factory=dict)
     """Stable first-seen identity color for each node in this recording."""
     _styled_imu_paths: set[str] = field(default_factory=set)
@@ -199,6 +152,7 @@ class VideoLogger:
         self._arkit = ArkitNodeLogger(self.recording, self.trajectory_capacity)
         self._dual = DualRigLogger(self.recording)
         self._blueprints = BlueprintSender(self.recording)
+        self._clock_mapper = NodeClockMapper(self.clock_registry)
 
     @classmethod
     def create(cls, application_id: str, clock_registry: ClockRegistry | None = None) -> Self:
@@ -237,10 +191,8 @@ class VideoLogger:
     def _reset_recording_state(self) -> None:
         """Reset facade and collaborator state for a new recording."""
         self._base_mapped_ns = None
-        self._fallback_offset_ns_by_node.clear()
         self._logged_sync_by_node.clear()
-        self._sync_cache_by_node.clear()
-        self._clock_registry_generation = -1
+        self._clock_mapper.reset()
         self._color_by_node.clear()
         self._styled_imu_paths.clear()
         self._latest_time_seconds = 0.0
@@ -371,7 +323,7 @@ class VideoLogger:
         with self._lock:
             self._set_time(sample)
             depth: DepthMapSnapshot = self._dual.remember_depth(sample)
-            self._blueprints.send(sample.node_id, CameraMode.DUAL, has_depth=True)
+            self._blueprints.observe_depth(sample.node_id, CameraMode.DUAL)
             self._dual.ensure_lowres_pinhole(sample.node_id, sample.session_id, sample.stream_epoch, depth)
             self._log_depth_image(sample, dual_depth_entity(sample.node_id))
 
@@ -414,21 +366,14 @@ class VideoLogger:
 
     def _set_node_time(self, node_id: str, source_timestamp_ns: int, *, arrival_ns: int | None = None) -> float:
         """Map one node timestamp onto the recording's shared timeline."""
-        generation: int = self.clock_registry.generation
-        if generation != self._clock_registry_generation:
-            self._sync_cache_by_node.clear()
-            self._clock_registry_generation = generation
-        if node_id not in self._sync_cache_by_node:
-            self._sync_cache_by_node[node_id] = self.clock_registry.sync(node_id)
-        sync: ClockSync | None = self._sync_cache_by_node[node_id]
-        if sync is None:
-            received_ns: int = time.monotonic_ns() if arrival_ns is None else arrival_ns
-            fallback_offset_ns: int = self._fallback_offset_ns_by_node.setdefault(
-                node_id, received_ns - source_timestamp_ns
-            )
-            mapped_ns: int = source_timestamp_ns + fallback_offset_ns
-        else:
-            mapped_ns = sync.coordinator_time_ns(source_timestamp_ns)
+        received_ns: int = time.monotonic_ns() if arrival_ns is None else arrival_ns
+        mapped: MappedTime = self._clock_mapper.map_sample(
+            node_id,
+            source_ns=source_timestamp_ns,
+            receive_ns=received_ns,
+        )
+        mapped_ns: int = mapped.coordinator_ns
+        sync: ClockSync | None = mapped.sync
         if self._base_mapped_ns is None:
             self._base_mapped_ns = mapped_ns
         relative_seconds: float = (mapped_ns - self._base_mapped_ns) / 1_000_000_000.0
@@ -464,7 +409,7 @@ class VideoLogger:
                 if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
                     self._arkit.clear_replay(sample.node_id)
         self._mode_by_node[sample.node_id] = NodeMode(sample.session_id, sample.stream_epoch, camera)
-        self._blueprints.send(sample.node_id, camera)
+        self._blueprints.observe_camera(sample.node_id, camera)
 
     def replay_static_state(self) -> None:
         """Re-log complete current state for every node and mode."""

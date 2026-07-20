@@ -1,6 +1,8 @@
 """Composed viewer layout for one shared multi-node recording."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
 
 import rerun as rr
 import rerun.blueprint as rrb
@@ -17,6 +19,65 @@ from iphone_rerun.streams import (
 
 IMU_WINDOW_SECONDS: float = 5.0
 """Half-width of the cursor-centered IMU plot window."""
+
+
+@runtime_checkable
+class BlueprintRecordingSink(Protocol):
+    """Recording operation required by composed blueprint state."""
+
+    def send_blueprint(self, blueprint: Any) -> None:
+        """Send one viewer layout for the recording."""
+
+
+@dataclass(slots=True)
+class BlueprintSender:
+    """Deduplicate explicit camera and depth layout transitions."""
+
+    recording: BlueprintRecordingSink
+    """Recording receiving viewer blueprints."""
+    layouts_by_node: dict[str, BlueprintLayout] = field(default_factory=dict)
+    """Latest layout sent for each node."""
+    _sent_key: frozenset[BlueprintLayout] | None = None
+    """Membership, mode, and depth set represented by the last blueprint."""
+
+    def reset(self, recording: BlueprintRecordingSink) -> None:
+        """Reset layout state and switch the recording sink."""
+        self.recording = recording
+        self.layouts_by_node.clear()
+        self._sent_key = None
+
+    def observe_camera(self, node_id: str, camera: CameraMode | str) -> None:
+        """Observe a node camera mode, preserving depth only within that mode."""
+        existing: BlueprintLayout | None = self.layouts_by_node.get(node_id)
+        has_depth: bool = (
+            existing.has_depth
+            if existing is not None and existing.camera == camera
+            else False
+        )
+        self._send_layout(BlueprintLayout(node_id, camera, has_depth))
+
+    def observe_depth(self, node_id: str, camera: CameraMode | str) -> None:
+        """Transition one node's current camera layout to visible depth."""
+        self._send_layout(BlueprintLayout(node_id, camera, True))
+
+    def replay(self) -> None:
+        """Resend the current composed layout once for a late-joining viewer."""
+        if self.layouts_by_node:
+            layouts: list[BlueprintLayout] = list(self.layouts_by_node.values())
+            self.recording.send_blueprint(make_composed_blueprint(layouts))
+            self._sent_key = frozenset(layouts)
+
+    def _send_layout(self, layout: BlueprintLayout) -> None:
+        """Send only when one explicit layout transition changes composition."""
+        if self.layouts_by_node.get(layout.node_id) == layout:
+            return
+        self.layouts_by_node[layout.node_id] = layout
+        current_key: frozenset[BlueprintLayout] = frozenset(
+            self.layouts_by_node.values()
+        )
+        if self._sent_key != current_key:
+            self.recording.send_blueprint(make_composed_blueprint(list(current_key)))
+            self._sent_key = current_key
 
 
 def _imu_axis() -> rrb.archetypes.TimeAxis:

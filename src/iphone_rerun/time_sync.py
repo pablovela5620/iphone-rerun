@@ -14,37 +14,15 @@ conversion participates in sample placement.
 from dataclasses import dataclass, field
 from typing import Final
 
+from iphone_rerun.clock_map import ClockSync, TIME_SYNC_ASSUMED_DRIFT_PPM
+
 
 TIME_SYNC_MAX_SAMPLE_AGE: Final[int] = 150_000_000_000
 """Maximum fresh-sample age in coordinator monotonic nanoseconds."""
-TIME_SYNC_ASSUMED_DRIFT_PPM: Final[float] = 50.0
-"""Uncertainty growth bound used when every retained sample is stale."""
 TIME_SYNC_STEP_NS: Final[int] = 5_000_000
 """Offset discontinuity requiring two-sample sleep/wake confirmation."""
 TIME_SYNC_WINDOW_SIZE: Final[int] = 64
 """Default bounded estimator and pending-ping capacity."""
-
-
-@dataclass(frozen=True, slots=True)
-class TimeSyncEstimate:
-    """Latest bounded-window clock mapping for one node."""
-
-    anchor_coordinator_ns: int
-    """Coordinator midpoint at which ``offset_ns`` was measured."""
-    offset_ns: int
-    """Nanoseconds added to node source time to obtain coordinator time."""
-    uncertainty_ns: int
-    """Half the winning round-trip time in nanoseconds."""
-    drift_ppm: float
-    """Least-squares additive-offset slope in parts per million."""
-    rtt_min_ms: float
-    """Winning minimum round-trip time in milliseconds."""
-    rtt_ns: int
-    """Winning minimum round-trip time in nanoseconds."""
-    samples: int
-    """Number of probe samples retained in the sliding window."""
-    synchronized: bool
-    """Whether at least one valid probe has established a mapping."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +65,7 @@ class TimeSyncEngine:
         coordinator_receive_ns: int,
         *,
         refresh_id: int,
-    ) -> TimeSyncEstimate:
+    ) -> ClockSync:
         """Add one pong exchange and return the updated clock mapping.
 
         Args:
@@ -133,7 +111,7 @@ class TimeSyncEngine:
                 )
             self._step_candidate = None
         if self._samples:
-            published: TimeSyncEstimate = self.estimate(
+            published: ClockSync = self.estimate(
                 coordinator_now_ns=sample.coordinator_midpoint_ns
             )
             if abs(sample.offset_ns - published.offset_ns) > TIME_SYNC_STEP_NS:
@@ -144,7 +122,7 @@ class TimeSyncEngine:
             del self._samples[: len(self._samples) - self.window_size]
         return self.estimate(coordinator_now_ns=sample.coordinator_midpoint_ns)
 
-    def estimate(self, coordinator_now_ns: int | None = None) -> TimeSyncEstimate:
+    def estimate(self, coordinator_now_ns: int | None = None) -> ClockSync:
         """Return the current estimate.
 
         Args:
@@ -172,15 +150,15 @@ class TimeSyncEngine:
         if not fresh_samples:
             age_ns: int = max(0, now_ns - winning.coordinator_midpoint_ns)
             uncertainty_ns += round(age_ns * TIME_SYNC_ASSUMED_DRIFT_PPM / 1_000_000.0)
-        return TimeSyncEstimate(
-            anchor_coordinator_ns=winning.coordinator_midpoint_ns,
+        return ClockSync(
             offset_ns=winning.offset_ns,
             uncertainty_ns=uncertainty_ns,
             drift_ppm=self._drift_ppm(),
             rtt_min_ms=winning.rtt_ns / 1_000_000.0,
-            rtt_ns=winning.rtt_ns,
             samples=len(self._samples),
             synchronized=True,
+            anchor_coordinator_ns=winning.coordinator_midpoint_ns,
+            rtt_ns=winning.rtt_ns,
         )
 
     def _drift_ppm(self) -> float:

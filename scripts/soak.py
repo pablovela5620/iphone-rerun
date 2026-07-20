@@ -3,6 +3,7 @@
 import os
 import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias
 
@@ -51,6 +52,62 @@ def streaming_node_ids(status: CoordinatorStatus) -> tuple[str, ...]:
     )
 
 
+def select_targets(status: CoordinatorStatus) -> tuple[str, ...]:
+    """Select every currently live node as an independent recovery target."""
+    return live_node_ids(status)
+
+
+@dataclass(slots=True)
+class NodeRecoveryTracker:
+    """Own per-node baselines, deadlines, and recovery predicates."""
+
+    minimum_new_samples: int
+    """Required sample advancement after the current baseline."""
+    deadlines_by_node: dict[str, float] = field(default_factory=dict)
+    """Recovery deadline keyed by selected node identifier."""
+    baselines_by_node: dict[str, int] = field(default_factory=dict)
+    """Current-session sample baseline keyed by node identifier."""
+    baseline_session: str | None = None
+    """Coordinator session owning the current sample baselines."""
+
+    def select(self, node_ids: tuple[str, ...], now: float) -> None:
+        """Install targets and give each one an independent recovery deadline."""
+        self.deadlines_by_node = {
+            node_id: now + RECOVERY_TIMEOUT_SECONDS for node_id in node_ids
+        }
+
+    def rebaseline(self, session_id: str) -> None:
+        """Discard dying-coordinator counts when the session changes."""
+        if session_id != self.baseline_session:
+            self.baselines_by_node.clear()
+            self.baseline_session = session_id
+
+    def update(self, node_id: str, node: NodeStatus | None) -> bool:
+        """Update one node baseline and return whether it has recovered."""
+        if node is None or node.state == "disconnected":
+            return False
+        baseline: int | None = self.baselines_by_node.get(node_id)
+        if baseline is None or node.sample_count < baseline:
+            baseline = node.sample_count
+            self.baselines_by_node[node_id] = baseline
+        age: float = (
+            99.0 if node.last_frame_age_seconds is None else node.last_frame_age_seconds
+        )
+        return (
+            node.state == "streaming"
+            and node.sample_count - baseline >= self.minimum_new_samples
+            and age < 2.0
+        )
+
+    def timed_out(self, now: float) -> tuple[str, ...]:
+        """Return selected nodes whose independent deadline has elapsed."""
+        return tuple(
+            node_id
+            for node_id, deadline in self.deadlines_by_node.items()
+            if now >= deadline
+        )
+
+
 def wait_for_streaming(
     minimum_new_samples: int = 60,
     *,
@@ -58,23 +115,15 @@ def wait_for_streaming(
 ) -> CoordinatorStatus:
     """Wait until every selected live node independently resumes streaming."""
     started: float = time.monotonic()
-    deadlines_by_node: dict[str, float] = {
-        node_id: started + RECOVERY_TIMEOUT_SECONDS
-        for node_id in required_node_ids or ()
-    }
+    tracker: NodeRecoveryTracker = NodeRecoveryTracker(minimum_new_samples)
+    tracker.select(required_node_ids or (), started)
     target_node_ids: tuple[str, ...] | None = required_node_ids
     selection_deadline: float = started + RECOVERY_TIMEOUT_SECONDS
-    baselines_by_node: dict[str, int] = {}
-    baseline_session: str | None = None
     while True:
         now: float = time.monotonic()
         if target_node_ids is None and now >= selection_deadline:
             raise TimeoutError("no live node became available within timeout")
-        timed_out_nodes: list[str] = [
-            node_id
-            for node_id, deadline in deadlines_by_node.items()
-            if now >= deadline
-        ]
+        timed_out_nodes: tuple[str, ...] = tracker.timed_out(now)
         if timed_out_nodes:
             raise TimeoutError(
                 "stream did not recover within timeout for: "
@@ -88,41 +137,20 @@ def wait_for_streaming(
             and time.time() - status.written_at < 5.0
         ):
             if target_node_ids is None:
-                selected_node_ids: tuple[str, ...] = live_node_ids(status)
+                selected_node_ids: tuple[str, ...] = select_targets(status)
                 if selected_node_ids:
                     target_node_ids = selected_node_ids
-                    deadlines_by_node = {
-                        node_id: now + RECOVERY_TIMEOUT_SECONDS
-                        for node_id in target_node_ids
-                    }
+                    tracker.select(target_node_ids, now)
             # Re-baseline on a new coordinator session or a count reset:
             # right after a restart the dying coordinator's final writes are
             # still fresh, and anchoring growth to its high sample count
             # would demand the new session re-climb it entirely.
-            if status.session_id != baseline_session:
-                baselines_by_node.clear()
-                baseline_session = status.session_id
-            recovered_node_ids: set[str] = set()
-            for node_id in target_node_ids or ():
-                node: NodeStatus | None = status.nodes.get(node_id)
-                if node is None or node.state == "disconnected":
-                    continue
-                baseline: int | None = baselines_by_node.get(node_id)
-                if baseline is None or node.sample_count < baseline:
-                    baseline = node.sample_count
-                    baselines_by_node[node_id] = baseline
-                age: float = (
-                    99.0
-                    if node.last_frame_age_seconds is None
-                    else node.last_frame_age_seconds
-                )
-                if (
-                    node.state == "streaming"
-                    and node.sample_count - baseline >= minimum_new_samples
-                    and age < 2.0
-                ):
-                    recovered_node_ids.add(node_id)
-            if target_node_ids and recovered_node_ids == set(target_node_ids):
+            tracker.rebaseline(status.session_id)
+            recovered: list[bool] = [
+                tracker.update(node_id, status.nodes.get(node_id))
+                for node_id in target_node_ids
+            ] if target_node_ids else []
+            if target_node_ids and all(recovered):
                 return status
         time.sleep(1.0)
 

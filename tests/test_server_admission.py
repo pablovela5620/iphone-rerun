@@ -96,7 +96,7 @@ async def test_dual_motion_pose_is_admitted_without_intrinsics(
 ) -> None:
     """Dual mode admits its advertised orientation-only CoreMotion stream."""
     events: list[PoseSampleEvent] = []
-    coordinator._on_pose = events.append
+    coordinator.data_streams.on_pose = events.append
 
     async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
         sample: pose_pb2.PoseSample = pose_sample(
@@ -199,7 +199,7 @@ async def test_pose_admission_rejects_camera_stream_mismatches(
 ) -> None:
     """Advertised pose IDs cannot cross the exact capture-mode boundary."""
     events: list[PoseSampleEvent] = []
-    coordinator._on_pose = events.append
+    coordinator.data_streams.on_pose = events.append
 
     async def samples() -> AsyncIterator[pose_pb2.PoseSample]:
         sample: pose_pb2.PoseSample = pose_sample(coordinator.session_id, stream_id=stream_id)
@@ -223,7 +223,7 @@ async def test_old_session_is_counted_as_drop_but_not_accepted(
 ) -> None:
     """A delayed sample from a dead coordinator session is nonfatal."""
     events: list[VideoSampleEvent] = []
-    coordinator._on_sample = events.append
+    coordinator.data_streams.on_sample = events.append
 
     async def samples() -> AsyncIterator[video_pb2.VideoSample]:
         yield video_sample("old-session")
@@ -285,9 +285,9 @@ async def test_v3_multimodal_streams_use_shared_identity_admission(
     imu_events: list[ImuSampleEvent] = []
     depth_events: list[DepthSampleEvent] = []
     confidence_events: list[ConfidenceSampleEvent] = []
-    coordinator._on_imu = imu_events.append
-    coordinator._on_depth = depth_events.append
-    coordinator._on_confidence = confidence_events.append
+    coordinator.data_streams.on_imu = imu_events.append
+    coordinator.data_streams.on_depth = depth_events.append
+    coordinator.data_streams.on_confidence = confidence_events.append
 
     async def imu_samples() -> AsyncIterator[imu_pb2.ImuSample]:
         for sequence in (1, 1, 3):
@@ -337,7 +337,7 @@ async def test_dual_lidar_depth_is_admitted_only_for_rear_dual_capability(
 ) -> None:
     """Advertised AVFoundation LiDAR depth is valid only in dual mode."""
     depth_events: list[DepthSampleEvent] = []
-    coordinator._on_depth = depth_events.append
+    coordinator.data_streams.on_depth = depth_events.append
 
     async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
         yield depth_pb2.DepthSample(
@@ -378,7 +378,7 @@ async def test_depth_admission_rejects_camera_stream_mismatches(
 ) -> None:
     """Supported depth IDs cannot cross the exact capture-mode boundary."""
     depth_events: list[DepthSampleEvent] = []
-    coordinator._on_depth = depth_events.append
+    coordinator.data_streams.on_depth = depth_events.append
 
     async def depth_samples() -> AsyncIterator[depth_pb2.DepthSample]:
         yield depth_pb2.DepthSample(
@@ -481,8 +481,8 @@ async def test_unknown_camera_auto_start_admits_and_logs_advertised_video(
 
     logger: LegacyCameraLogger = LegacyCameraLogger()
     runtime: CoordinatorRuntime = make_runtime(logger=logger, server=coordinator)
-    coordinator._on_capture_start = runtime._rotate_recording
-    coordinator._on_sample = runtime._on_video
+    coordinator.capture_session.on_prepare = runtime._rotate_recording
+    coordinator.data_streams.on_sample = runtime._on_video
 
     async with live_control(
         coordinator_stub,
@@ -518,8 +518,8 @@ async def test_rpc_type_and_active_node_are_bound_before_capability_admission(
     """Claimed advertised IDs cannot cross RPC types or active node identity."""
     depth_events: list[DepthSampleEvent] = []
     video_events: list[VideoSampleEvent] = []
-    coordinator._on_depth = depth_events.append
-    coordinator._on_sample = video_events.append
+    coordinator.data_streams.on_depth = depth_events.append
+    coordinator.data_streams.on_sample = video_events.append
 
     async def wrong_depth_stream() -> AsyncIterator[depth_pb2.DepthSample]:
         yield depth_pb2.DepthSample(

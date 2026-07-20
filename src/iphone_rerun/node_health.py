@@ -12,6 +12,8 @@ from iphone_rerun.status import (
     CaptureStatus,
     CapabilityStatus,
     RecordingStatus,
+    NodeStatus,
+    StreamStatus,
     SyncStatus,
     ThermalStatus,
 )
@@ -48,6 +50,24 @@ class StreamHealth:
     """Latest node-reported queue depth."""
     reported_rate_hz: float = 0.0
     """Latest node-reported production rate."""
+
+    def to_status(self, now: float) -> StreamStatus:
+        """Build the published status model at coordinator time ``now``."""
+        return StreamStatus(
+            stream_epoch=self.stream_epoch,
+            last_sequence=self.last_sequence,
+            sample_count=self.sample_count,
+            approx_rate_hz=self.approx_rate_hz,
+            observed_drops=self.observed_drops,
+            last_frame_age_seconds=(
+                None
+                if self.last_sample_monotonic is None
+                else max(0.0, now - self.last_sample_monotonic)
+            ),
+            local_drops=self.local_drops,
+            queue_depth=self.queue_depth,
+            reported_rate_hz=self.reported_rate_hz,
+        )
 
 
 def _empty_recording() -> RecordingStatus:
@@ -135,6 +155,50 @@ class NodeHealth:
         if self.last_sample_monotonic is None:
             return None
         return max(0.0, now - self.last_sample_monotonic)
+
+    def to_status(
+        self,
+        now: float,
+        *,
+        receive_to_viewer_ms_mean: float,
+        receive_to_viewer_ms_max: float,
+    ) -> NodeStatus:
+        """Build the published node model without merging internal ownership."""
+        return NodeStatus(
+            state=self.state,
+            model=self.model,
+            camera=str(self.camera),
+            stream_epoch=self.stream_epoch,
+            last_sequence=self.last_sequence,
+            sample_count=self.sample_count,
+            keyframe_count=self.keyframe_count,
+            last_frame_age_seconds=self.last_frame_age_seconds(now),
+            approx_rate_hz=self.approx_rate_hz,
+            local_drops=self.local_drops,
+            observed_drops=self.observed_drops,
+            capture_to_send_ms_mean=self.capture_to_send_ms_mean,
+            capture_to_send_ms_max=self.capture_to_send_ms_max,
+            receive_to_viewer_ms_mean=receive_to_viewer_ms_mean,
+            receive_to_viewer_ms_max=receive_to_viewer_ms_max,
+            last_error=self.last_error,
+            streams={
+                stream_id: stream_health.to_status(now)
+                for stream_id, stream_health in self.streams.items()
+            },
+            capabilities=dict(self.capabilities),
+            applied_configuration=dict(self.applied_configuration),
+            thermal_state=self.thermal_state,
+            battery_level=self.battery_level,
+            recording=self.recording,
+            sync=self.sync,
+            association_matches=self.association_matches,
+            association_video_orphans=self.association_video_orphans,
+            association_pose_orphans=self.association_pose_orphans,
+            association_video_evictions=self.association_video_evictions,
+            association_pose_evictions=self.association_pose_evictions,
+            logging_dropped_events=self.logging_dropped_events,
+            calibrations=dict(self.calibrations),
+        )
 
 
 @dataclass(frozen=True, slots=True)

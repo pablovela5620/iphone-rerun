@@ -6,6 +6,8 @@ from fractions import Fraction
 from statistics import median
 from typing import Final, TypeAlias
 
+import serde
+
 from iphone_rerun.clock_map import ClockSync, MappedTime, NodeClockMapper
 
 
@@ -17,6 +19,7 @@ IndexPair: TypeAlias = tuple[int, int]
 Alignment: TypeAlias = tuple[IndexPair, ...]
 
 
+@serde.serde
 @dataclass(frozen=True, slots=True)
 class FlashComparison:
     """One monotonic flash match present across every analyzed node."""
@@ -64,6 +67,7 @@ class NodeFlashTrack:
         return tuple(onset.coordinator_ns for onset in self.onsets)
 
 
+@serde.serde
 @dataclass(frozen=True, slots=True)
 class ProbeResult:
     """Cross-node flash timing evidence and acceptance gates."""

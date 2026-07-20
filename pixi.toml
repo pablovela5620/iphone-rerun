@@ -16,22 +16,23 @@ mcap-protobuf-support = ">=0.5.3"
 APP_BUNDLE = "com.emve.iPhoneRerun"
 
 [tasks]
-app = "python -m iphone_rerun.app"
-synthetic-client = "python -m iphone_rerun.synthetic_client"
-test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" } }
-soak = "python scripts/soak.py"
-codegen = "python scripts/codegen.py"
-codegen-check = "python scripts/codegen.py --check"
-fetch-mcap-cli = "python scripts/fetch_mcap_cli.py"
-replay = "python scripts/replay_recording.py"
-sync-probe = "python scripts/sync_probe.py"
-codegen-check-python = "python scripts/codegen.py --check --skip-swift"
+app = { cmd = "python -m iphone_rerun.app", description = "Run the coordinator: gRPC server, Bonjour advertisement, Rerun logging, gradio UI" }
+synthetic-client = { cmd = "python -m iphone_rerun.synthetic_client", description = "Stream synthetic phone data at a running coordinator over real gRPC" }
+test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" }, description = "Run the Python test suite" }
+soak = { cmd = "python scripts/soak.py", description = "Long-running recovery soak: kill/relaunch phone apps and verify reconnect via the status file" }
+codegen = { cmd = "python scripts/codegen.py", description = "Regenerate Python and Swift protobuf/gRPC code from proto/" }
+codegen-check = { cmd = "python scripts/codegen.py --check", description = "Verify generated Python and Swift code is in sync with proto/" }
+fetch-mcap-cli = { cmd = "python scripts/fetch_mcap_cli.py", description = "Download the mcap CLI binary used to inspect phone recordings" }
+replay = { cmd = "python scripts/replay_recording.py", description = "Replay a transferred phone recording (MCAP) into a Rerun viewer" }
+sync-probe = { cmd = "python scripts/sync_probe.py", description = "Analyze a capture's flash-sync timing and write the evidence JSON" }
+codegen-check-python = { cmd = "python scripts/codegen.py --check --skip-swift", description = "Verify generated Python code is in sync with proto/ (skips Swift)" }
 # Portable CI entry points (CI steps stay `pixi run <task>`): every
 # platform runs `check`; macOS additionally runs `check-macos`.
-check = { depends-on = ["codegen-check-python", "test"] }
-check-macos = { depends-on = ["test", "swift-test", "codegen-check"] }
+check = { depends-on = ["codegen-check-python", "test"], description = "CI gate for every platform: Python codegen check + tests" }
+check-macos = { depends-on = ["test", "swift-test", "codegen-check"], description = "macOS-only CI gate: Python tests + Swift tests + full codegen check" }
 
 [tasks.ios-build]
+description = "Build the iPhone app for the connected dev phone (xcodegen + xcodebuild)"
 cmd = "xcodegen generate && xcodebuild -project iPhoneRerun.xcodeproj -scheme iPhoneRerun -destination id=$(python ../scripts/select_device.py) -derivedDataPath build/dd -allowProvisioningUpdates -allowProvisioningDeviceRegistration build"
 cwd = "ios"
 # foxglove/mcap carries git-LFS test data with objects missing upstream;
@@ -39,24 +40,30 @@ cwd = "ios"
 env = { GIT_LFS_SKIP_SMUDGE = "1" }
 
 [tasks.ios-install]
+description = "Install the built app onto the dev phone"
 cmd = "xcrun devicectl device install app --device $(python ../scripts/select_device.py) build/dd/Build/Products/Debug-iphoneos/iPhoneRerun.app"
 cwd = "ios"
 
 [tasks.ios-launch]
+description = "Launch the app on the dev phone with console attached"
 cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE"
 
 # ARKit capture mode selected by launch argument — no phone tap needed.
 [tasks.ios-launch-arkit]
+description = "Launch the app in ARKit capture mode (no phone tap needed)"
 cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE -- --capture-mode arkit"
 
 # Dual-camera capture mode selected by launch argument — no phone tap needed.
 [tasks.ios-launch-dual]
+description = "Launch the app in dual-camera capture mode (no phone tap needed)"
 cmd = "xcrun devicectl device process launch --console --device $(python scripts/select_device.py) $APP_BUNDLE -- --capture-mode dual"
 
 [tasks.ios-terminate]
+description = "Terminate the running app on the dev phone"
 cmd = "python scripts/terminate_app.py"
 
 [tasks.swift-test]
+description = "Run the StreamCore Swift test suite"
 cmd = "swift test"
 cwd = "ios/StreamCore"
 env = { GIT_LFS_SKIP_SMUDGE = "1" }

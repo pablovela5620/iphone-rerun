@@ -1,6 +1,7 @@
 """Lifecycle tests for the coordinator application runtime."""
 
 import asyncio
+from pathlib import Path
 import threading
 import time
 from dataclasses import replace
@@ -9,8 +10,10 @@ from typing import Any
 import pytest
 
 import iphone_rerun.app as app_module
+from iphone_rerun.alignment import AlignmentCoordinator
 from iphone_rerun.app import MODE_POLICIES, CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
+from iphone_rerun.fanout import ChunkFanout
 from iphone_rerun.logging_queue import LoggingEnvelope
 from iphone_rerun.node_health import CoordinatorHealth, NodeHealth
 from iphone_rerun.samples import (
@@ -206,6 +209,9 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
         def stop_capture(self) -> str:
             return "stopped"
 
+        def free_node_storage(self) -> str:
+            return "delete-requested"
+
         def stream_chunks(self) -> Any:
             yield b"chunk"
 
@@ -226,7 +232,7 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
     assert "## Nodes" in markdown
     assert "phone-a" in markdown
     assert "phone-b" in markdown
-    assert button_labels == ["Start capture", "Stop capture"]
+    assert button_labels == ["Start capture", "Stop capture", "Free node storage"]
     assert all(component["type"] != "checkbox" for component in components)
     assert all(
         dependency.get("api_name") != "apply_configuration"
@@ -234,8 +240,8 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
     )
 
 
-def test_runtime_start_and_stop_use_session_broadcast_api() -> None:
-    """The sole capture pair calls the coordinator's broadcast boundaries."""
+def test_runtime_controls_use_session_broadcast_api() -> None:
+    """The session controls call the coordinator's broadcast boundaries."""
     calls: list[str] = []
 
     class BroadcastServer:
@@ -247,6 +253,10 @@ def test_runtime_start_and_stop_use_session_broadcast_api() -> None:
             calls.append("stop-broadcast")
             return "stop-1"
 
+        async def request_delete_recordings(self) -> str:
+            calls.append("delete-broadcast")
+            return "delete-1"
+
     loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
     runtime: CoordinatorRuntime = make_runtime(server=BroadcastServer(), loop=loop)
     loop_thread: threading.Thread = threading.Thread(target=loop.run_forever)
@@ -254,12 +264,13 @@ def test_runtime_start_and_stop_use_session_broadcast_api() -> None:
     try:
         assert runtime.start_capture() == "capture-1"
         assert runtime.stop_capture() == "stop-1"
+        assert runtime.free_node_storage() == "delete-1"
     finally:
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(timeout=1.0)
         loop.close()
 
-    assert calls == ["start-broadcast", "stop-broadcast"]
+    assert calls == ["start-broadcast", "stop-broadcast", "delete-broadcast"]
 
 
 @pytest.mark.parametrize("pose_first", [True, False])
@@ -328,6 +339,104 @@ def test_queued_video_uses_camera_captured_at_admission() -> None:
     runtime._log_event(LoggingEnvelope(sample, sample.admission_camera, 1, 0))
 
     assert logger.video_cameras == [CameraMode.ARKIT]
+
+
+def test_current_generation_feeds_alignment_only_after_normal_logging() -> None:
+    """Calibration, pose, and video reach alignment after their normal log calls."""
+    order: list[str] = []
+
+    class OrderedLogger(RecordingLogger):
+        def on_calibration(self, event: CalibrationEvent) -> None:
+            order.append("log-calibration")
+            super().on_calibration(event)
+
+        def log_pose(self, event: PoseSampleEvent) -> None:
+            order.append("log-pose")
+            super().log_pose(event)
+
+        def log_video(self, event: VideoSampleEvent, *, camera: str | CameraMode) -> None:
+            order.append("log-video")
+            super().log_video(event, camera=camera)
+
+    class RecordingAlignment(AlignmentCoordinator):
+        def __init__(self) -> None:
+            self._test_capture_id: str | None = None
+
+        @property
+        def capture_id(self) -> str | None:
+            return self._test_capture_id
+
+        def start_capture(self, capture_id: str) -> None:
+            self._test_capture_id = capture_id
+            order.append("start-alignment")
+
+        def observe_calibration(self, _event: CalibrationEvent) -> None:
+            order.append("align-calibration")
+
+        def observe_pose(self, _event: ArkitPoseEvent) -> None:
+            order.append("align-pose")
+
+        def offer_video(self, _event: VideoSampleEvent, _mode: CameraMode | str) -> None:
+            order.append("offer-video")
+
+    health: CoordinatorHealth = CoordinatorHealth(
+        state="capturing",
+        session_id="session",
+        capture=CaptureStatus(active=True, started_at=1.0, capture_id="capture-1"),
+        nodes={},
+    )
+
+    class ActiveServer(ArkitServer):
+        pass
+
+    server: ActiveServer = ActiveServer()
+    server.health = health
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=OrderedLogger(),
+        server=server,
+        alignment=RecordingAlignment(),
+    )
+    pose, _depth, _confidence = multimodal_events()
+    calibration: CalibrationEvent = CalibrationEvent(
+        node_id="phone",
+        session_id="session",
+        stream_epoch=1,
+        stream_id="video/wide",
+        intrinsics_fx_fy_cx_cy=(1.0, 1.0, 0.0, 0.0),
+        resolution_wh=(1, 1),
+        parent_stream_id="",
+        parent_from_camera=(),
+        calibration_id=1,
+    )
+    video: VideoSampleEvent = VideoSampleEvent(
+        node_id="phone",
+        stream_id="video/wide",
+        session_id="session",
+        stream_epoch=1,
+        sequence=1,
+        capture_id=1,
+        source_timestamp_ns=1,
+        clock_domain_id="clock",
+        receive_monotonic=1.0,
+        keyframe=True,
+        codec_config_id=1,
+        payload=b"frame",
+        send_timestamp_ns=2,
+    )
+
+    runtime._log_event(LoggingEnvelope.for_calibration(calibration, 0))
+    runtime._log_event(LoggingEnvelope(pose, CameraMode.ARKIT, 1, 0))
+    runtime._log_event(LoggingEnvelope(video, CameraMode.ARKIT, 1, 0))
+
+    assert order == [
+        "start-alignment",
+        "log-calibration",
+        "align-calibration",
+        "log-pose",
+        "align-pose",
+        "log-video",
+        "offer-video",
+    ]
 
 
 def test_rotation_discards_queued_and_in_flight_events_from_previous_recording() -> None:
@@ -431,6 +540,39 @@ def test_rotation_failure_keeps_current_recording(
     assert "rotation failed" in capsys.readouterr().out
 
 
+def test_rotation_retires_alignment_generation_after_failed_drain() -> None:
+    """A wedged alignment worker is fenced before the viewer recording rotates."""
+    calls: list[str] = []
+
+    class BoundaryLogger(RecordingLogger):
+        def rotate_recording(self, _camera_mode: str | None = None) -> str:
+            calls.append("rotate")
+            self.recording_id = "recording-2"
+            return self.recording_id
+
+    class StuckAlignment(AlignmentCoordinator):
+        def __init__(self) -> None:
+            pass
+
+        def wait_idle(self) -> bool:
+            calls.append("wait")
+            return False
+
+        def retire_generation(self) -> None:
+            calls.append("retire")
+
+        def persist(self) -> None:
+            calls.append("persist")
+
+    runtime: CoordinatorRuntime = make_runtime(
+        logger=BoundaryLogger(),
+        alignment=StuckAlignment(),
+    )
+
+    assert runtime._rotate_recording([CameraMode.ARKIT])
+    assert calls == ["wait", "retire", "persist", "rotate"]
+
+
 def test_stale_dispatch_updates_association_through_one_generation_gate() -> None:
     """A stale direct dispatch keeps association state but emits no logger calls."""
     logger: RecordingLogger = RecordingLogger()
@@ -492,7 +634,7 @@ def test_calibration_is_generation_stamped_and_logged_by_worker() -> None:
     envelope: LoggingEnvelope | None = runtime._logging_queue.get(timeout=0.0)
     assert envelope is not None and envelope.recording_generation == 4
     assert envelope.camera is None
-    assert envelope.control_generation is None
+    assert envelope.control_generation == calibration.control_generation
     runtime._log_event(envelope)
     assert logger.calibrations == [calibration]
 
@@ -548,6 +690,33 @@ def test_receive_latency_tracks_only_oldest_sample_since_drain() -> None:
     runtime._track_receive(5.0)
 
     assert runtime._oldest_pending_receive_monotonic == 4.0
+
+
+def test_rrd_tee_enforces_cap_against_existing_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Append-mode tee accounting includes existing bytes and never crosses the cap."""
+    class ReplayLogger(RecordingLogger):
+        def replay_static_state(self) -> None:
+            pass
+
+    path: Path = tmp_path / "evidence.rrd"
+    path.write_bytes(b"1234")
+    fanout: ChunkFanout = ChunkFanout()
+    runtime: CoordinatorRuntime = make_runtime(logger=ReplayLogger(), fanout=fanout)
+    monkeypatch.setattr(app_module, "RRD_TEE_MAX_BYTES", 5)
+    tee_thread: threading.Thread = threading.Thread(target=runtime._tee_rrd_forever, args=(path,))
+    tee_thread.start()
+    deadline: float = time.monotonic() + 1.0
+    while fanout.subscriber_count() == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    fanout.publish(b"abcd")
+    runtime._stop_event.set()
+    tee_thread.join(timeout=1.5)
+
+    assert not tee_thread.is_alive()
+    assert path.read_bytes() == b"1234a"
 
 
 def test_imu_admission_returns_promptly_while_depth_logging_is_slow() -> None:
@@ -695,7 +864,7 @@ def test_main_closes_runtime_on_keyboard_interrupt(
     auto_start_values: list[bool] = []
 
     class FakeRuntime(CoordinatorRuntime):
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             auto_start_values.append(auto_start)
 
         def close(self) -> None:
@@ -727,7 +896,7 @@ def test_main_exits_cleanly_when_coordinator_advertisement_is_refused(
     )
 
     class RefusedRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             raise app_module.CoordinatorAlreadyAdvertisingError(message)
 
     monkeypatch.setattr(app_module, "CoordinatorRuntime", RefusedRuntime)
@@ -747,7 +916,7 @@ def test_main_exits_cleanly_when_mdns_startup_fails(
     message: str = "avahi-browse not found; run the coordinator through pixi"
 
     class FailedRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             raise RuntimeError(message)
 
     monkeypatch.setattr(app_module, "CoordinatorRuntime", FailedRuntime)
@@ -766,7 +935,7 @@ def test_main_installs_sigterm_handler_before_runtime_startup(
     events: list[str] = []
 
     class FailedRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             events.append("runtime")
             raise RuntimeError("startup failed")
 
@@ -790,7 +959,7 @@ def test_sigterm_during_runtime_construction_finishes_startup_then_cleans_up(
     events: list[str] = []
 
     class SignalledRuntime:
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             events.append("constructing")
             handler = handlers[app_module.signal.SIGTERM]
             handler(app_module.signal.SIGTERM, None)
@@ -817,7 +986,7 @@ def test_main_sigterm_handler_defers_cleanup_until_finally(
     closed: list[bool] = []
 
     class FakeRuntime(CoordinatorRuntime):
-        def __init__(self, auto_start: bool = False) -> None:
+        def __init__(self, auto_start: bool = False, **_kwargs: Any) -> None:
             pass
 
         def close(self) -> None:

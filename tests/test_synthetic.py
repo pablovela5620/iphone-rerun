@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from iphone_rerun.node_registry import NodeConnection
 from iphone_rerun.server import CoordinatorServer
 from iphone_rerun.synthetic import (
     SyntheticSample,
@@ -104,6 +105,44 @@ async def test_synthetic_node_stop_restart_and_idempotent_start(tmp_path: Path) 
 
 
 @pytest.mark.anyio
+async def test_synthetic_node_deletes_recordings_and_acknowledges_through_control(
+    tmp_path: Path,
+) -> None:
+    """A requested deletion reaches the node and its matching ack updates health."""
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1",
+        port=0,
+        transfer_root=tmp_path / "transfer",
+    )
+    await server.start()
+    node: SyntheticNode = SyntheticNode(port=server.port)
+    node.recording_id = "sealed-recording"
+    try:
+        await node.start()
+        command_id: str = await server.request_delete_recordings()
+
+        await wait_until(
+            lambda: any(
+                command_type == control_pb2.COMMAND_TYPE_DELETE_RECORDINGS
+                and ack_command_id == command_id
+                for command_type, _state, ack_command_id in node.ack_history
+            )
+        )
+        await wait_until(
+            lambda: server.health.nodes["synthetic-cam"].last_ack_state
+            == control_pb2.NODE_STATE_READY
+        )
+
+        connection: NodeConnection | None = server.node_registry.get("synthetic-cam")
+        assert connection is not None
+        assert command_id not in connection.pending_commands
+        assert node.recording_id == ""
+    finally:
+        await node.close()
+        await server.stop()
+
+
+@pytest.mark.anyio
 async def test_synthetic_node_reconnect_keeps_session_and_uses_new_epoch(
     tmp_path: Path,
 ) -> None:
@@ -183,6 +222,29 @@ async def test_synthetic_full_multimodal_lifecycle_over_loopback(
     assert all(server.health.nodes["synthetic-cam"].capabilities[stream].supported for stream in expected_streams)
     assert server.health.nodes["synthetic-cam"].thermal_state == "nominal"
     assert server.health.nodes["synthetic-cam"].battery_level == 1.0
+    await node.close()
+    await server.stop()
+
+
+@pytest.mark.anyio
+async def test_welcome_auto_enables_supported_depth_streams(tmp_path: Path) -> None:
+    """A depth-capable node is asked to enable depth right after welcome."""
+    samples: list[SyntheticSample] = generate_h264_samples(
+        width=160, height=96, fps=20, duration_seconds=0.1
+    )
+    server: CoordinatorServer = CoordinatorServer(
+        host="127.0.0.1", port=0, auto_start=True,
+        transfer_root=tmp_path / "transfer",
+    )
+    await server.start()
+    node: SyntheticNode = SyntheticNode(port=server.port, fps=100, samples=samples)
+    await node.start()
+    await wait_until(
+        lambda: DEPTH_ARKIT in server.health.nodes["synthetic-cam"].applied_configuration
+    )
+    applied = server.health.nodes["synthetic-cam"].applied_configuration
+    assert applied[DEPTH_ARKIT].enabled is True
+    assert applied[CONFIDENCE_ARKIT].enabled is True
     await node.close()
     await server.stop()
 

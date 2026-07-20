@@ -1,6 +1,7 @@
 """Behavioral tests for the V6 gRPC coordinator."""
 
 import asyncio
+import contextlib
 import math
 import threading
 import time
@@ -249,6 +250,9 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
         )
         welcome: control_pb2.CoordinatorMessage = await call.read()
         command: control_pb2.CoordinatorMessage = await call.read()
+        while command.WhichOneof("msg") == "configure":
+            # Skip the welcome-time depth auto-enable configure.
+            command = await call.read()
         assert welcome.WhichOneof("msg") == "welcome"
         assert command.command.type == control_pb2.COMMAND_TYPE_START
         return command.command
@@ -268,25 +272,29 @@ async def test_second_control_supersedes_first_and_owns_state_and_auto_start(
             )
         )
         await asyncio.sleep(0.01)
-        await first_call.write(
-            control_pb2.NodeMessage(
-                status=control_pb2.NodeStatus(
-                    state=control_pb2.NODE_STATE_ERROR,
-                    stream_epoch=10,
-                    last_sequence=100,
-                    last_error="stale",
+        # The coordinator may have already torn down the superseded stream, in
+        # which case these stale writes fail outright — equally proof they
+        # cannot mutate health.
+        with contextlib.suppress(Exception):
+            await first_call.write(
+                control_pb2.NodeMessage(
+                    status=control_pb2.NodeStatus(
+                        state=control_pb2.NODE_STATE_ERROR,
+                        stream_epoch=10,
+                        last_sequence=100,
+                        last_error="stale",
+                    )
                 )
             )
-        )
-        await first_call.write(
-            control_pb2.NodeMessage(
-                ack=control_pb2.CommandAck(
-                    command_id=first_command.command_id,
-                    applied_state=control_pb2.NODE_STATE_ERROR,
-                    error="stale ack",
+            await first_call.write(
+                control_pb2.NodeMessage(
+                    ack=control_pb2.CommandAck(
+                        command_id=first_command.command_id,
+                        applied_state=control_pb2.NODE_STATE_ERROR,
+                        error="stale ack",
+                    )
                 )
             )
-        )
         await second_call.write(
             control_pb2.NodeMessage(
                 ack=control_pb2.CommandAck(
@@ -364,6 +372,9 @@ async def test_pending_commands_are_cleared_when_control_ends(
     )
     await call.read()
     command_message: control_pb2.CoordinatorMessage = await call.read()
+    while command_message.WhichOneof("msg") == "configure":
+        # Skip the welcome-time depth auto-enable configure.
+        command_message = await call.read()
     command_id: str = command_message.command.command_id
     assert any(
         command_id in connection.pending_commands
@@ -410,6 +421,9 @@ async def test_time_ping_and_pong_are_recorded(
     """A sent ping and its returned node timestamps form one raw NTP sample."""
     async with live_control(coordinator_stub, writable=True) as call:
         start_message: control_pb2.CoordinatorMessage = await call.read()
+        while start_message.WhichOneof("msg") == "configure":
+            # Skip the welcome-time depth auto-enable configure.
+            start_message = await call.read()
         assert start_message.WhichOneof("msg") == "command"
         before_send_ns: int = time.monotonic_ns()
         ping_id: str = await coordinator.send_time_ping()
@@ -599,9 +613,12 @@ async def test_configuration_ack_is_token_gated_and_truthful(
         {VIDEO_ULTRAWIDE: True, DEPTH_ARKIT: True}
     )
     configure_message: control_pb2.CoordinatorMessage = await call.read()
-    while configure_message.WhichOneof("msg") != "configure":
+    while (
+        configure_message.WhichOneof("msg") != "configure"
+        or configure_message.configure.command_id != command_id
+    ):
+        # The welcome-time depth auto-enable emits its own configure first.
         configure_message = await call.read()
-    assert configure_message.configure.command_id == command_id
     await call.write(
         control_pb2.NodeMessage(
             configure_ack=control_pb2.ConfigureAck(

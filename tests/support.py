@@ -7,8 +7,10 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from threading import Lock
+from types import SimpleNamespace
 from typing import Any, TypedDict
 
+from iphone_rerun.alignment import AlignmentCoordinator
 from iphone_rerun.app import CoordinatorRuntime
 from iphone_rerun.association import FrameAssociator
 from iphone_rerun.logging_queue import DisposableEventQueue
@@ -169,6 +171,42 @@ class FakeVideoLogger:
         self.confidence_calls.append(associated_with_depth)
 
 
+class FakeAlignmentCoordinator(AlignmentCoordinator):
+    """No-thread alignment owner for partial runtime lifecycle tests."""
+
+    def __init__(self) -> None:
+        self._test_capture_id: str | None = None
+
+    @property
+    def capture_id(self) -> str | None:
+        return self._test_capture_id
+
+    def start_capture(self, capture_id: str) -> None:
+        self._test_capture_id = capture_id
+
+    def observe_pose(self, _pose: ArkitPoseEvent) -> None:
+        pass
+
+    def observe_calibration(self, _calibration: CalibrationEvent) -> None:
+        pass
+
+    def offer_video(self, _sample: VideoSampleEvent, _mode: CameraMode | str) -> None:
+        pass
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        del timeout
+        return True
+
+    def retire_generation(self) -> None:
+        pass
+
+    def persist(self) -> None:  # type: ignore[override]
+        pass
+
+    def close(self) -> None:
+        pass
+
+
 class FakeRecording:
     """Capture public Rerun log calls for component-level assertions."""
 
@@ -224,10 +262,15 @@ def make_runtime(
 ) -> CoordinatorRuntime:
     """Build the partial coordinator runtime used by focused lifecycle tests."""
     runtime: CoordinatorRuntime = object.__new__(CoordinatorRuntime)
+    runtime.alignment = FakeAlignmentCoordinator()
+    runtime._alignment_capture_id = ""
     if logger is not None:
         runtime.logger = logger
-    if server is not None:
-        runtime.server = server
+    runtime.server = server if server is not None else SimpleNamespace()
+    if "health" not in vars(runtime.server) and not hasattr(type(runtime.server), "health"):
+        runtime.server.health = SimpleNamespace(  # type: ignore[attr-defined]
+            capture=SimpleNamespace(capture_id="")
+        )
     runtime.associator = FrameAssociator()
     runtime._associated_depth_logged = OrderedDict()
     runtime._associated_confidence_logged = OrderedDict()

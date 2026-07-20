@@ -101,6 +101,9 @@ async def test_control_handshake_returns_process_session_and_auto_start(
     call = coordinator_stub.Control(messages())
     welcome_message: control_pb2.CoordinatorMessage = await call.read()
     command_message: control_pb2.CoordinatorMessage = await call.read()
+    while command_message.WhichOneof("msg") == "configure":
+        # Skip the welcome-time depth auto-enable configure.
+        command_message = await call.read()
 
     assert welcome_message.welcome.session_id == coordinator.session_id
     assert welcome_message.welcome.protocol_version == control_pb2.PROTOCOL_VERSION_6
@@ -136,6 +139,9 @@ async def test_control_handshake_does_not_start_capture_by_default() -> None:
         welcome: control_pb2.CoordinatorMessage = await anext(responses)
         assert welcome.WhichOneof("msg") == "welcome"
         response: control_pb2.CoordinatorMessage = await anext(responses)
+        while response.WhichOneof("msg") == "configure":
+            # Skip the welcome-time depth auto-enable configure.
+            response = await anext(responses)
         assert response.WhichOneof("msg") == "time_ping"
         assert coordinator.health.nodes["phone-1"].state != "streaming"
         assert coordinator.health.capture.active is False

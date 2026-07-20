@@ -82,6 +82,7 @@ public actor TransferAgent {
     private let stateURL: URL
     private let transport: any TransferTransport
     private let metrics: @Sendable () -> LiveTransferMetrics
+    private let onSegmentTransfer: @Sendable (URL?) async -> Void
     private let pace: Duration
     private var durable: DurableTransferState
 
@@ -90,13 +91,15 @@ public actor TransferAgent {
         stateURL: URL,
         transport: any TransferTransport,
         pace: Duration = .milliseconds(10),
-        metrics: @escaping @Sendable () -> LiveTransferMetrics = { LiveTransferMetrics() }
+        metrics: @escaping @Sendable () -> LiveTransferMetrics = { LiveTransferMetrics() },
+        onSegmentTransfer: @escaping @Sendable (URL?) async -> Void = { _ in }
     ) throws {
         self.nodeID = nodeID
         self.stateURL = stateURL
         self.transport = transport
         self.pace = pace
         self.metrics = metrics
+        self.onSegmentTransfer = onSegmentTransfer
         if let data = try? Data(contentsOf: stateURL) {
             durable = (try? JSONDecoder().decode(DurableTransferState.self, from: data)) ?? .init()
         } else {
@@ -121,9 +124,12 @@ public actor TransferAgent {
             // preserve; the manifest already records the interruption.
             guard segment.descriptor.byteSize > 0 else { continue }
             let start = min(segment.descriptor.byteSize, item.nextOffset)
+            await onSegmentTransfer(segment.fileURL)
             do {
                 try await upload(segment, recordingID: recordingID, startingAt: start, mayRestart: true)
+                await onSegmentTransfer(nil)
             } catch {
+                await onSegmentTransfer(nil)
                 // One rejected or unreadable segment must not strand the
                 // sealed segments and candidates queued behind it.
                 if firstError == nil { firstError = error }

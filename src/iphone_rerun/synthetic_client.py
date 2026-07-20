@@ -9,6 +9,7 @@ from uuid import uuid4
 import grpc
 import numpy as np
 import tyro
+from simplecv.camera_parameters import Intrinsics
 
 from iphone_rerun.server import DEFAULT_COORDINATOR_PORT
 from iphone_rerun.streams import (
@@ -22,6 +23,7 @@ from iphone_rerun.streams import (
 from iphone_rerun.depth import encode_depth_meters
 from iphone_rerun.synthetic import SyntheticSample, generate_h264_samples, generate_synthetic_depth
 from iphone_rerun.v1 import (
+    calibration_pb2,
     capability_pb2,
     common_pb2,
     control_pb2,
@@ -50,6 +52,11 @@ class SyntheticNode:
         streams: str = "video,pose,imu,depth,confidence",
         imu_rate: int = 100,
         node_id: str = NODE_ID,
+        camera: CameraMode = CameraMode.ARKIT,
+        intrinsics: Intrinsics | None = None,
+        pose_translation: tuple[float, float, float] | None = None,
+        pose_quaternion_xyzw: tuple[float, float, float, float] | None = None,
+        video_start_delay_seconds: float = 0.0,
     ) -> None:
         """Configure an unstarted node.
 
@@ -63,12 +70,30 @@ class SyntheticNode:
             streams: Comma-separated supported synthetic stream names.
             imu_rate: Synthetic IMU samples per second.
             node_id: Stable synthetic node identifier.
+            camera: Capture mode advertised in the node hello.
+            intrinsics: Exact synthetic video intrinsics for pose/calibration reports.
+            pose_translation: Optional fixed ARKit VIO-world camera translation.
+            pose_quaternion_xyzw: Optional fixed ARKit VIO-world camera rotation.
+            video_start_delay_seconds: Delay allowing calibration/pose samples to
+                arrive before the first video access unit.
 
         Raises:
             ValueError: If counts or frame rate are invalid.
         """
-        if loop_count <= 0 or fps <= 0 or reconnect < 0 or imu_rate <= 0:
+        if (
+            loop_count <= 0
+            or fps <= 0
+            or reconnect < 0
+            or imu_rate <= 0
+            or video_start_delay_seconds < 0.0
+        ):
             raise ValueError("loop_count and fps must be positive; reconnect must be nonnegative")
+        if (pose_translation is None) != (pose_quaternion_xyzw is None):
+            raise ValueError("fixed synthetic pose requires both translation and quaternion")
+        if pose_quaternion_xyzw is not None:
+            quaternion_norm: float = float(np.linalg.norm(pose_quaternion_xyzw))
+            if not np.isfinite(quaternion_norm) or quaternion_norm == 0.0:
+                raise ValueError("fixed synthetic pose quaternion must be finite and nonzero")
         self.host: str = host
         self.port: int = port
         self.loop_count: int = loop_count
@@ -81,6 +106,13 @@ class SyntheticNode:
             raise ValueError(f"unknown synthetic streams: {sorted(unknown_streams)}")
         self.imu_rate: int = imu_rate
         self.node_id: str = node_id
+        self.camera: CameraMode = camera
+        self.intrinsics: Intrinsics | None = intrinsics
+        self.pose_translation: tuple[float, float, float] | None = pose_translation
+        self.pose_quaternion_xyzw: tuple[float, float, float, float] | None = (
+            pose_quaternion_xyzw
+        )
+        self.video_start_delay_seconds: float = video_start_delay_seconds
         self.enabled_streams: set[str] = set(self.streams)
         self.session_id: str = ""
         self.stream_epoch: int = 0
@@ -97,6 +129,7 @@ class SyntheticNode:
         self._ready: asyncio.Event = asyncio.Event()
         self._channel: grpc.aio.Channel | None = None
         self._request_queue: asyncio.Queue[control_pb2.NodeMessage | None] | None = None
+        self._source_timestamp_base_ns: int = time.monotonic_ns()
 
     async def start(self) -> None:
         """Start the node in a background task."""
@@ -152,7 +185,7 @@ class SyntheticNode:
                     protocol_version=control_pb2.PROTOCOL_VERSION_6,
                     node_id=self.node_id,
                     model="synthetic",
-                    camera=CameraMode.ARKIT,
+                    camera=self.camera,
                     capabilities=capability_pb2.NodeCapabilities(
                         streams=[
                             capability_pb2.StreamCapability(
@@ -218,17 +251,28 @@ class SyntheticNode:
         stub: service_pb2_grpc.CoordinatorServiceStub,
         connection_index: int,
     ) -> None:
-        """Apply and acknowledge an idempotent START or STOP."""
+        """Apply and acknowledge one idempotent coordinator command."""
         if command.type == control_pb2.COMMAND_TYPE_START:
             if not self._streaming:
                 self.recording_id = uuid4().hex
                 self.stream_epoch += 1
-                self._start_senders(stub, connection_index)
+                self._source_timestamp_base_ns = time.monotonic_ns()
                 self._streaming = True
+                await self._send_status(control_pb2.NODE_STATE_STREAMING)
+                await self._send_calibration()
+                self._start_senders(stub, connection_index)
             applied_state: int = control_pb2.NODE_STATE_STREAMING
         elif command.type == control_pb2.COMMAND_TYPE_STOP:
             await self._stop_sender()
             applied_state = control_pb2.NODE_STATE_READY
+        elif command.type == control_pb2.COMMAND_TYPE_DELETE_RECORDINGS:
+            if not self._streaming:
+                self.recording_id = ""
+            applied_state = (
+                control_pb2.NODE_STATE_STREAMING
+                if self._streaming
+                else control_pb2.NODE_STATE_READY
+            )
         else:
             applied_state = control_pb2.NODE_STATE_ERROR
         self.ack_history.append((command.type, applied_state, command.command_id))
@@ -274,6 +318,28 @@ class SyntheticNode:
         )
         await self._send_status(
             control_pb2.NODE_STATE_STREAMING if self._streaming else control_pb2.NODE_STATE_READY
+        )
+
+    async def _send_calibration(self) -> None:
+        """Send exact wide-camera calibration for a synthetic dual rig."""
+        if self.camera != CameraMode.DUAL:
+            return
+        await self._send_node_message(
+            control_pb2.NodeMessage(
+                calibration=calibration_pb2.CalibrationReport(
+                    node_id=self.node_id,
+                    session_id=self.session_id,
+                    stream_epoch=self.stream_epoch,
+                    cameras=[
+                        calibration_pb2.CameraCalibration(
+                            stream_id=VIDEO_WIDE,
+                            intrinsics=self._camera_intrinsics_proto(),
+                            parent_stream_id="",
+                            calibration_id=1,
+                        )
+                    ],
+                )
+            )
         )
 
     def _applied_configuration(self) -> capability_pb2.AppliedConfiguration:
@@ -398,10 +464,12 @@ class SyntheticNode:
         self._active_senders += 1
         self.max_active_senders = max(self.max_active_senders, self._active_senders)
         epoch: int = self.stream_epoch
+        if self.video_start_delay_seconds > 0.0:
+            await asyncio.sleep(self.video_start_delay_seconds)
 
         async def paced_samples() -> AsyncIterator[video_pb2.VideoSample]:
             async for sequence, sample in self._paced_sequence():
-                source_timestamp_ns: int = time.monotonic_ns()
+                source_timestamp_ns: int = self._source_timestamp_ns(sequence, self.fps)
                 send_timestamp_ns: int = time.monotonic_ns()
                 self.sent_count = sequence
                 yield video_pb2.VideoSample(
@@ -441,15 +509,32 @@ class SyntheticNode:
                 for _sample in self.samples:
                     sequence += 1
                     await self._pace(started_at, sequence, self.fps)
+                    identity: common_pb2.SampleIdentity = self._identity(
+                        POSE_ARKIT,
+                        epoch,
+                        sequence,
+                    )
+                    translation: tuple[float, float, float] = (
+                        self.pose_translation
+                        if self.pose_translation is not None
+                        else (sequence * 0.01, 0.0, 0.0)
+                    )
+                    quaternion_xyzw: tuple[float, float, float, float] = (
+                        self.pose_quaternion_xyzw
+                        if self.pose_quaternion_xyzw is not None
+                        else (0.0, 0.0, 0.0, 1.0)
+                    )
                     yield pose_pb2.PoseSample(
-                        identity=self._identity(POSE_ARKIT, epoch, sequence),
+                        identity=identity,
                         world=pose_pb2.WorldPose(
-                            translation_x=sequence * 0.01,
-                            quaternion_w=1.0,
-                            intrinsics=pose_pb2.CameraIntrinsics(
-                                fx=150.0, fy=150.0, cx=80.0, cy=48.0,
-                                width=160, height=96,
-                            ),
+                            translation_x=translation[0],
+                            translation_y=translation[1],
+                            translation_z=translation[2],
+                            quaternion_x=quaternion_xyzw[0],
+                            quaternion_y=quaternion_xyzw[1],
+                            quaternion_z=quaternion_xyzw[2],
+                            quaternion_w=quaternion_xyzw[3],
+                            intrinsics=self._camera_intrinsics_proto(),
                         ),
                     )
 
@@ -467,7 +552,12 @@ class SyntheticNode:
                 await self._pace(started_at, sequence, self.imu_rate)
                 phase: float = sequence / self.imu_rate
                 yield imu_pb2.ImuSample(
-                    identity=self._identity(IMU_MOTION, epoch, sequence),
+                    identity=self._identity(
+                        IMU_MOTION,
+                        epoch,
+                        sequence,
+                        rate_hz=self.imu_rate,
+                    ),
                     accel_x=phase,
                     accel_y=phase * 2.0,
                     accel_z=1.0,
@@ -523,8 +613,11 @@ class SyntheticNode:
         stream_id: str,
         epoch: int,
         sequence: int,
+        *,
+        rate_hz: int | None = None,
     ) -> common_pb2.SampleIdentity:
         """Build one complete synthetic V6 identity."""
+        timestamp_rate_hz: int = self.fps if rate_hz is None else rate_hz
         return common_pb2.SampleIdentity(
             node_id=self.node_id,
             stream_id=stream_id,
@@ -532,9 +625,41 @@ class SyntheticNode:
             stream_epoch=epoch,
             sequence=sequence,
             capture_id=sequence,
-            source_timestamp_ns=time.monotonic_ns(),
+            source_timestamp_ns=self._source_timestamp_ns(sequence, timestamp_rate_hz),
             clock_domain_id="python_monotonic",
         )
+
+    def _camera_intrinsics_proto(self) -> pose_pb2.CameraIntrinsics:
+        """Return configured or legacy-default synthetic intrinsics."""
+        intrinsics: Intrinsics | None = self.intrinsics
+        if intrinsics is None:
+            return pose_pb2.CameraIntrinsics(
+                fx=150.0,
+                fy=150.0,
+                cx=80.0,
+                cy=48.0,
+                width=160,
+                height=96,
+            )
+        if (
+            intrinsics.fl_x is None
+            or intrinsics.fl_y is None
+            or intrinsics.cx is None
+            or intrinsics.cy is None
+        ):
+            raise ValueError("synthetic intrinsics must define focal lengths and principal point")
+        return pose_pb2.CameraIntrinsics(
+            fx=float(intrinsics.fl_x),
+            fy=float(intrinsics.fl_y),
+            cx=float(intrinsics.cx),
+            cy=float(intrinsics.cy),
+            width=intrinsics.width,
+            height=intrinsics.height,
+        )
+
+    def _source_timestamp_ns(self, sequence: int, rate_hz: int) -> int:
+        """Return one deterministic epoch timestamp shared by video and pose."""
+        return self._source_timestamp_base_ns + round((sequence - 1) * 1_000_000_000 / rate_hz)
 
     async def _paced_sequence(self) -> AsyncIterator[tuple[int, SyntheticSample]]:
         """Yield each repeated synthetic sample on the shared image cadence."""

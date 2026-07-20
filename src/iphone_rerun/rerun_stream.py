@@ -12,9 +12,20 @@ import numpy as np
 import rerun as rr
 from rerun.recording_stream import BinaryStream
 
+from iphone_rerun.alignment import (
+    AlignmentFrameObservation,
+    AlignmentFreeze,
+    AlignmentProjection,
+)
+from iphone_rerun.apriltag.viz import (
+    log_board_static,
+    log_detections_2d,
+    log_projected_board_2d,
+)
 from iphone_rerun.arkit_logging import ArkitNodeLogger
+from iphone_rerun.board import AprilTagBoardSpec
 from iphone_rerun.blueprint import BlueprintSender
-from iphone_rerun.camera_geometry import NodeMode
+from iphone_rerun.camera_geometry import NodeMode, gravity_alignment_rotation
 from iphone_rerun.clock_map import (
     ClockRegistry,
     ClockSync,
@@ -22,6 +33,7 @@ from iphone_rerun.clock_map import (
     NodeClockMapper,
 )
 from iphone_rerun.dual_logging import DepthMapSnapshot, DualRigLogger
+from iphone_rerun.rig_schema import RIG_SCHEMA_VERSION, RigDescriptor, RigRegistry, camera_count, entity_id
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     AssociatedFrame,
@@ -39,6 +51,7 @@ from iphone_rerun.streams import (
     arkit_pinhole_entity,
     arkit_pinhole_lowres_entity,
     dual_depth_entity,
+    dual_pinhole_entity,
     dual_video_entity,
 )
 
@@ -140,6 +153,14 @@ class VideoLogger:
     """Maximum positions retained in each trajectory."""
     _mode_by_node: dict[str, NodeMode] = field(default_factory=dict)
     """Latest run and camera mode per node."""
+    rigs: RigRegistry = field(default_factory=RigRegistry)
+    """Recording-scoped node-to-rig join-order mapping."""
+    _world_logged: bool = False
+    """Whether shared-world coordinates were emitted for this recording."""
+    _alignment_frozen_nodes: set[str] = field(default_factory=set)
+    """Nodes whose capture-scoped alignment callback was already applied."""
+    _gravity_aligned: bool = False
+    """Whether the world was already rotated onto measured gravity up."""
     _arkit: ArkitNodeLogger = field(init=False)
     """ARKit state owner, always called under ``_lock``."""
     _dual: DualRigLogger = field(init=False)
@@ -149,8 +170,8 @@ class VideoLogger:
 
     def __post_init__(self) -> None:
         """Build mode-specific state owners."""
-        self._arkit = ArkitNodeLogger(self.recording, self.trajectory_capacity)
-        self._dual = DualRigLogger(self.recording)
+        self._arkit = ArkitNodeLogger(self.recording, self.trajectory_capacity, self.rigs)
+        self._dual = DualRigLogger(self.recording, self.rigs)
         self._blueprints = BlueprintSender(self.recording)
         self._clock_mapper = NodeClockMapper(self.clock_registry)
 
@@ -197,9 +218,45 @@ class VideoLogger:
         self._styled_imu_paths.clear()
         self._latest_time_seconds = 0.0
         self._mode_by_node.clear()
+        self.rigs.clear()
+        self._world_logged = False
+        self._alignment_frozen_nodes.clear()
+        self._gravity_aligned = False
         self._arkit.reset(self.recording)
         self._dual.reset(self.recording)
         self._blueprints.reset(self.recording)
+
+    def register_node(self, node_id: str, mode: CameraMode | str) -> str:
+        """Assign a recording-local rig index and log its static schema metadata."""
+        with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(node_id, mode)
+            return descriptor.entity_id
+
+    def _register_node_locked(self, node_id: str, mode: CameraMode | str) -> RigDescriptor:
+        """Register one rig while the facade lock is already held."""
+        descriptor: RigDescriptor
+        changed: bool
+        descriptor, changed = self.rigs.register(node_id, mode)
+        if not self._world_logged:
+            self.recording.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+            self._world_logged = True
+        if changed:
+            self._log_rig_metadata(descriptor)
+        return descriptor
+
+    def _log_rig_metadata(self, descriptor: RigDescriptor) -> None:
+        """Log one rig's static schema metadata while the facade lock is held."""
+        self.recording.log(
+            descriptor.path,
+            rr.AnyValues(
+                schema_version=RIG_SCHEMA_VERSION,
+                node_id=descriptor.node_id,
+                mode=str(descriptor.mode),
+                reference=entity_id("cam", descriptor.rig.calibration.reference_index),
+                num_cameras=camera_count(descriptor.mode),
+            ),
+            static=True,
+        )
 
     def replace_recording(self, recording: RecordingSink, stream: BinarySink) -> None:
         """Replace the recording and stream sinks without resetting owned state."""
@@ -221,16 +278,19 @@ class VideoLogger:
         camera: CameraMode | str,
     ) -> None:
         """Log one video sample immediately to its node-and-mode entity."""
-        stream_camera: str = sample.stream_id.removeprefix("video/")
-        match camera:
-            case CameraMode.ARKIT:
-                entity_path: str = f"{arkit_pinhole_entity(sample.node_id)}/video"
-            case CameraMode.DUAL | CameraMode.ULTRAWIDE:
-                entity_path = dual_video_entity(sample.node_id, stream_camera)
-            case _:
-                entity_path = dual_video_entity(sample.node_id, stream_camera)
         with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(sample.node_id, camera)
             relative_seconds: float = self._set_time(sample)
+            stream_camera: str = sample.stream_id.removeprefix("video/")
+            match camera:
+                case CameraMode.ARKIT:
+                    entity_path: str = f"{arkit_pinhole_entity(descriptor.entity_id)}/video"
+                case CameraMode.DUAL:
+                    entity_path = dual_video_entity(descriptor.entity_id, stream_camera)
+                case CameraMode.ULTRAWIDE:
+                    entity_path = f"{arkit_pinhole_entity(descriptor.entity_id)}/video"
+                case _:
+                    entity_path = f"{arkit_pinhole_entity(descriptor.entity_id)}/video"
             self._dual.log_video_calibration(sample)
             self._record_mode(sample, camera)
             self.recording.log(
@@ -242,12 +302,22 @@ class VideoLogger:
     def on_calibration(self, calibration: CalibrationEvent) -> None:
         """Cache one epoch calibration and log it only in its active epoch."""
         with self._lock:
+            mode: CameraMode | str = (
+                self._mode_by_node[calibration.node_id].camera
+                if calibration.node_id in self._mode_by_node
+                else CameraMode.DUAL
+            )
+            self._register_node_locked(calibration.node_id, mode)
             depth: DepthMapSnapshot | None = self._dual.cache_calibration(calibration)
             if calibration.stream_id == DEPTH_LIDAR:
                 if depth is not None:
                     self._set_node_time(calibration.node_id, depth.source_timestamp_ns)
                     self._dual.ensure_lowres_pinhole(
-                        calibration.node_id, calibration.session_id, calibration.stream_epoch, depth
+                        calibration.node_id,
+                        calibration.session_id,
+                        calibration.control_generation,
+                        calibration.stream_epoch,
+                        depth,
                     )
                 return
             self._dual.log_calibration_if_active(calibration, self._mode_by_node)
@@ -255,27 +325,135 @@ class VideoLogger:
     def log_pose(self, sample: PoseSampleEvent) -> None:
         """Log one pose sample immediately at its own source timestamp."""
         with self._lock:
+            camera: CameraMode = CameraMode.DUAL if isinstance(sample, MotionAttitudeEvent) else CameraMode.ARKIT
+            self._register_node_locked(sample.node_id, camera)
             relative_seconds: float = self._set_time(sample)
             if isinstance(sample, MotionAttitudeEvent):
                 self._record_mode(sample, CameraMode.DUAL)
-                self._dual.log_motion_pose(sample, relative_seconds)
             else:
                 self._record_mode(sample, CameraMode.ARKIT)
                 self._arkit.log_pose(sample, relative_seconds)
 
+    def on_alignment_board(self, board: AprilTagBoardSpec) -> None:
+        """Log capture-static board geometry in the shared world."""
+        with self._lock:
+            if not self._world_logged:
+                self.recording.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+                self._world_logged = True
+            log_board_static(self.recording, board)
+
+    def on_alignment_detections(self, observation: AlignmentFrameObservation) -> None:
+        """Log 2D tag QA overlays at the sampled frame timestamp."""
+        with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(
+                observation.frame.node_id,
+                observation.mode,
+            )
+            self._set_node_time(
+                observation.frame.node_id,
+                observation.frame.source_timestamp_ns,
+            )
+            pinhole_path: str = self._alignment_pinhole_path(
+                descriptor.entity_id,
+                observation.lens,
+                observation.mode,
+            )
+            log_detections_2d(self.recording, pinhole_path, observation.detections)
+
+    def on_alignment_projection(self, projection: AlignmentProjection) -> None:
+        """Log a solved projected-board QA overlay once at freeze."""
+        with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(
+                projection.frame.node_id,
+                projection.mode,
+            )
+            self._set_node_time(
+                projection.frame.node_id,
+                projection.frame.source_timestamp_ns,
+            )
+            pinhole_path: str = self._alignment_pinhole_path(
+                descriptor.entity_id,
+                projection.lens,
+                projection.mode,
+            )
+            log_projected_board_2d(
+                self.recording,
+                pinhole_path,
+                projection.board,
+                projection.solve.cam_T_board,
+                projection.intrinsics,
+            )
+
+    def on_alignment_freeze(self, freeze: AlignmentFreeze) -> None:
+        """Rebase ARKit or log one parked dual-rig transform at freeze."""
+        with self._lock:
+            if freeze.node_id in self._alignment_frozen_nodes:
+                return
+            descriptor: RigDescriptor = self._register_node_locked(freeze.node_id, freeze.mode)
+            timestamp_ns: int = (
+                freeze.paired_pose_timestamp_ns
+                if freeze.mode == CameraMode.ARKIT and freeze.paired_pose_timestamp_ns is not None
+                else freeze.source_timestamp_ns
+            )
+            relative_seconds: float = self._set_node_time(freeze.node_id, timestamp_ns)
+            if freeze.mode == CameraMode.ARKIT:
+                self._arkit.freeze_alignment(
+                    freeze.node_id,
+                    freeze.frozen_transform,
+                    freeze.world_T_rig_at_freeze,
+                    relative_seconds,
+                )
+                if not self._gravity_aligned:
+                    # frozen_transform is world_T_vioworld; ARKit's vioworld +Y
+                    # is gravity up, so its image in board coordinates levels
+                    # the whole scene regardless of how the board is mounted.
+                    up_world: np.ndarray = freeze.frozen_transform[:3, :3] @ np.asarray(
+                        [0.0, 1.0, 0.0], dtype=np.float64
+                    )
+                    self.recording.log(
+                        "world",
+                        rr.Transform3D(mat3x3=gravity_alignment_rotation(up_world)),
+                        static=True,
+                    )
+                    self.recording.log("/", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+                    self._gravity_aligned = True
+            else:
+                self.recording.log(
+                    descriptor.path,
+                    rr.Transform3D(
+                        translation=freeze.world_T_rig_at_freeze[:3, 3],
+                        mat3x3=freeze.world_T_rig_at_freeze[:3, :3],
+                    ),
+                )
+                self.rigs.set_pose_matrix(freeze.node_id, freeze.world_T_rig_at_freeze)
+            self._alignment_frozen_nodes.add(freeze.node_id)
+
+    @staticmethod
+    def _alignment_pinhole_path(
+        rig_id: str,
+        lens: str,
+        mode: CameraMode | str,
+    ) -> str:
+        """Return the source pinhole path for an alignment overlay."""
+        if mode == CameraMode.DUAL:
+            return dual_pinhole_entity(rig_id, lens)
+        return arkit_pinhole_entity(rig_id)
+
     def log_imu(self, sample: ImuSampleEvent) -> None:
         """Log raw acceleration and angular velocity as scalar components."""
         with self._lock:
+            mode: CameraMode | str = sample.admission_camera or CameraMode.ARKIT
+            descriptor: RigDescriptor = self._register_node_locked(sample.node_id, mode)
             self._set_time(sample)
             color_rgb: tuple[int, int, int] = self._node_color(sample.node_id)
             axis: str
             value: float
             for axis, value in zip("xyz", sample.acceleration_xyz, strict=True):
-                entity_path: str = f"imu/{sample.node_id}/accel/{axis}"
+                entity_path: str = f"{descriptor.path}/imu_00/accel/{axis}"
                 self._ensure_imu_style(entity_path, sample.node_id, "accel", axis, color_rgb)
                 self.recording.log(entity_path, rr.Scalars(value))
             for axis, value in zip("xyz", sample.angular_velocity_xyz, strict=True):
-                entity_path = f"imu/{sample.node_id}/gyro/{axis}"
+                entity_path = f"{descriptor.path}/imu_00/gyro/{axis}"
                 self._ensure_imu_style(entity_path, sample.node_id, "gyro", axis, color_rgb)
                 self.recording.log(entity_path, rr.Scalars(value))
 
@@ -307,13 +485,11 @@ class VideoLogger:
 
     def log_arkit_depth(self, sample: DepthSampleEvent, pose: ArkitPoseEvent | None) -> None:
         """Log ARKit depth at its posed or standalone entity path."""
-        entity_path: str = (
-            f"{arkit_pinhole_lowres_entity(sample.node_id)}/depth"
-            if pose is not None
-            else f"depth/{sample.node_id}"
-        )
         with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(sample.node_id, CameraMode.ARKIT)
             self._set_time(sample)
+            entity_path: str = f"{arkit_pinhole_lowres_entity(descriptor.entity_id)}/depth"
+            self._blueprints.observe_depth(sample.node_id, descriptor.entity_id, CameraMode.ARKIT)
             if pose is not None:
                 self._arkit.ensure_lowres_pinhole(sample, pose)
             self._log_depth_image(sample, entity_path)
@@ -321,11 +497,18 @@ class VideoLogger:
     def log_lidar_depth(self, sample: DepthSampleEvent) -> None:
         """Log dual-camera LiDAR depth and retain its calibration snapshot."""
         with self._lock:
+            descriptor: RigDescriptor = self._register_node_locked(sample.node_id, CameraMode.DUAL)
             self._set_time(sample)
             depth: DepthMapSnapshot = self._dual.remember_depth(sample)
-            self._blueprints.observe_depth(sample.node_id, CameraMode.DUAL)
-            self._dual.ensure_lowres_pinhole(sample.node_id, sample.session_id, sample.stream_epoch, depth)
-            self._log_depth_image(sample, dual_depth_entity(sample.node_id))
+            self._blueprints.observe_depth(sample.node_id, descriptor.entity_id, CameraMode.DUAL)
+            self._dual.ensure_lowres_pinhole(
+                sample.node_id,
+                sample.session_id,
+                sample.control_generation,
+                sample.stream_epoch,
+                depth,
+            )
+            self._log_depth_image(sample, dual_depth_entity(descriptor.entity_id))
 
     def _log_depth_image(self, sample: DepthSampleEvent, entity_path: str) -> None:
         """Log one depth image while the facade lock is held."""
@@ -339,12 +522,14 @@ class VideoLogger:
     def log_depth_pinhole(self, sample: DepthSampleEvent, associated_pose: ArkitPoseEvent) -> None:
         """Backfill exact-pose low-resolution intrinsics at the depth timestamp."""
         with self._lock:
+            self._register_node_locked(sample.node_id, CameraMode.ARKIT)
             self._set_time(sample)
             self._arkit.ensure_lowres_pinhole(sample, associated_pose)
 
     def log_confidence(self, sample: ConfidenceSampleEvent, *, associated_with_depth: bool) -> None:
         """Log categorical ARKit confidence with low/medium/high annotations."""
         with self._lock:
+            self._register_node_locked(sample.node_id, CameraMode.ARKIT)
             self._set_time(sample)
             self._arkit.log_confidence(sample, associated_with_depth)
 
@@ -380,9 +565,10 @@ class VideoLogger:
         self._latest_time_seconds = relative_seconds
         self.recording.set_time("video", duration=relative_seconds)
         if sync is not None and self._logged_sync_by_node.get(node_id) != sync:
-            self.recording.log(f"sync/{node_id}/offset_ms", rr.Scalars(sync.offset_ns / 1_000_000.0))
+            rig_path: str = self.rigs.descriptor(node_id).path
+            self.recording.log(f"{rig_path}/sync/offset_ms", rr.Scalars(sync.offset_ns / 1_000_000.0))
             self.recording.log(
-                f"sync/{node_id}/uncertainty_ms", rr.Scalars(sync.uncertainty_ns / 1_000_000.0)
+                f"{rig_path}/sync/uncertainty_ms", rr.Scalars(sync.uncertainty_ns / 1_000_000.0)
             )
             self._logged_sync_by_node[node_id] = sync
         return relative_seconds
@@ -394,26 +580,41 @@ class VideoLogger:
     ) -> None:
         """Track node mode and discard snapshots invalidated by transitions."""
         self._node_color(sample.node_id)
+        self._register_node_locked(sample.node_id, camera)
         previous: NodeMode | None = self._mode_by_node.get(sample.node_id)
+        run_changed: bool = previous is not None and not previous.matches_run(
+            sample.session_id,
+            sample.control_generation,
+            sample.stream_epoch,
+        )
+        if run_changed:
+            self._arkit.reset_run(sample.node_id)
+            self._dual.reset_run(sample.node_id)
+            self._alignment_frozen_nodes.discard(sample.node_id)
         match camera:
             case CameraMode.DUAL:
                 self._arkit.clear_replay(sample.node_id)
-                if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
-                    self._dual.clear_motion_replay(sample.node_id)
             case CameraMode.ARKIT | CameraMode.ULTRAWIDE:
-                self._dual.clear_motion_replay(sample.node_id)
-                if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
+                if run_changed:
                     self._arkit.clear_replay(sample.node_id)
             case _:
-                self._dual.clear_motion_replay(sample.node_id)
-                if previous is not None and not previous.matches_run(sample.session_id, sample.stream_epoch):
+                if run_changed:
                     self._arkit.clear_replay(sample.node_id)
-        self._mode_by_node[sample.node_id] = NodeMode(sample.session_id, sample.stream_epoch, camera)
-        self._blueprints.observe_camera(sample.node_id, camera)
+        self._mode_by_node[sample.node_id] = NodeMode(
+            sample.session_id,
+            sample.stream_epoch,
+            sample.control_generation,
+            camera,
+        )
+        descriptor: RigDescriptor = self.rigs.descriptor(sample.node_id)
+        self._blueprints.observe_camera(sample.node_id, descriptor.entity_id, camera)
 
     def replay_static_state(self) -> None:
         """Re-log complete current state for every node and mode."""
         with self._lock:
+            self.recording.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+            for descriptor in self.rigs.descriptors():
+                self._log_rig_metadata(descriptor)
             self._blueprints.replay()
             self._dual.replay_depth_geometry()
             self._arkit.replay_static_state()

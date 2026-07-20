@@ -111,8 +111,15 @@ extension NodeRuntime {
             nodeID: identity.nodeID,
             stateURL: recordingDirectory.appendingPathComponent("transfer-state.json"),
             transport: GRPCTransferTransport(client: client),
-            metrics: { [weak self] in self?.currentTransferMetrics() ?? LiveTransferMetrics() }
+            metrics: { [weak self] in self?.currentTransferMetrics() ?? LiveTransferMetrics() },
+            onSegmentTransfer: { [weak self] fileURL in
+                await self?.setInFlightTransferSegment(fileURL)
+            }
         )
         try await agent.synchronize(recordingID: manifest.recordingID, segments: segments)
+    }
+
+    private func setInFlightTransferSegment(_ fileURL: URL?) {
+        inFlightTransferSegmentURL = fileURL
     }
 }

@@ -3,6 +3,8 @@
 from enum import StrEnum
 from typing import Final
 
+from simplecv.rig import entity_id
+
 VIDEO_ULTRAWIDE: Final[str] = "video/ultrawide"
 VIDEO_WIDE: Final[str] = "video/wide"
 
@@ -25,22 +27,23 @@ CONFIDENCE_ARKIT: Final[str] = "confidence/arkit"
 
 def arkit_pinhole_entity(node_id: str) -> str:
     """Return the posed ARKit camera pinhole entity path."""
-    return f"{node_id}/world/camera/pinhole"
+    return f"world/{node_id}/{entity_id('cam', 0)}/pinhole"
 
 
 def arkit_pinhole_lowres_entity(node_id: str) -> str:
     """Return the depth-resolution ARKit pinhole entity path."""
-    return f"{node_id}/world/camera/pinhole_lowres"
+    return f"world/{node_id}/{entity_id('cam', 0)}/pinhole_lowres"
 
 
 def dual_rig_entity(node_id: str) -> str:
     """Return the dual-camera rig entity path."""
-    return f"video/{node_id}"
+    return f"world/{node_id}"
 
 
 def dual_camera_entity(node_id: str, camera: str) -> str:
     """Return one camera entity below a dual-camera rig."""
-    return f"{dual_rig_entity(node_id)}/{camera}"
+    camera_index: int = 1 if camera == "ultrawide" else 0
+    return f"{dual_rig_entity(node_id)}/{entity_id('cam', camera_index)}"
 
 
 def dual_video_entity(node_id: str, camera: str) -> str:

@@ -59,6 +59,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
         auto_start: bool = False,
         transfer_root: Path = Path("coordinator-recordings"),
         clock_registry: ClockRegistry | None = None,
+        enable_depth: bool = True,
     ) -> None:
         """Configure an unstarted coordinator and its single-owner components."""
         self._host: str = host
@@ -110,6 +111,7 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
             clock_registry=self.clock_registry,
             auto_start=lambda: self.auto_start,
             on_calibration=on_calibration or (lambda _event: None),
+            enable_depth=enable_depth,
         )
         self.node_registry.on_register = self.control_session.register_health_locked
         self.transfer: TransferServicer = TransferServicer(
@@ -187,6 +189,9 @@ class CoordinatorServer(service_pb2_grpc.CoordinatorServiceServicer):
 
     async def request_configuration(self, streams: dict[str, bool]) -> str:
         return await self.control_session.request_configuration(streams)
+
+    async def request_delete_recordings(self, node_id: str | None = None) -> str:
+        return await self.control_session.request_delete_recordings(node_id)
 
     async def send_time_ping(self, node_id: str | None = None) -> str:
         return await self.control_session.send_time_ping(node_id)

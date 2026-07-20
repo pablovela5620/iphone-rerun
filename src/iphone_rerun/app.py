@@ -9,13 +9,15 @@ from _thread import LockType
 from collections import OrderedDict, deque
 from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType, MappingProxyType
 from typing import Final, Protocol, runtime_checkable
 
 import gradio as gr
 import gradio_rerun
+import tyro
+from iphone_rerun.alignment import AlignmentConfig, AlignmentCoordinator
 from iphone_rerun.association import DepthBackfill, FrameAssociator
 from iphone_rerun.atomic_json import write_json_atomic
 from iphone_rerun.discovery import (
@@ -50,10 +52,26 @@ from iphone_rerun.streams import (
 from iphone_rerun.status import CoordinatorStatus, NodeStatus
 
 STATUS_FILE: Final[Path] = Path("/tmp/iphone-rerun-status.json")
+RRD_TEE_MAX_BYTES: Final[int] = 2_000_000_000
+"""Hard size cap for the evidence RRD tee."""
 STATUS_SCHEMA_VERSION: Final[int] = 8
 LATENCY_WINDOW: Final[int] = 120
 LOGGING_QUEUE_CAPACITY: Final[int] = 1024
 ASSOCIATED_LOG_CAPACITY: Final[int] = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    """Coordinator process and physical alignment-board configuration."""
+
+    host: str = "0.0.0.0"
+    port: int = DEFAULT_COORDINATOR_PORT
+    auto_start: bool = field(
+        default_factory=lambda: os.environ.get("IPHONE_RERUN_AUTO_START", "").lower()
+        in {"1", "true"}
+    )
+    transfer_root: Path = Path("coordinator-recordings")
+    board: AlignmentConfig = field(default_factory=AlignmentConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,14 +286,23 @@ class CoordinatorRuntime:
         host: str = "0.0.0.0",
         port: int = DEFAULT_COORDINATOR_PORT,
         auto_start: bool = False,
+        transfer_root: Path = Path("coordinator-recordings"),
+        board: AlignmentConfig | None = None,
     ) -> None:
         """Start the coordinator services and background workers."""
         self.logger: VideoLogger = VideoLogger.create(application_id="iphone-rerun")
+        self.alignment: AlignmentCoordinator = AlignmentCoordinator(
+            config=AlignmentConfig() if board is None else board,
+            artifact_root=transfer_root,
+            sink=self.logger,
+        )
+        self._alignment_capture_id: str = ""
         self._stop_event: threading.Event = threading.Event()
         self._close_condition: threading.Condition = threading.Condition()
         self._closing: bool = False
         self._closed: bool = False
         self._worker_threads: list[threading.Thread] = []
+        self._tee_thread: threading.Thread | None = None
         self._latency_lock: LockType = threading.Lock()
         self._oldest_pending_receive_monotonic: float | None = None
         self._receive_to_viewer_ms: deque[float] = deque(maxlen=LATENCY_WINDOW)
@@ -302,6 +329,7 @@ class CoordinatorRuntime:
             on_calibration=self._on_calibration,
             on_capture_start=self._rotate_recording,
             auto_start=auto_start,
+            transfer_root=transfer_root,
             clock_registry=self.logger.clock_registry,
         )
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -342,6 +370,17 @@ class CoordinatorRuntime:
         logging_thread.start()
         drain_thread.start()
         status_thread.start()
+        tee_path: str = os.environ.get("IPHONE_RERUN_RRD_TEE", "")
+        if tee_path:
+            tee_thread: threading.Thread = threading.Thread(
+                target=self._tee_rrd_forever,
+                args=(Path(tee_path),),
+                name="iphone-rerun-rrd-tee",
+                daemon=True,
+            )
+            self._worker_threads.append(tee_thread)
+            self._tee_thread = tee_thread
+            tee_thread.start()
 
     def _run_event_loop(self) -> None:
         """Run the coordinator asyncio loop for the process lifetime."""
@@ -367,10 +406,18 @@ class CoordinatorRuntime:
                 return False
             try:
                 try:
+                    alignment_drained: bool = self.alignment.wait_idle()
+                    if not alignment_drained:
+                        self.alignment.retire_generation()
+                    self.alignment.persist()
                     recording_id: str = self.logger.rotate_recording(camera_modes)
                 except Exception as error:
                     print(f"warning: viewer rotation failed: {error}", flush=True)
                     return False
+                if isinstance(self.logger, VideoLogger):
+                    for connection in self.server.node_registry.connections():
+                        node_id: str = connection.hello.node_id
+                        self.logger.register_node(node_id, self.server.camera_for(node_id))
                 self._logging_generation += 1
                 self._logging_queue.discard_all()
             finally:
@@ -452,9 +499,14 @@ class CoordinatorRuntime:
         """Map one event known to belong to the active viewer recording."""
         current: bool = self._is_current_logging_generation(envelope)
         sink: LoggingSink = self.logger if current else _NULL_LOGGER
+        alignment: AlignmentCoordinator | None = self.alignment if current else None
+        if alignment is not None:
+            self._ensure_alignment_capture(alignment)
         event: RerunLogEvent = envelope.event
         if isinstance(event, CalibrationEvent):
             sink.on_calibration(event)
+            if alignment is not None:
+                alignment.observe_calibration(event)
             return
         camera: CameraMode | str | None = envelope.camera
         if camera is None:
@@ -467,10 +519,14 @@ class CoordinatorRuntime:
         self._observe_association_epoch(event.node_id, event.stream_epoch)
         if isinstance(event, VideoSampleEvent):
             sink.log_video(event, camera=camera)
+            if alignment is not None:
+                alignment.offer_video(event, camera)
             if policy.wants_video_association:
                 self.associator.add_video(event)
         elif isinstance(event, PoseSampleEvent):
             sink.log_pose(event)
+            if alignment is not None and isinstance(event, ArkitPoseEvent):
+                alignment.observe_pose(event)
             backfill: DepthBackfill | None = (
                 self.associator.add_pose(event)
                 if isinstance(event, ArkitPoseEvent)
@@ -529,6 +585,13 @@ class CoordinatorRuntime:
                     associated_with_depth=policy.expects_pose,
                 )
         self._track_receive(event.receive_monotonic)
+
+    def _ensure_alignment_capture(self, alignment: AlignmentCoordinator) -> None:
+        """Adopt auto-start capture IDs before the first sampled frame arrives."""
+        capture_id: str = self.server.health.capture.capture_id
+        if capture_id and capture_id != self._alignment_capture_id:
+            alignment.start_capture(capture_id)
+            self._alignment_capture_id = capture_id
 
     def _is_current_logging_generation(self, envelope: LoggingEnvelope) -> bool:
         """Return whether another capture boundary has not superseded an envelope."""
@@ -589,19 +652,66 @@ class CoordinatorRuntime:
             on_subscribed=self.logger.replay_static_state,
         )
 
+    def _tee_rrd_forever(self, path: Path) -> None:
+        """Append the live viewer chunk stream to an evidence RRD file.
+
+        Stops at ``RRD_TEE_MAX_BYTES`` — an evidence file, not an archive; an
+        unbounded tee once filled the coordinator's disk mid-capture.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        written: int = path.stat().st_size if path.exists() else 0
+        if written >= RRD_TEE_MAX_BYTES:
+            print(
+                f"rrd tee: stopped at {written / 1e9:.1f} GB cap ({path})",
+                flush=True,
+            )
+            return
+        with path.open("ab") as sink:
+            for chunk in stream_from(
+                self.fanout,
+                on_subscribed=self.logger.replay_static_state,
+                stop_event=self._stop_event,
+            ):
+                remaining: int = RRD_TEE_MAX_BYTES - written
+                accepted: bytes = chunk[:remaining]
+                sink.write(accepted)
+                written += len(accepted)
+                if written >= RRD_TEE_MAX_BYTES:
+                    print(
+                        f"rrd tee: stopped at {written / 1e9:.1f} GB cap ({path})",
+                        flush=True,
+                    )
+                    return
+
     def start_capture(self) -> str:
         """Thread-safely request device capture START."""
         future: Future[str] = asyncio.run_coroutine_threadsafe(
             self.server.start_capture(), self.loop
         )
-        return future.result(timeout=10.0)
+        capture_id: str = future.result(timeout=10.0)
+        if self._alignment_capture_id != capture_id:
+            self.alignment.start_capture(capture_id)
+            self._alignment_capture_id = capture_id
+        return capture_id
 
     def stop_capture(self) -> str:
         """Thread-safely request device capture STOP."""
         future: Future[str] = asyncio.run_coroutine_threadsafe(
             self.server.stop_capture(), self.loop
         )
-        return future.result(timeout=10.0)
+        command_id: str = future.result(timeout=10.0)
+        self.alignment.wait_idle()
+        self.alignment.persist()
+        return command_id
+
+    def free_node_storage(self) -> str:
+        """Thread-safely request local recording deletion from every node."""
+        future: Future[str] = asyncio.run_coroutine_threadsafe(
+            self.server.request_delete_recordings(), self.loop
+        )
+        command_id: str = future.result(timeout=10.0)
+        print(f"requested node recording deletion: command_id={command_id}", flush=True)
+        return command_id
 
     def status_markdown(self, health: CoordinatorHealth | None = None) -> str:
         """Render the session-scoped coordinator summary as Markdown."""
@@ -659,6 +769,10 @@ class CoordinatorRuntime:
                     self.thread.join(timeout=10.0)
                     for worker_thread in self._worker_threads:
                         worker_thread.join(timeout=2.0)
+                    tee_thread: threading.Thread | None = getattr(self, "_tee_thread", None)
+                    if tee_thread is not None:
+                        tee_thread.join()
+                    self.alignment.close()
         finally:
             with condition:
                 self._closed = True
@@ -690,6 +804,7 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
         with gr.Row():
             capture_start: gr.Button = gr.Button("Start capture", variant="primary")
             capture_stop: gr.Button = gr.Button("Stop capture", interactive=False)
+            free_storage: gr.Button = gr.Button("Free node storage")
         viewer: gradio_rerun.Rerun = gradio_rerun.Rerun(streaming=True, height=640)
         timer: gr.Timer = gr.Timer(1.0)
         start_event = capture_start.click(
@@ -714,6 +829,11 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
             outputs=[capture_start, capture_stop],
             show_progress="hidden",
         )
+        free_storage.click(
+            fn=runtime.free_node_storage,
+            show_progress="hidden",
+        )
+
         def refresh() -> "tuple[str, str, gr.Button, gr.Button]":
             """Refresh coordinator, nodes, and truthful auto-start button states."""
             health: CoordinatorHealth = runtime.server.health
@@ -753,7 +873,7 @@ def _install_sigterm_handler() -> _ShutdownSignalState:
     return state
 
 
-def main() -> None:
+def main(config: AppConfig | None = None) -> None:
     """Start the web UI, optionally auto-starting via IPHONE_RERUN_AUTO_START.
 
     ``IPHONE_RERUN_AUTO_START`` enables handshake-triggered capture only for
@@ -761,12 +881,16 @@ def main() -> None:
     """
     runtime: CoordinatorRuntime | None = None
     shutdown: _ShutdownSignalState = _install_sigterm_handler()
+    resolved_config: AppConfig = AppConfig() if config is None else config
     try:
         try:
-            auto_start: bool = os.environ.get(
-                "IPHONE_RERUN_AUTO_START", ""
-            ).lower() in {"1", "true"}
-            runtime = CoordinatorRuntime(auto_start=auto_start)
+            runtime = CoordinatorRuntime(
+                host=resolved_config.host,
+                port=resolved_config.port,
+                auto_start=resolved_config.auto_start,
+                transfer_root=resolved_config.transfer_root,
+                board=resolved_config.board,
+            )
         except RuntimeError as error:
             print(str(error), flush=True)
             raise SystemExit(1) from None
@@ -784,4 +908,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(tyro.cli(AppConfig))

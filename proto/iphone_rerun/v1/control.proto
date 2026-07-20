@@ -97,6 +97,7 @@ enum CommandType {
   COMMAND_TYPE_UNSPECIFIED = 0;
   COMMAND_TYPE_START = 1;
   COMMAND_TYPE_STOP = 2;
+  COMMAND_TYPE_DELETE_RECORDINGS = 3;
 }
 
 message Command {

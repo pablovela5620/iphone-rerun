@@ -151,6 +151,7 @@ public nonisolated enum IphoneRerun_V1_CommandType: SwiftProtobuf.Enum, Swift.Ca
   case unspecified // = 0
   case start // = 1
   case stop // = 2
+  case deleteRecordings // = 3
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -162,6 +163,7 @@ public nonisolated enum IphoneRerun_V1_CommandType: SwiftProtobuf.Enum, Swift.Ca
     case 0: self = .unspecified
     case 1: self = .start
     case 2: self = .stop
+    case 3: self = .deleteRecordings
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -171,6 +173,7 @@ public nonisolated enum IphoneRerun_V1_CommandType: SwiftProtobuf.Enum, Swift.Ca
     case .unspecified: return 0
     case .start: return 1
     case .stop: return 2
+    case .deleteRecordings: return 3
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -180,6 +183,7 @@ public nonisolated enum IphoneRerun_V1_CommandType: SwiftProtobuf.Enum, Swift.Ca
     .unspecified,
     .start,
     .stop,
+    .deleteRecordings,
   ]
 
 }
@@ -598,7 +602,7 @@ nonisolated extension IphoneRerun_V1_NodeState: SwiftProtobuf._ProtoNameProvidin
 }
 
 nonisolated extension IphoneRerun_V1_CommandType: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0COMMAND_TYPE_UNSPECIFIED\0\u{1}COMMAND_TYPE_START\0\u{1}COMMAND_TYPE_STOP\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0COMMAND_TYPE_UNSPECIFIED\0\u{1}COMMAND_TYPE_START\0\u{1}COMMAND_TYPE_STOP\0\u{1}COMMAND_TYPE_DELETE_RECORDINGS\0")
 }
 
 nonisolated extension IphoneRerun_V1_NodeHello: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {

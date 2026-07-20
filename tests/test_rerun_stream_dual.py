@@ -5,6 +5,9 @@ from typing import Any
 
 import pytest
 import rerun as rr
+from simplecv.camera_parameters import PinholeParameters
+from simplecv.rerun_custom_types import PinholeWithDistortion
+from simplecv.rig import CameraSensor, Rig
 
 from iphone_rerun.camera_geometry import BlueprintLayout
 from iphone_rerun.dual_logging import DepthMapSnapshot
@@ -60,16 +63,25 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
         camera=CameraMode.DUAL,
     )
 
+    rig: Rig = logger.rigs.descriptor("synthetic-cam").rig
+    ultrawide: CameraSensor = rig.calibration.cameras[0]
+    assert isinstance(ultrawide.pinhole, PinholeParameters)
+    assert ultrawide.index == 1
+    assert ultrawide.pinhole.extrinsics.world_t_cam.tolist() == pytest.approx([-0.014, 0.0, 0.0])
+
     ultrawide_logs: list[tuple[Any, bool]] = [
         (archetype, static)
         for path, archetype, static in recording.logs
-        if path == "video/synthetic-cam/ultrawide/pinhole"
+        if path == "world/rig_00/cam_01/pinhole"
     ]
-    assert any(isinstance(archetype, rr.Pinhole) and not static for archetype, static in ultrawide_logs)
+    assert any(
+        isinstance(archetype, PinholeWithDistortion) and not static
+        for archetype, static in ultrawide_logs
+    )
     rig_transform: rr.Transform3D = next(
         archetype
         for path, archetype, _static in recording.logs
-        if path == "video/synthetic-cam/ultrawide"
+        if path == "world/rig_00/cam_01"
         and isinstance(archetype, rr.Transform3D)
     )
     assert rig_transform.translation.as_arrow_array().to_pylist()[0] == pytest.approx(
@@ -78,6 +90,11 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
     assert rig_transform.relation.as_arrow_array().to_pylist() == [
         rr.TransformRelation.ParentFromChild.value
     ]
+    assert next(
+        static
+        for path, archetype, static in recording.logs
+        if path == "world/rig_00/cam_01" and isinstance(archetype, rr.Transform3D)
+    ) is True
     # Video logs one level below the camera entity so the Pinhole is an
     # ancestor — required for the 3D rig view to project the image plane.
     assert not any(
@@ -86,7 +103,7 @@ def test_unposed_video_and_calibration_use_per_camera_sibling_entities() -> None
     video_logs: list[Any] = [
         archetype
         for path, archetype, _static in recording.logs
-        if path == "video/synthetic-cam/ultrawide/pinhole/video"
+        if path == "world/rig_00/cam_01/pinhole/video"
     ]
     assert any(isinstance(archetype, rr.VideoStream) for archetype in video_logs)
 
@@ -99,11 +116,11 @@ def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layo
     logger.log_lidar_depth(depth_event(stream_id=DEPTH_LIDAR, width=256, height=192))
 
     paths: list[str] = [path for path, _archetype, _static in recording.logs]
-    assert "video/synthetic-cam/wide/pinhole_lowres" not in paths
-    assert paths.count("video/synthetic-cam/wide/pinhole_lowres/depth") == 1
+    assert "world/rig_00/cam_00/pinhole_lowres" not in paths
+    assert paths.count("world/rig_00/cam_00/pinhole_lowres/depth") == 1
     assert len(recording.blueprints) == 1
     assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(
-        "synthetic-cam", CameraMode.DUAL, True
+        "synthetic-cam", "rig_00", CameraMode.DUAL, True
     )
     assert logger._dual.last_depth_by_node["synthetic-cam"] == DepthMapSnapshot(
         width=256,
@@ -111,13 +128,14 @@ def test_dual_lidar_depth_before_calibration_upgrades_and_late_join_replays_layo
         source_timestamp_ns=10_000_000_000,
         session_id="session",
         stream_epoch=1,
+        control_generation=0,
     )
 
     recording.logs.clear()
     recording.blueprints.clear()
     logger.replay_static_state()
 
-    assert recording.logs == []
+    assert [path for path, _archetype, _static in recording.logs] == ["world", "world/rig_00"]
     assert len(recording.blueprints) == 1
 
 
@@ -146,12 +164,14 @@ def test_dual_lidar_calibration_backfills_scaled_pinhole_at_depth_timestamp() ->
     ))
 
     paths: list[str] = [path for path, _archetype, _static in recording.logs]
-    assert paths.count("video/synthetic-cam/wide/pinhole_lowres") == 1
-    pinhole: rr.Pinhole = next(
+    assert paths.count("world/rig_00/cam_00/pinhole_lowres") == 1
+    wrapped_pinhole: PinholeWithDistortion = next(
         archetype
         for path, archetype, _static in recording.logs
-        if path == "video/synthetic-cam/wide/pinhole_lowres"
+        if path == "world/rig_00/cam_00/pinhole_lowres"
+        and isinstance(archetype, PinholeWithDistortion)
     )
+    pinhole: rr.Pinhole = wrapped_pinhole.pinhole
     assert pinhole.image_from_camera.as_arrow_array().to_pylist()[0] == pytest.approx([
         200.0, 0.0, 0.0, 0.0, 180.0, 0.0, 146.25, 82.3, 1.0,
     ])
@@ -183,7 +203,7 @@ def test_interleaved_dual_video_preserves_depth_blueprint_upgrade() -> None:
 
     assert len(recording.blueprints) == 2
     assert logger._blueprints.layouts_by_node["synthetic-cam"] == BlueprintLayout(
-        "synthetic-cam", CameraMode.DUAL, True
+        "synthetic-cam", "rig_00", CameraMode.DUAL, True
     )
 
 
@@ -211,7 +231,9 @@ def test_dual_lidar_replay_resends_lowres_pinhole_and_depth_layout() -> None:
     logger.replay_static_state()
 
     assert [path for path, _archetype, _static in recording.logs] == [
-        "video/synthetic-cam/wide/pinhole_lowres",
+        "world",
+        "world/rig_00",
+        "world/rig_00/cam_00/pinhole_lowres",
     ]
     assert len(recording.blueprints) == 1
 
@@ -242,6 +264,6 @@ def test_subpixel_autofocus_jitter_does_not_relog_pinhole() -> None:
     pinhole_logs: list[tuple[str, Any, bool]] = [
         log
         for log in recording.logs
-        if log[0] == "synthetic-cam/world/camera/pinhole"
+        if log[0] == "world/rig_00/cam_00/pinhole"
     ]
     assert len(pinhole_logs) == 1

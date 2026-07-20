@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+import serde
+
 from iphone_rerun.clock_map import ClockSync
 from iphone_rerun.samples import VideoSampleEvent
 from iphone_rerun.sync_probe.alignment import ProbeResult, compare_flash_onsets, map_node_time_ns
@@ -11,6 +13,7 @@ from iphone_rerun.sync_probe.luma import FlashOnset, LumaFrame, decode_luma_fram
 from iphone_rerun.sync_report import SyncReport, SyncReportNode
 
 
+@serde.serde
 @dataclass(frozen=True, slots=True)
 class NodeProbeEvidence:
     """Decoded flash evidence for one capture node."""
@@ -29,6 +32,7 @@ class NodeProbeEvidence:
     """Final time-sync uncertainty retained as a mapping fallback."""
 
 
+@serde.serde
 @dataclass(frozen=True, slots=True)
 class CaptureProbeAnalysis:
     """Complete sync-probe result for one accepted capture."""

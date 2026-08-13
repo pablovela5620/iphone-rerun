@@ -96,11 +96,21 @@ def _camera_column(layout: BlueprintLayout) -> rrb.Vertical:
         case CameraMode.ARKIT:
             pinhole: str = arkit_pinhole_entity(node_id)
             lowres_pinhole: str = arkit_pinhole_lowres_entity(node_id)
-            return rrb.Vertical(
+            arkit_views: list[rrb.Spatial2DView] = [
                 rrb.Spatial2DView(name="camera", origin=pinhole, contents=["$origin/video"]),
-                rrb.Spatial2DView(name="depth", origin=lowres_pinhole, contents=["$origin/depth"]),
-                rrb.Spatial2DView(name="confidence", origin=lowres_pinhole, contents=["$origin/confidence"]),
-                row_shares=[2.0, 1.0, 1.0],
+            ]
+            if layout.has_depth:
+                arkit_views.append(
+                    rrb.Spatial2DView(name="depth", origin=lowres_pinhole, contents=["$origin/depth"])
+                )
+                arkit_views.append(
+                    rrb.Spatial2DView(
+                        name="confidence", origin=lowres_pinhole, contents=["$origin/confidence"]
+                    )
+                )
+            return rrb.Vertical(
+                *arkit_views,
+                row_shares=[2.0] + [1.0] * (len(arkit_views) - 1),
                 name=node_id,
             )
         case CameraMode.DUAL:

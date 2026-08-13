@@ -19,7 +19,7 @@ def test_single_node_blueprint_has_shared_world_camera_column_and_imu() -> None:
     assert world.name == "world"
     assert world.origin == "/"
     assert world.contents == ["+ phone/world/**"]
-    assert [view.name for view in camera_column.contents] == ["camera", "depth", "confidence"]
+    assert [view.name for view in camera_column.contents] == ["camera"]
     assert [view.name for view in imu.contents] == ["gyro", "accel"]
     assert imu.contents[0].origin == "imu"
     assert imu.contents[0].contents == ["+ imu/phone/gyro/**"]
@@ -73,3 +73,14 @@ def test_dual_depth_pane_only_appears_after_depth_is_seen() -> None:
 
     assert [view.name for view in without_column.contents] == ["wide", "ultrawide"]
     assert [view.name for view in with_column.contents] == ["wide", "ultrawide", "depth"]
+
+
+def test_arkit_depth_panes_only_appear_after_depth_is_seen() -> None:
+    """Non-LiDAR arkit nodes get no empty depth or confidence panes."""
+    without_depth: rrb.Blueprint = make_node_blueprint("phone", CameraMode.ARKIT)
+    with_depth: rrb.Blueprint = make_node_blueprint("phone", CameraMode.ARKIT, has_depth=True)
+    without_column: rrb.Vertical = without_depth.root_container.contents[0].contents[1]
+    with_column: rrb.Vertical = with_depth.root_container.contents[0].contents[1]
+
+    assert [view.name for view in without_column.contents] == ["camera"]
+    assert [view.name for view in with_column.contents] == ["camera", "depth", "confidence"]

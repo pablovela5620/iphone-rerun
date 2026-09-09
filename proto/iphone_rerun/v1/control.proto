@@ -31,6 +31,8 @@ enum ProtocolVersion {
   PROTOCOL_VERSION_4 = 4;
   PROTOCOL_VERSION_5 = 5;
   PROTOCOL_VERSION_6 = 6;
+  // Phone-side lossless PNG depth.
+  PROTOCOL_VERSION_7 = 7;
 }
 
 // Node lifecycle states as reported by the node itself. The coordinator

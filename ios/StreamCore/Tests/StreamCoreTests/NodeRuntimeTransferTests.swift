@@ -354,3 +354,57 @@ private enum RetryTransferError: Error {
         }
     }
 }
+
+private actor SlowTransferService: IphoneRerun_V1_TransferService.SimpleServiceProtocol {
+    private var calls = 0
+    func callCount() -> Int { calls }
+
+    func reportInventory(
+        request: IphoneRerun_V1_TransferInventory,
+        context: ServerContext
+    ) async throws -> IphoneRerun_V1_TransferPlan {
+        calls += 1
+        try await Task.sleep(for: .seconds(60))
+        return verifiedPlan(for: request)
+    }
+
+    func uploadSegment(
+        request: RPCAsyncSequence<IphoneRerun_V1_SegmentChunk, any Swift.Error>,
+        response: RPCWriter<IphoneRerun_V1_SegmentAck>,
+        context: ServerContext
+    ) async throws {}
+}
+
+@Test func stopAndNextStartRemainResponsiveWhileStoredRecordingsUpload() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("responsive-stop-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try await makeSealedRecording(root: root, recordingID: "old-recording")
+    let service = MockCoordinator()
+    let transferService = SlowTransferService()
+    try await withRuntimeHarness(
+        identity: NodeIdentity(nodeID: "node-1", model: "iPhone", camera: "ultrawide"),
+        recordingStorageRoot: root, service: service, additionalServices: [transferService]
+    ) { service, runtime in
+        await runtime.start()
+        try await eventually("ready") { await runtime.snapshot().state == .ready }
+        service.send(.start, id: "first-start")
+        try await eventually("capture started") {
+            await service.messages().contains { $0.ack.commandID == "first-start" }
+        }
+        try await eventually("slow upload begins") { await transferService.callCount() > 0 }
+        service.send(.stop, id: "stop-with-backlog")
+        try await eventually("Stop acknowledges without waiting for upload", timeout: .seconds(2)) {
+            await service.messages().contains {
+                $0.ack.commandID == "stop-with-backlog" && $0.ack.appliedState == .ready
+            }
+        }
+        service.send(.start, id: "second-start")
+        try await eventually("next Start acknowledges during upload", timeout: .seconds(2)) {
+            await service.messages().contains {
+                $0.ack.commandID == "second-start" && $0.ack.appliedState == .streaming
+            }
+        }
+    }
+}

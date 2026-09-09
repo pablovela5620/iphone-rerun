@@ -47,6 +47,9 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
   case protocolVersion4 // = 4
   case protocolVersion5 // = 5
   case protocolVersion6 // = 6
+
+  /// Phone-side lossless PNG depth.
+  case protocolVersion7 // = 7
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -62,6 +65,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case 4: self = .protocolVersion4
     case 5: self = .protocolVersion5
     case 6: self = .protocolVersion6
+    case 7: self = .protocolVersion7
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -75,6 +79,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     case .protocolVersion4: return 4
     case .protocolVersion5: return 5
     case .protocolVersion6: return 6
+    case .protocolVersion7: return 7
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -88,6 +93,7 @@ public nonisolated enum IphoneRerun_V1_ProtocolVersion: SwiftProtobuf.Enum, Swif
     .protocolVersion4,
     .protocolVersion5,
     .protocolVersion6,
+    .protocolVersion7,
   ]
 
 }
@@ -590,7 +596,7 @@ public nonisolated struct IphoneRerun_V1_CoordinatorMessage: Sendable {
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
 nonisolated extension IphoneRerun_V1_ProtocolVersion: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0\u{1}PROTOCOL_VERSION_4\0\u{1}PROTOCOL_VERSION_5\0\u{1}PROTOCOL_VERSION_6\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROTOCOL_VERSION_UNSPECIFIED\0\u{1}PROTOCOL_VERSION_1\0\u{1}PROTOCOL_VERSION_2\0\u{1}PROTOCOL_VERSION_3\0\u{1}PROTOCOL_VERSION_4\0\u{1}PROTOCOL_VERSION_5\0\u{1}PROTOCOL_VERSION_6\0\u{1}PROTOCOL_VERSION_7\0")
 }
 
 nonisolated extension IphoneRerun_V1_NodeState: SwiftProtobuf._ProtoNameProviding {

@@ -42,6 +42,7 @@ class ControlSession:
         on_calibration: Callable[[CalibrationEvent], None],
     ) -> None:
         """Wire one Control owner to the process-lifetime components."""
+        self.confidence_enabled: bool | None = None
         self.session_id: str = session_id
         self.registry: NodeRegistry = registry
         self.health: HealthStore = health
@@ -53,6 +54,8 @@ class ControlSession:
 
     async def request_configuration(self, streams: dict[str, bool]) -> str:
         """Request a complete stream configuration from every connected node."""
+        if "confidence/arkit" in streams:
+            self.confidence_enabled = streams["confidence/arkit"]
         connections: list[NodeConnection] = self.registry.connections()
         if not connections:
             raise RuntimeError("no node is connected")
@@ -108,10 +111,10 @@ class ControlSession:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first Control message must be NodeHello")
             return
         hello: control_pb2.NodeHello = first_message.hello
-        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_6:
+        if hello.protocol_version != control_pb2.PROTOCOL_VERSION_7:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_6}",
+                f"node protocol version {hello.protocol_version}; coordinator protocol version {control_pb2.PROTOCOL_VERSION_7}",
             )
             return
         node_id: str = hello.node_id
@@ -123,12 +126,24 @@ class ControlSession:
         try:
             yield control_pb2.CoordinatorMessage(
                 welcome=control_pb2.Welcome(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_6,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_7,
                     session_id=self.session_id,
                 )
             )
             if not self.registry.is_current(node_id, connection):
                 return
+            if self.confidence_enabled is not None:
+                configuration_id: str = uuid4().hex
+                connection.pending_configurations.add(configuration_id)
+                yield control_pb2.CoordinatorMessage(configure=control_pb2.Configure(
+                    command_id=configuration_id,
+                    request=capability_pb2.ConfigurationRequest(streams=[
+                        capability_pb2.StreamConfigRequest(
+                            stream_id=cap.stream_id,
+                            enabled=cap.supported and (cap.stream_id != "confidence/arkit" or self.confidence_enabled),
+                        ) for cap in hello.capabilities.streams
+                    ]),
+                ))
             action: WelcomeAction = reconcile_on_welcome(
                 hello,
                 self.capture.state,

@@ -243,7 +243,7 @@ import Testing
         let hello = await service.messages().compactMap { message -> IphoneRerun_V1_NodeHello? in
             if case .hello(let hello)? = message.msg { hello } else { nil }
         }.first
-        #expect(hello?.protocolVersion == .protocolVersion6)
+        #expect(hello?.protocolVersion == .protocolVersion7)
         #expect(hello?.nodeID == "node-1")
 
         service.send(.start, id: "start-1")

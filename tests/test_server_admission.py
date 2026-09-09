@@ -547,3 +547,34 @@ async def test_rpc_type_and_active_node_are_bound_before_capability_admission(
     assert depth_events == []
     assert video_events == []
     assert coordinator.health.nodes["phone-1"].observed_drops == 1
+
+
+@pytest.mark.anyio
+async def test_png_depth_crosses_grpc_without_reencoding(coordinator, coordinator_stub) -> None:
+    """Valid 16-bit PNG reaches the viewer event unchanged; malformed PNG is rejected."""
+    from io import BytesIO
+    import numpy as np
+    from PIL import Image
+
+    image = Image.fromarray(np.array([[0, 1, 1000, 65535]], dtype=np.uint16))
+    output: BytesIO = BytesIO()
+    image.save(output, format="PNG")
+    png: bytes = output.getvalue()
+    events: list[DepthSampleEvent] = []
+    coordinator.data_streams.on_depth = events.append
+
+    async def samples() -> AsyncIterator[depth_pb2.DepthSample]:
+        for sequence, payload in ((1, png), (2, png[:20])):
+            yield depth_pb2.DepthSample(
+                identity=sample_identity(coordinator.session_id, DEPTH_ARKIT, sequence),
+                width=4, height=1, row_stride_bytes=8, unit_scale=0.001,
+                encoding=depth_pb2.DEPTH_ENCODING_PNG_UINT16_MILLIMETERS, data=payload,
+            )
+
+    async with live_control(coordinator_stub, camera="arkit-rgb"):
+        with pytest.raises(grpc.aio.AioRpcError) as error:
+            await coordinator_stub.StreamDepth(samples())
+        assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert len(events) == 1
+    assert events[0].data == png
+    assert events[0].encoding == depth_pb2.DEPTH_ENCODING_PNG_UINT16_MILLIMETERS

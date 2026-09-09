@@ -193,7 +193,7 @@ class FakeRecording:
 class FakeBinaryStream:
     """Empty binary stream boundary for mapping-only tests."""
 
-    def read(self, *, flush_timeout_sec: float = 2.0) -> bytes | None:
+    def read(self, *, flush: bool = True, flush_timeout_sec: float = 2.0) -> bytes | None:
         """Return no serialized data."""
         assert flush_timeout_sec == 2.0
         return None
@@ -471,7 +471,7 @@ async def live_control(
 
     hello: control_pb2.NodeMessage = control_pb2.NodeMessage(
         hello=control_pb2.NodeHello(
-            protocol_version=control_pb2.PROTOCOL_VERSION_6,
+            protocol_version=control_pb2.PROTOCOL_VERSION_7,
             node_id="phone-1",
             model="iPhone",
             camera=camera,

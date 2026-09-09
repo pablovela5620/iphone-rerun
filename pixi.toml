@@ -18,7 +18,7 @@ APP_BUNDLE = "com.emve.iPhoneRerun"
 [tasks]
 app = { cmd = "python -m iphone_rerun.app", description = "Run the coordinator: gRPC server, Bonjour advertisement, Rerun logging, gradio UI" }
 synthetic-client = { cmd = "python -m iphone_rerun.synthetic_client", description = "Stream synthetic phone data at a running coordinator over real gRPC" }
-test = { cmd = "pytest tests", env = { PIXI_DEV_MODE = "1" }, description = "Run the Python test suite" }
+test = { cmd = "python -m pytest tests", env = { PIXI_DEV_MODE = "1" }, description = "Run the Python test suite" }
 soak = { cmd = "python scripts/soak.py", description = "Long-running recovery soak: kill/relaunch phone apps and verify reconnect via the status file" }
 codegen = { cmd = "python scripts/codegen.py", description = "Regenerate Python and Swift protobuf/gRPC code from proto/" }
 codegen-check = { cmd = "python scripts/codegen.py --check", description = "Verify generated Python and Swift code is in sync with proto/" }

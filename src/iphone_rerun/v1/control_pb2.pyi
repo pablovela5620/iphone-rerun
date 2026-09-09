@@ -18,6 +18,7 @@ class ProtocolVersion(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PROTOCOL_VERSION_4: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_5: _ClassVar[ProtocolVersion]
     PROTOCOL_VERSION_6: _ClassVar[ProtocolVersion]
+    PROTOCOL_VERSION_7: _ClassVar[ProtocolVersion]
 
 class NodeState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -38,6 +39,7 @@ PROTOCOL_VERSION_3: ProtocolVersion
 PROTOCOL_VERSION_4: ProtocolVersion
 PROTOCOL_VERSION_5: ProtocolVersion
 PROTOCOL_VERSION_6: ProtocolVersion
+PROTOCOL_VERSION_7: ProtocolVersion
 NODE_STATE_UNSPECIFIED: NodeState
 NODE_STATE_READY: NodeState
 NODE_STATE_STREAMING: NodeState

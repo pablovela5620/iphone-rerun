@@ -205,3 +205,34 @@ Deeper docs: `docs/arkit-conventions.md` (every ARKit frame/axis
 convention, pinned), `docs/v4.5-dual-camera-probe.md` (why ARKit + a second
 session is impossible, measured), `docs/adr/0001-mcap-local-master.md`
 (recording format decision).
+
+### Live viewer batching
+
+The live Rerun recording uses `ChunkBatcherConfig.LOW_LATENCY()` (about an 8 ms
+flush tick), including after capture rotation. The coordinator polls available
+RRD bytes every 8 ms without forcing a flush while holding the logging lock.
+This favors prompt viewer updates over large, compact chunks; live RRD streams
+can therefore contain more chunks and incur more metadata/transport overhead.
+This is a batching interval, not a guarantee of end-to-end display latency.
+
+Phone MCAP masters retain their existing recording format and segmentation.
+Offline MCAP-to-RRD replay retains Rerun's default batching. If saving a copy of
+the live RRD stream, compact that derived file afterward with `rerun rrd optimize`
+when storage efficiency matters. The source pattern is the
+[SO100 live server](https://github.com/rerun-io/so100-hackathon/blob/main/tools/apps/so100_server.py)
+and its [post-recording compaction](https://github.com/rerun-io/so100-hackathon/blob/main/src/so100_hackathon/takes.py).
+
+### Depth transport and confidence
+
+The iPhone converts depth to UInt16 millimeters and encodes it as lossless
+16-bit grayscale PNG using ImageIO before recording or sending it. The same
+encoded sample goes to local MCAP and live gRPC. The coordinator passes PNG
+bytes directly to `rr.EncodedDepthImage` with `meter=1000`; it does not decode
+and recompress them. This preserves the UInt16 values, including invalid zero.
+The earlier conversion from floating-point meters to integer millimeters still
+rounds depth values. If PNG encoding fails, the phone falls back to raw UInt16.
+
+Confidence defaults off. **Send confidence (include all streams)** enables it
+for every connected phone and future connections; video, depth, pose, and IMU
+remain enabled. The choice affects both live transmission and local MCAP.
+Protocol V7 is required on both the coordinator and phone apps.

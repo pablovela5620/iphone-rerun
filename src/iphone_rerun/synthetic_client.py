@@ -149,7 +149,7 @@ class SyntheticNode:
         await request_queue.put(
             control_pb2.NodeMessage(
                 hello=control_pb2.NodeHello(
-                    protocol_version=control_pb2.PROTOCOL_VERSION_6,
+                    protocol_version=control_pb2.PROTOCOL_VERSION_7,
                     node_id=self.node_id,
                     model="synthetic",
                     camera=CameraMode.ARKIT,

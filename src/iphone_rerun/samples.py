@@ -296,7 +296,7 @@ class ImuSampleEvent(SampleEventBase):
 
 @dataclass(slots=True, frozen=True)
 class DepthSampleEvent(SampleEventBase):
-    """One accepted little-endian uint16 millimeter depth image."""
+    """One accepted UInt16 millimeter depth image, packed or PNG encoded."""
 
     width: int
     """Image width in pixels."""
@@ -309,7 +309,10 @@ class DepthSampleEvent(SampleEventBase):
     invalid_value: int
     """Integer value representing invalid depth."""
     data: bytes
-    """Row-major uint16 little-endian image bytes."""
+    """Packed little-endian UInt16 bytes or an encoded PNG, as specified by encoding."""
+
+    encoding: int = depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE
+    """Wire encoding: packed UInt16 or lossless 16-bit PNG."""
 
     @classmethod
     def from_proto(
@@ -332,7 +335,7 @@ class DepthSampleEvent(SampleEventBase):
             admission_camera=admission_camera, control_generation=control_generation,
             width=sample.width, height=sample.height,
             row_stride_bytes=sample.row_stride_bytes, unit_scale=sample.unit_scale,
-            invalid_value=sample.invalid_value, data=sample.data,
+            invalid_value=sample.invalid_value, data=sample.data, encoding=sample.encoding,
         )
 
 

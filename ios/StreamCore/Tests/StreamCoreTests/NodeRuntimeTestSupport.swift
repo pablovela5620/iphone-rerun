@@ -73,7 +73,7 @@ actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
 
     init(
         sessionID: String = "session-1",
-        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion6,
+        protocolVersion: IphoneRerun_V1_ProtocolVersion = .protocolVersion7,
         failVideoRPC: Bool = false,
         failPoseRPC: Bool = false,
         blockVideoRPC: Bool = false,
@@ -152,7 +152,7 @@ actor MockCoordinator: IphoneRerun_V1_CoordinatorService.SimpleServiceProtocol {
         }
         try await eventually("hello received") { await self.hellos() > 0 }
 
-        guard protocolVersion == .protocolVersion6 else {
+        guard protocolVersion == .protocolVersion7 else {
             reader.cancel()
             throw RPCError(code: .failedPrecondition, message: "protocol version mismatch")
         }

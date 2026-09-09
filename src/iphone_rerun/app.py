@@ -304,6 +304,7 @@ class CoordinatorRuntime:
             auto_start=auto_start,
             clock_registry=self.logger.clock_registry,
         )
+        self.server.control_session.confidence_enabled = False
         self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         self.thread: threading.Thread = threading.Thread(
             target=self._run_event_loop,
@@ -570,9 +571,9 @@ class CoordinatorRuntime:
         the moment that drain's bytes are handed to viewer queues.
         """
         while not self._stop_event.is_set():
-            chunk: bytes = self.logger.drain()
+            chunk: bytes = self.logger.drain(flush=False)
             if not chunk:
-                self._stop_event.wait(0.05)
+                self._stop_event.wait(0.008)
                 continue
             now: float = time.monotonic()
             with self._latency_lock:
@@ -595,6 +596,19 @@ class CoordinatorRuntime:
             self.server.start_capture(), self.loop
         )
         return future.result(timeout=10.0)
+
+    def set_confidence(self, enabled: bool) -> None:
+        """Apply the shared confidence preference now and on future connections."""
+        async def apply() -> None:
+            self.server.control_session.confidence_enabled = enabled
+            if self.server.node_registry.connections():
+                await self.server.request_configuration({
+                    "video/wide": True, "video/ultrawide": True,
+                    "pose/arkit": True, "pose/motion": True, "imu/motion": True,
+                    "depth/arkit": True, "depth/lidar": True, "confidence/arkit": enabled,
+                })
+        future: Future[None] = asyncio.run_coroutine_threadsafe(apply(), self.loop)
+        future.result(timeout=10.0)
 
     def stop_capture(self) -> str:
         """Thread-safely request device capture STOP."""
@@ -687,6 +701,11 @@ def build_app(runtime: CoordinatorRuntime) -> gr.Blocks:
         gr.Markdown("## Nodes")
         node_table: gr.Markdown = gr.Markdown(node_table_markdown(runtime.server.health))
         gr.Markdown("## Device capture")
+        confidence: gr.Checkbox = gr.Checkbox(
+            value=False, label="Send confidence (include all streams)",
+            info="Applies to every phone and to local recordings. RGB, depth, pose and IMU stay enabled.",
+        )
+        confidence.change(runtime.set_confidence, inputs=confidence, api_name="set_confidence", show_progress="hidden")
         with gr.Row():
             capture_start: gr.Button = gr.Button("Start capture", variant="primary")
             capture_stop: gr.Button = gr.Button("Stop capture", interactive=False)
@@ -775,7 +794,7 @@ def main() -> None:
             raise SystemExit(0)
         app: gr.Blocks = build_app(runtime)
         server_port: int = int(os.environ.get("IPHONE_RERUN_UI_PORT", "7860"))
-        app.launch(server_name="0.0.0.0", server_port=server_port, show_error=True)
+        app.launch(server_name="127.0.0.1", server_port=server_port, show_error=True)
     except KeyboardInterrupt:
         pass
     finally:

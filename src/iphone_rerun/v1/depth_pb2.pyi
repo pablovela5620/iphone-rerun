@@ -12,9 +12,11 @@ class DepthEncoding(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     DEPTH_ENCODING_UNSPECIFIED: _ClassVar[DepthEncoding]
     DEPTH_ENCODING_UINT16_MILLIMETERS_LE: _ClassVar[DepthEncoding]
     DEPTH_ENCODING_FLOAT32_METERS_LE: _ClassVar[DepthEncoding]
+    DEPTH_ENCODING_PNG_UINT16_MILLIMETERS: _ClassVar[DepthEncoding]
 DEPTH_ENCODING_UNSPECIFIED: DepthEncoding
 DEPTH_ENCODING_UINT16_MILLIMETERS_LE: DepthEncoding
 DEPTH_ENCODING_FLOAT32_METERS_LE: DepthEncoding
+DEPTH_ENCODING_PNG_UINT16_MILLIMETERS: DepthEncoding
 
 class DepthSample(_message.Message):
     __slots__ = ("identity", "width", "height", "row_stride_bytes", "encoding", "unit_scale", "invalid_value", "data")

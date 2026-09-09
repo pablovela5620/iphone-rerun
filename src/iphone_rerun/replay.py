@@ -34,7 +34,7 @@ from iphone_rerun.v1 import depth_pb2, pose_pb2, video_pb2
 class _NullBinarySink:
     """BinarySink stand-in for file replay; the file sink owns the bytes."""
 
-    def read(self, *, flush_timeout_sec: float = 2.0) -> bytes | None:
+    def read(self, *, flush: bool = True, flush_timeout_sec: float = 2.0) -> bytes | None:
         """Return nothing: file replay never drains viewer chunks."""
         del flush_timeout_sec
         return None

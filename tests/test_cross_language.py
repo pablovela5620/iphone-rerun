@@ -99,9 +99,9 @@ def test_swift_encoded_node_hello_decodes_to_canonical_values() -> None:
     message: control_pb2.NodeMessage = control_pb2.NodeMessage()
     message.ParseFromString(load_fixture("node_hello.swift.binpb"))
     assert message.WhichOneof("msg") == "hello"
-    if message.hello.protocol_version != control_pb2.PROTOCOL_VERSION_6:
+    if message.hello.protocol_version != control_pb2.PROTOCOL_VERSION_7:
         pytest.skip("Swift hello fixture predates V6; regenerate it from the Swift suite")
-    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_6
+    assert message.hello.protocol_version == control_pb2.PROTOCOL_VERSION_7
     assert message.hello.node_id == "node-α"
     assert message.hello.model == "iPhone13,1"
     assert message.hello.camera == "rear-ultra-wide"

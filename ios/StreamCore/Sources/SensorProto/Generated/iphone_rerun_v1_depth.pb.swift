@@ -45,6 +45,10 @@ public nonisolated enum IphoneRerun_V1_DepthEncoding: SwiftProtobuf.Enum, Swift.
   /// Packed little-endian IEEE-754 float32, one value per pixel, meters.
   /// Used by the local master (V4), not the V3 live path.
   case float32MetersLe // = 2
+
+  /// Lossless 16-bit grayscale PNG; integer values are millimeters.
+  /// row_stride_bytes describes the decoded packed rows (width * 2).
+  case pngUint16Millimeters // = 3
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -56,6 +60,7 @@ public nonisolated enum IphoneRerun_V1_DepthEncoding: SwiftProtobuf.Enum, Swift.
     case 0: self = .unspecified
     case 1: self = .uint16MillimetersLe
     case 2: self = .float32MetersLe
+    case 3: self = .pngUint16Millimeters
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -65,6 +70,7 @@ public nonisolated enum IphoneRerun_V1_DepthEncoding: SwiftProtobuf.Enum, Swift.
     case .unspecified: return 0
     case .uint16MillimetersLe: return 1
     case .float32MetersLe: return 2
+    case .pngUint16Millimeters: return 3
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -74,6 +80,7 @@ public nonisolated enum IphoneRerun_V1_DepthEncoding: SwiftProtobuf.Enum, Swift.
     .unspecified,
     .uint16MillimetersLe,
     .float32MetersLe,
+    .pngUint16Millimeters,
   ]
 
 }
@@ -183,7 +190,7 @@ public nonisolated struct IphoneRerun_V1_ConfidenceStreamSummary: Sendable {
 fileprivate nonisolated let _protobuf_package = "iphone_rerun.v1"
 
 nonisolated extension IphoneRerun_V1_DepthEncoding: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0DEPTH_ENCODING_UNSPECIFIED\0\u{1}DEPTH_ENCODING_UINT16_MILLIMETERS_LE\0\u{1}DEPTH_ENCODING_FLOAT32_METERS_LE\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0DEPTH_ENCODING_UNSPECIFIED\0\u{1}DEPTH_ENCODING_UINT16_MILLIMETERS_LE\0\u{1}DEPTH_ENCODING_FLOAT32_METERS_LE\0\u{1}DEPTH_ENCODING_PNG_UINT16_MILLIMETERS\0")
 }
 
 nonisolated extension IphoneRerun_V1_DepthSample: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {

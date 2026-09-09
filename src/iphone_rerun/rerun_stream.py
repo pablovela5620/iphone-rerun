@@ -22,6 +22,7 @@ from iphone_rerun.clock_map import (
     NodeClockMapper,
 )
 from iphone_rerun.dual_logging import DepthMapSnapshot, DualRigLogger
+from iphone_rerun.v1 import depth_pb2
 from iphone_rerun.samples import (
     ArkitPoseEvent,
     AssociatedFrame,
@@ -97,7 +98,7 @@ class RecordingSink(Protocol):
 class BinarySink(Protocol):
     """Readable serialized Rerun stream boundary."""
 
-    def read(self) -> bytes | None:
+    def read(self, *, flush: bool = True, flush_timeout_sec: float = 2.0) -> bytes | None:
         """Read currently buffered bytes when available."""
 
 
@@ -158,7 +159,10 @@ class VideoLogger:
     def create(cls, application_id: str, clock_registry: ClockRegistry | None = None) -> Self:
         """Create a recording backed by a readable binary stream."""
         recording_id: str = uuid4().hex
-        recording: rr.RecordingStream = rr.RecordingStream(application_id=application_id, recording_id=recording_id)
+        recording: rr.RecordingStream = rr.RecordingStream(
+            application_id=application_id, recording_id=recording_id,
+            batcher_config=rr.ChunkBatcherConfig.LOW_LATENCY(),
+        )
         stream: BinaryStream = recording.binary_stream()
         registry: ClockRegistry = clock_registry if clock_registry is not None else ClockRegistry()
         return cls(recording, stream, Lock(), application_id, recording_id, clock_registry=registry)
@@ -175,12 +179,13 @@ class VideoLogger:
     ) -> str:
         """Start a fresh viewer recording while preserving unread old bytes."""
         with self._lock:
-            old_tail: bytes | None = self.stream.read(flush_timeout_sec=2.0)  # type: ignore[call-arg]
+            old_tail: bytes | None = self.stream.read(flush_timeout_sec=2.0)
             if old_tail is not None:
                 self._pending_bytes += old_tail
             recording_id: str = uuid4().hex
             recording: rr.RecordingStream = rr.RecordingStream(
-                application_id=_mode_application_id(self.application_id, camera_modes), recording_id=recording_id
+                application_id=_mode_application_id(self.application_id, camera_modes), recording_id=recording_id,
+                batcher_config=rr.ChunkBatcherConfig.LOW_LATENCY(),
             )
             self.recording = recording
             self.stream = recording.binary_stream()
@@ -329,12 +334,20 @@ class VideoLogger:
 
     def _log_depth_image(self, sample: DepthSampleEvent, entity_path: str) -> None:
         """Log one depth image while the facade lock is held."""
+        if sample.encoding == depth_pb2.DEPTH_ENCODING_PNG_UINT16_MILLIMETERS:
+            self.recording.log(entity_path, rr.EncodedDepthImage(
+                blob=sample.data, media_type="image/png", meter=1000.0,
+                depth_range=(0.0, 5000.0), colormap="turbo",
+            ))
+            return
         depth_hw: np.ndarray = np.ndarray(
             shape=(sample.height, sample.width), dtype="<u2", buffer=sample.data, strides=(sample.row_stride_bytes, 2)
         )
         if sample.row_stride_bytes != sample.width * 2:
             depth_hw = depth_hw.copy()
-        self.recording.log(entity_path, rr.DepthImage(depth_hw, meter=1000.0))
+        self.recording.log(entity_path, rr.DepthImage(
+            depth_hw, meter=1000.0, depth_range=(0.0, 5000.0), colormap="turbo",
+        ))
 
     def log_depth_pinhole(self, sample: DepthSampleEvent, associated_pose: ArkitPoseEvent) -> None:
         """Backfill exact-pose low-resolution intrinsics at the depth timestamp."""
@@ -419,10 +432,10 @@ class VideoLogger:
             self._arkit.replay_static_state()
             self._dual.replay_motion_and_calibrations(self._mode_by_node)
 
-    def drain(self) -> bytes:
-        """Read currently buffered RRD bytes without blocking."""
+    def drain(self, *, flush: bool = True) -> bytes:
+        """Read RRD bytes; live callers skip the blocking flush barrier."""
         with self._lock:
-            chunk: bytes | None = self.stream.read(flush_timeout_sec=2.0)  # type: ignore[call-arg]
+            chunk: bytes | None = self.stream.read(flush=flush, flush_timeout_sec=2.0)
             pending: bytes = self._pending_bytes
             self._pending_bytes = b""
         return pending + (b"" if chunk is None else chunk)

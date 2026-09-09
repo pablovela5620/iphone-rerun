@@ -437,3 +437,22 @@ def test_composed_blueprint_deduplicates_node_set_and_replays_once() -> None:
 
     logger.replay_static_state()
     assert len(recording.blueprints) == 4
+
+
+def test_live_stream_publishes_without_a_forced_flush() -> None:
+    """The viewer receives small updates promptly, including after capture rotation."""
+    import time
+
+    logger: VideoLogger = VideoLogger.create(application_id="live-batching-test")
+    for rotated in (False, True):
+        if rotated:
+            logger.rotate_recording([CameraMode.ARKIT, CameraMode.ARKIT])
+        logger.drain()
+        logger.log_status("live latency probe")
+        deadline: float = time.monotonic() + 0.15
+        received: bytes = b""
+        while time.monotonic() < deadline and not received:
+            received = logger.stream.read(flush=False) or b""
+            if not received:
+                time.sleep(0.002)
+        assert received, "viewer update remained buffered beyond 150 ms"

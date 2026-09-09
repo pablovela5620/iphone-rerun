@@ -335,7 +335,14 @@ extension NodeRuntime {
         sample.encoding = .uint16MillimetersLe
         sample.unitScale = 0.001
         sample.invalidValue = 0
-        sample.data = data
+        if let png = DepthPNG.encode(width: Int(width), height: Int(height), rowStrideBytes: Int(rowStrideBytes), data: data) {
+            sample.encoding = .pngUint16Millimeters
+            sample.rowStrideBytes = width * 2
+            sample.data = png
+        } else {
+            // Preserve capture on an encoder failure; raw depth remains supported.
+            sample.data = data
+        }
         return sample
     }
 

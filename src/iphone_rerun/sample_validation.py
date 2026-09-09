@@ -1,6 +1,8 @@
 """Pure validation helpers for streamed sensor samples."""
 
 import math
+from io import BytesIO
+from PIL import Image
 
 from iphone_rerun.streams import POSE_ARKIT, POSE_MOTION
 from iphone_rerun.v1 import calibration_pb2, depth_pb2, pose_pb2
@@ -24,6 +26,23 @@ def validate_image_layout(
 
 def validate_depth_sample(sample: depth_pb2.DepthSample) -> str | None:
     """Return the rejection reason for an invalid depth sample, if any."""
+    if sample.encoding == depth_pb2.DEPTH_ENCODING_PNG_UINT16_MILLIMETERS:
+        if (not 0 < sample.width <= 8192 or not 0 < sample.height <= 8192
+            or sample.width * sample.height > 16_777_216
+            or sample.row_stride_bytes != sample.width * 2
+            or not math.isfinite(sample.unit_scale)
+            or abs(sample.unit_scale - 0.001) > 1e-9 or sample.invalid_value != 0
+            or len(sample.data) < 33 or sample.data[:8] != b"\x89PNG\r\n\x1a\n"
+            or sample.data[12:16] != b"IHDR" or sample.data[24:26] != b"\x10\x00"):
+            return "invalid PNG depth image"
+        try:
+            with Image.open(BytesIO(sample.data)) as image:
+                if image.size != (sample.width, sample.height):
+                    return "PNG depth dimensions mismatch"
+                image.verify()
+        except (OSError, ValueError, SyntaxError):
+            return "invalid PNG depth image"
+        return None
     if (
         sample.encoding != depth_pb2.DEPTH_ENCODING_UINT16_MILLIMETERS_LE
         or not validate_image_layout(

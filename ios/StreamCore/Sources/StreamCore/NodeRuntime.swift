@@ -417,7 +417,7 @@ public actor NodeRuntime<Transport: ClientTransport> {
         let pair = AsyncStream<IphoneRerun_V1_NodeMessage>.makeStream()
         controlContinuation = pair.continuation
         var hello = IphoneRerun_V1_NodeHello()
-        hello.protocolVersion = .protocolVersion6
+        hello.protocolVersion = .protocolVersion7
         hello.nodeID = identity.nodeID
         hello.model = identity.model
         hello.camera = identity.camera
@@ -465,9 +465,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
         switch message.msg {
         case .welcome(let welcome):
             guard !welcomed else { return }
-            guard welcome.protocolVersion == .protocolVersion6 else {
+            guard welcome.protocolVersion == .protocolVersion7 else {
                 throw NodeRuntimeError.versionMismatch(
-                    "protocol version mismatch: node=6 coordinator=\(welcome.protocolVersion.rawValue)"
+                    "protocol version mismatch: node=7 coordinator=\(welcome.protocolVersion.rawValue)"
                 )
             }
             welcomed = true
@@ -685,7 +685,6 @@ public actor NodeRuntime<Transport: ClientTransport> {
             } else {
                 nil
             }
-            if let recorder { try? await transfer(recorder: recorder, client: client) }
             recorder = nil
             recorderIngress = nil
             if finalManifest?.complete == true {
@@ -693,6 +692,9 @@ public actor NodeRuntime<Transport: ClientTransport> {
             }
             transition(to: .ready)
             sendAck(commandID: command.commandID, state: .ready)
+            // Sealed recordings upload in the background so the next command
+            // never waits for an old recording backlog to drain.
+            startTransfer(client: client)
         case .unspecified, .UNRECOGNIZED:
             sendAck(commandID: command.commandID, state: streaming ? .streaming : .ready, error: "unsupported command")
         }

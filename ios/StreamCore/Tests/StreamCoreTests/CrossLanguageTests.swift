@@ -38,7 +38,7 @@ private func canonicalVideoSample() -> IphoneRerun_V1_VideoSample {
 
 private func canonicalNodeHello() -> IphoneRerun_V1_NodeMessage {
     var hello = IphoneRerun_V1_NodeHello()
-    hello.protocolVersion = .protocolVersion6
+    hello.protocolVersion = .protocolVersion7
     hello.nodeID = "node-α"
     hello.model = "iPhone13,1"
     hello.camera = "rear-ultra-wide"
@@ -210,8 +210,8 @@ private func fixtureData(_ name: String) throws -> Data {
     }
     // Older checkouts may still carry the V2 Python fixture. The canonical
     // writer below is V4; validate it once the matching Python fixture exists.
-    guard hello.protocolVersion == .protocolVersion6 else { return }
-    #expect(hello.protocolVersion == .protocolVersion6)
+    guard hello.protocolVersion == .protocolVersion7 else { return }
+    #expect(hello.protocolVersion == .protocolVersion7)
     #expect(hello.nodeID == "node-α")
     #expect(hello.model == "iPhone13,1")
     #expect(hello.camera == "rear-ultra-wide")

@@ -163,7 +163,7 @@ async def test_same_node_reconnect_supersedes_without_displacing_other_node(
 
     async def hello(call: Any, node_id: str) -> None:
         await call.write(control_pb2.NodeMessage(hello=control_pb2.NodeHello(
-            protocol_version=control_pb2.PROTOCOL_VERSION_6,
+            protocol_version=control_pb2.PROTOCOL_VERSION_7,
             node_id=node_id,
         )))
         assert (await call.read()).WhichOneof("msg") == "welcome"

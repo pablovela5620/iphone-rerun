@@ -227,7 +227,9 @@ def test_coordinator_ui_has_node_list_and_no_per_node_configuration() -> None:
     assert "phone-a" in markdown
     assert "phone-b" in markdown
     assert button_labels == ["Start capture", "Stop capture"]
-    assert all(component["type"] != "checkbox" for component in components)
+    checkboxes = [component for component in components if component["type"] == "checkbox"]
+    assert len(checkboxes) == 1
+    assert checkboxes[0]["props"]["value"] is False
     assert all(
         dependency.get("api_name") != "apply_configuration"
         for dependency in config["dependencies"]

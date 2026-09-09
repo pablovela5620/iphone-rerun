@@ -84,17 +84,17 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
             ready_nodes: set[str] = set()
             rows: list[str] = ["| Phone | State | Clock |", "|---|---|---|"]
             for node in control.phones.values():
-                synchronized: bool = node.probe_count >= 8 and node.sync is not None and node.sync.uncertainty_ns <= 10_000_000 and time.monotonic() - node.sync_updated <= 45
+                synchronized: bool = node.synchronized
                 state: str = "Offline" if node.socket is None else (node.state if synchronized else "Synchronizing")
                 label: str = f"{node.name} · {node.node_id[:8]}"
                 choices.append((label, node.node_id))
                 clock: str = "—" if node.sync is None else f"±{node.sync.uncertainty_ns / 1_000_000:.2f} ms · {time.monotonic() - node.sync_updated:.0f}s"
                 rows.append(f"| {html.escape(label)} | {html.escape(state)} | {clock} |")
-                if synchronized and node.socket is not None and node.state in ("ready", "stopped"):
+                if node.ready:
                     ready_nodes.add(node.node_id)
             ready: bool = 1 <= len(selection) <= 4 and set(selection) <= ready_nodes
             phase: str = "Stopping / downloading verified archives" if active is not None and active.stopping else (f"Capturing {len(active.node_ids)} phone(s)" if active is not None else ("Ready" if ready else "Select ready phones"))
-            finished: list[Session] = [s for s in reversed(list(control.sessions.values())) if s.stopping and all(n in s.files or n in s.failures for n in s.node_ids)]
+            finished: list[Session] = [s for s in reversed(list(control.sessions.values())) if s.finished]
             latest: Session | None = next((s for s in finished if s.files), None)
             problem: Session | None = active or (finished[0] if finished else None)
             errors: list[str] = [f"{html.escape(n.name)}: {html.escape(n.error)}" for n in control.phones.values() if n.error]

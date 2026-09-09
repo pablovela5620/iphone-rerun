@@ -546,3 +546,31 @@ def test_gradio_sources_persist_across_capture_cycles(tmp_path: Path, origin: st
         failed: list = gradio_call(client, 'refresh_capture', refresh_values)
         assert 'Incomplete capture' in failed[0] and 'Archive disk failed' in failed[0]
         assert next(c['id'] for c in client.get('/config').json()['components'] if c['type'] == 'rerun') == viewer_id
+
+
+@pytest.mark.asyncio
+async def test_delete_reports_command_transport_failure(tmp_path: Path) -> None:
+    """A broken phone connection cannot produce a successful deletion request."""
+    from fastapi import WebSocket
+    from starlette.types import Message
+    from iphone_rerun.rrd_control import Phone, Session
+
+    async def receive_frame() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def send_frame(message: Message) -> None:
+        if message["type"] == "websocket.send":
+            raise OSError("phone connection lost")
+
+    phone_socket: WebSocket = WebSocket({"type": "websocket"}, receive_frame, send_frame)
+    await phone_socket.accept()
+    archive: Path = tmp_path / "phone.rrd"
+    archive.write_bytes(b"verified fixture")
+    control: CaptureControl = CaptureControl(tmp_path)
+    control.phones["phone"] = Phone("phone", "Phone", socket=phone_socket)
+    control.sessions["capture"] = Session("capture", ["phone"], True, False, files={"phone": str(archive)})
+    transport: httpx.ASGITransport = httpx.ASGITransport(app=create_app(tmp_path, control=control))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response: httpx.Response = await client.post("/recordings/capture/phone/delete-phone")
+        assert response.status_code == 409
+        assert archive.read_bytes() == b"verified fixture"

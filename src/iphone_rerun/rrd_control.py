@@ -101,6 +101,22 @@ class Phone:
     """Latest phone error, displayed without masking failed captures."""
 
 
+    @property
+    def synchronized(self) -> bool:
+        """Whether the current connection has a recent, precise clock mapping."""
+        return (
+            self.probe_count >= 8
+            and self.sync is not None
+            and self.sync.uncertainty_ns <= 10_000_000
+            and time.monotonic() - self.sync_updated <= 45
+        )
+
+    @property
+    def ready(self) -> bool:
+        """Whether this phone can join a new capture."""
+        return self.socket is not None and self.state in ("ready", "stopped") and self.synchronized
+
+
 @serde
 @dataclass(slots=True)
 class Session:
@@ -128,6 +144,12 @@ class Session:
     """Nonfatal upload failures awaiting an explicit retry."""
     phone_deleted: list[str] = field(default_factory=list)
     """Phone copies explicitly deleted and acknowledged by the device."""
+
+
+    @property
+    def finished(self) -> bool:
+        """Whether Stop resolved every selected phone to a file or failure."""
+        return self.stopping and all(node in self.files or node in self.failures for node in self.node_ids)
 
 
 @serde
@@ -167,7 +189,7 @@ class CaptureControl:
 
     def finish_if_resolved(self, session: Session) -> None:
         """Release a stopped capture after every phone has a file or failure."""
-        if not session.stopping or not all(node in session.files or node in session.failures for node in session.node_ids):
+        if not session.finished:
             return
         if self.active is session:
             self.active = None
@@ -333,7 +355,7 @@ class CaptureControl:
             raise HTTPException(422, "Phone selection contains duplicates")
         for node_id in selected:
             phone: Phone | None = self.phones.get(node_id)
-            if phone is None or phone.socket is None or phone.state not in ("ready", "stopped") or phone.probe_count < 8 or phone.sync is None or phone.sync.uncertainty_ns > 10_000_000 or time.monotonic() - phone.sync_updated > 45:
+            if phone is None or not phone.ready:
                 raise HTTPException(409, f"{node_id} is not ready and synchronized")
         accepted_sync: dict[str, Message] = {node: cast(Message, asdict(self.phones[node].sync)) for node in selected}
         session: Session = Session(uuid4().hex, selected, options.get("preview_enabled", True) is True, options.get("confidence_enabled", False) is True)
@@ -404,9 +426,8 @@ class CaptureControl:
         if session is None or node_id not in session.files or not Path(session.files[node_id]).is_file():
             raise HTTPException(409, "Download and verify the archive before deleting the phone copy")
         phone: Phone | None = self.phones.get(node_id)
-        if phone is None or phone.socket is None:
+        if phone is None or not await self.send(phone, {"type": "delete_archive", "command_id": uuid4().hex, "session_id": session_id}):
             raise HTTPException(409, "Connect the phone to delete its local copy")
-        await self.send(phone, {"type": "delete_archive", "command_id": uuid4().hex, "session_id": session_id})
         return {"requested": True}
 
     def health(self) -> Message:
@@ -414,8 +435,8 @@ class CaptureControl:
         nodes: list[Json] = []
         for phone in self.phones.values():
             fresh: bool = time.monotonic() - phone.status_updated < 3.0
-            nodes.append({"node_id": phone.node_id, "name": phone.name, "connected": phone.socket is not None, "state": phone.state, "synchronized": phone.probe_count >= 8 and phone.sync is not None and phone.sync.uncertainty_ns <= 10_000_000 and time.monotonic() - phone.sync_updated <= 45, "sync_uncertainty_ms": phone.sync.uncertainty_ns / 1_000_000 if phone.sync else None, "sync_age_seconds": time.monotonic() - phone.sync_updated if phone.sync else None, "mbps": phone.mbps if fresh and phone.socket else 0.0, "preview_bytes_sent": phone.preview_bytes_sent, "preview_bytes_dropped": phone.preview_bytes_dropped, "preview_frames_dropped": phone.preview_frames_dropped, "archive_bytes": phone.archive_bytes, "error": phone.error})
-        sessions: list[Json] = [{"session_id": session.session_id, "node_ids": cast(list[Json], session.node_ids), "stopping": session.stopping, "preview_enabled": session.preview_enabled, "confidence_enabled": session.confidence_enabled, "files": {node: f"/sessions/{session.session_id}/files/{node}.rrd" for node in session.files}, "complete": len(session.files) == len(session.node_ids) and not session.failures, "failures": cast(Json, session.failures), "phone_deleted": cast(Json, session.phone_deleted), "transfer_errors": cast(Json, session.transfer_errors), "finished": session.stopping and all(node in session.files or node in session.failures for node in session.node_ids)} for session in self.sessions.values()]
+            nodes.append({"node_id": phone.node_id, "name": phone.name, "connected": phone.socket is not None, "state": phone.state, "synchronized": phone.synchronized, "sync_uncertainty_ms": phone.sync.uncertainty_ns / 1_000_000 if phone.sync else None, "sync_age_seconds": time.monotonic() - phone.sync_updated if phone.sync else None, "mbps": phone.mbps if fresh and phone.socket else 0.0, "preview_bytes_sent": phone.preview_bytes_sent, "preview_bytes_dropped": phone.preview_bytes_dropped, "preview_frames_dropped": phone.preview_frames_dropped, "archive_bytes": phone.archive_bytes, "error": phone.error})
+        sessions: list[Json] = [{"session_id": session.session_id, "node_ids": cast(list[Json], session.node_ids), "stopping": session.stopping, "preview_enabled": session.preview_enabled, "confidence_enabled": session.confidence_enabled, "files": {node: f"/sessions/{session.session_id}/files/{node}.rrd" for node in session.files}, "complete": len(session.files) == len(session.node_ids) and not session.failures, "failures": cast(Json, session.failures), "phone_deleted": cast(Json, session.phone_deleted), "transfer_errors": cast(Json, session.transfer_errors), "finished": session.finished} for session in self.sessions.values()]
         return {"nodes": nodes, "sessions": sessions, "active_session_id": self.active.session_id if self.active else None}
 
 

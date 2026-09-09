@@ -388,6 +388,27 @@ class CaptureControl:
         self.persist()
         return {"session_id": session.session_id, "state": "stopping"}
 
+    async def retry_download(self, session_id: str, node_id: str) -> Message:
+        """Resend a pending finalized archive over the current phone connection."""
+        session: Session | None = self.sessions.get(session_id)
+        if session is None or node_id not in session.finalized or node_id in session.files:
+            raise HTTPException(409, "No pending finalized archive to retry")
+        phone: Phone | None = self.phones.get(node_id)
+        if phone is None or not await self.send(phone, {"type": "upload", "session_id": session_id, "url": f"/recordings/{session_id}/{node_id}"}):
+            raise HTTPException(409, "Connect the phone to retry its download")
+        return {"requested": True}
+
+    async def delete_phone_copy(self, session_id: str, node_id: str) -> Message:
+        """Request phone deletion only after its Mac archive is verified."""
+        session: Session | None = self.sessions.get(session_id)
+        if session is None or node_id not in session.files or not Path(session.files[node_id]).is_file():
+            raise HTTPException(409, "Download and verify the archive before deleting the phone copy")
+        phone: Phone | None = self.phones.get(node_id)
+        if phone is None or phone.socket is None:
+            raise HTTPException(409, "Connect the phone to delete its local copy")
+        await self.send(phone, {"type": "delete_archive", "command_id": uuid4().hex, "session_id": session_id})
+        return {"requested": True}
+
     def health(self) -> Message:
         """Return GUI state and phone-reported payload counters."""
         nodes: list[Json] = []
@@ -446,24 +467,11 @@ def create_app(recording_dir: Path, *, control: CaptureControl | None = None, co
     if not control_only:
         @app.post("/recordings/{session_id}/{node_id}/retry", response_model=None)
         async def retry_download(session_id: str, node_id: str) -> Message:
-            session: Session | None = coordinator.sessions.get(session_id)
-            if session is None or node_id not in session.finalized or node_id in session.files:
-                raise HTTPException(409, "No pending finalized archive to retry")
-            phone: Phone | None = coordinator.phones.get(node_id)
-            if phone is None or not await coordinator.send(phone, {"type": "upload", "session_id": session_id, "url": f"/recordings/{session_id}/{node_id}"}):
-                raise HTTPException(409, "Connect the phone to retry its download")
-            return {"requested": True}
+            return await coordinator.retry_download(session_id, node_id)
 
         @app.post("/recordings/{session_id}/{node_id}/delete-phone", response_model=None)
         async def delete_phone_copy(session_id: str, node_id: str) -> Message:
-            session: Session | None = coordinator.sessions.get(session_id)
-            if session is None or node_id not in session.files or not Path(session.files[node_id]).is_file():
-                raise HTTPException(409, "Download and verify the archive before deleting the phone copy")
-            phone: Phone | None = coordinator.phones.get(node_id)
-            if phone is None or phone.socket is None:
-                raise HTTPException(409, "Connect the phone to delete its local copy")
-            await coordinator.send(phone, {"type": "delete_archive", "command_id": uuid4().hex, "session_id": session_id})
-            return {"requested": True}
+            return await coordinator.delete_phone_copy(session_id, node_id)
 
     @app.post("/recordings/{session_id}/{node_id}", response_model=None)
     async def upload(session_id: str, node_id: str, request: Request) -> Message:

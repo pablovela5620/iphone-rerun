@@ -1,75 +1,38 @@
-"""Phone RRD control UI with one self-hosted Rerun viewer."""
+"""Gradio capture controls with the official, continuously mounted Rerun component."""
 
 import asyncio
+import html
 import os
 import signal
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TypeAlias
 
+import gradio as gr
 import httpx
-import rerun as rr
 import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from gradio_rerun import Rerun
 from starlette.background import BackgroundTask
 
 from iphone_rerun.discovery import ServiceAdvertiser
-from iphone_rerun.rrd_control import CaptureControl, create_app
+from iphone_rerun.rrd_control import CaptureControl, Json, Session, create_app
 
-PAGE: str = r'''<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPhone Rerun</title>
-<style>body{margin:0;background:#101318;color:#e9edf4;font:15px system-ui}main{padding:20px;max-width:1400px;margin:auto}h1{font-size:24px;margin:0 0 6px}p{color:#aeb9c9}.row{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin:16px 0}button{background:#f05a16;border:0;color:white;padding:12px 24px;border-radius:7px;font:inherit;cursor:pointer}button:disabled{opacity:.4;cursor:default}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid #313945}th{color:#aeb9c9;font-weight:500}.metric{font-size:23px}#error{color:#ff9990;white-space:pre-wrap}iframe{width:100%;height:68vh;min-height:430px;border:1px solid #313945;border-radius:8px}a{color:#9bc7ff}#downloads a{margin-right:20px}input{accent-color:#f05a16}</style></head><body><main>
-<h1>iPhone Rerun</h1><p>One local RRD per phone. Optional live preview. The phone keeps its recording after download.</p>
-<div class="row"><span id="phase">Waiting for phones</span></div>
-<table><thead><tr><th>Use</th><th>Phone</th><th>State</th><th>Clock</th></tr></thead><tbody id="phones"></tbody></table>
-<div class="row"><label><input id="preview" type="checkbox" checked> Live preview</label><label><input id="confidence" type="checkbox"> Include confidence</label><button id="start" disabled>Start capture</button><button id="stop" disabled>Stop capture</button></div>
-<p>Bandwidth, drops, archive size, and errors are retained in the viewer’s Recording statistics tab. Settings are fixed for each capture.</p>
-<div id="error"></div><div id="retries" class="row"></div><div id="downloads" class="row"></div><iframe id="viewer" title="Unified Rerun viewer" allow="clipboard-read; clipboard-write"></iframe>
-</main><script>
-const $=id=>document.getElementById(id); const selected=new Set(); let initialized=false,viewerKey='',busy=false,commandError='';
-const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function showViewer(key,urls){if(viewerKey===key)return;viewerKey=key;const q=new URLSearchParams({persist:'false'});urls.forEach(u=>q.append('url',u));$('viewer').src='/viewer/?'+q;}
-function viewerSource(active,latest,origin){
-if(active){
-if(active.stopping||!active.preview_enabled)return null;
-return {key:'live:'+active.session_id,urls:[origin+'/sessions/'+active.session_id+'/live-layout.rrd','rerun+'+origin+'/proxy']};
-}
-if(!latest)return null;
-return {key:'archive:'+latest.session_id,urls:[origin+'/sessions/'+latest.session_id+'/layout.rrd',...Object.values(latest.files).map(path=>origin+path)]};
-}
-async function command(path,body){busy=true;try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});if(!r.ok)throw new Error((await r.json()).detail);commandError='';$('error').textContent='';}catch(e){commandError=e.message;$('error').textContent=e.message;}finally{busy=false;await refresh();}}
-$('start').onclick=()=>command('/sessions/start',{node_ids:[...selected],preview_enabled:$('preview').checked,confidence_enabled:$('confidence').checked});$('stop').onclick=()=>command('/sessions/stop');
-async function refresh(){try{const r=await fetch('/health');if(!r.ok)throw new Error('Coordinator unavailable');const s=await r.json();const active=s.sessions.find(x=>x.session_id===s.active_session_id);
-if(active){initialized=true;$('preview').checked=active.preview_enabled;$('confidence').checked=active.confidence_enabled;selected.clear();active.node_ids.forEach(id=>selected.add(id));}if(!initialized&&s.nodes.length){s.nodes.slice(0,4).forEach(n=>selected.add(n.node_id));initialized=true;}
-$('phones').innerHTML=s.nodes.map(n=>`<tr><td><input type="checkbox" data-node="${escape(n.node_id)}" ${selected.has(n.node_id)?'checked':''} ${active?'disabled':''}></td><td>${escape(n.name)} <small>${escape(n.node_id.slice(0,8))}</small></td><td>${!n.connected?'Offline':!n.synchronized?'Synchronizing':escape(n.state)}</td><td>${n.sync_uncertainty_ms===null?'—':'±'+n.sync_uncertainty_ms.toFixed(2)+' ms · '+Math.round(n.sync_age_seconds)+'s'}</td></tr>`).join('');
-$('phones').querySelectorAll('input').forEach(i=>i.onchange=()=>{i.checked?selected.add(i.dataset.node):selected.delete(i.dataset.node);refresh();});
-
-const ready=selected.size>=1&&selected.size<=4&&[...selected].every(id=>s.nodes.some(n=>n.node_id===id&&n.connected&&n.synchronized&&['ready','stopped'].includes(n.state)));
-$('start').disabled=busy||!!active||!ready;$('stop').disabled=busy||!active||active.stopping;$('preview').disabled=!!active;$('confidence').disabled=!!active;
-$('phase').textContent=active?(active.stopping?'Stopping / downloading verified archives':'Capturing '+active.node_ids.length+' phone(s)'):(ready?'Ready':'Select one to four ready phones');
-const last=[...s.sessions].reverse().find(x=>x.finished);const problem=active||last;const errors=s.nodes.filter(n=>n.error).map(n=>n.name+': '+n.error);if(problem&&Object.keys(problem.failures).length)errors.unshift('INCOMPLETE CAPTURE '+problem.session_id+': '+Object.entries(problem.failures).map(([id,error])=>id+' — '+error).join('; '));if(problem)Object.entries(problem.transfer_errors).forEach(([id,error])=>errors.push('Download '+id+': '+error));if(commandError)errors.unshift(commandError);$('error').textContent=errors.join('\n');
-$('retries').innerHTML=problem?Object.keys(problem.transfer_errors).map(id=>`<button data-retry="${escape(id)}">Retry download ${escape(id.slice(0,8))}</button>`).join(''):'';$('retries').querySelectorAll('[data-retry]').forEach(button=>button.onclick=()=>command('/recordings/'+problem.session_id+'/'+button.dataset.retry+'/retry'));
-const latest=[...s.sessions].reverse().find(x=>x.finished&&Object.keys(x.files).length);$('downloads').innerHTML=latest?Object.entries(latest.files).map(([id,path])=>`<a href="${escape(path)}" download>Download ${escape(id)} RRD</a> ${latest.phone_deleted.includes(id)?'Phone copy deleted':`<button data-delete="${escape(id)}">Delete phone copy</button>`}`).join(''):'';
-if(latest)$('downloads').insertAdjacentHTML('beforeend',`<a href="/sessions/${latest.session_id}/blueprint.rbl" download>Download viewer layout</a>`);
-$('downloads').querySelectorAll('[data-delete]').forEach(button=>button.onclick=()=>{if(confirm('Delete this phone copy? The verified Mac recording will remain.'))command('/recordings/'+latest.session_id+'/'+button.dataset.delete+'/delete-phone');});
-const source=viewerSource(active,latest,location.origin);if(source)showViewer(source.key,source.urls);
-}catch(e){$('error').textContent=e.message;$('start').disabled=true;}}
-setInterval(refresh,1000);refresh();
-</script></body></html>'''
+UiUpdates: TypeAlias = dict[gr.components.Component, gr.components.Component | Json]
 
 
-def build_ui(control: CaptureControl, *, viewer_port: int = 9091, grpc_port: int = 9876) -> FastAPI:
-    """Serve controls and proxy local viewer resources through one browser origin."""
+def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
+    """Mount one official viewer; update its sources without replacing its canvas."""
     app: FastAPI = create_app(control.recording_dir, control=control)
 
-    @app.get("/", response_class=HTMLResponse)
-    async def index() -> str:
-        return PAGE
-
-    async def forward(request: Request, port: int, path: str) -> StreamingResponse:
+    @app.api_route("/rerun.sdk_comms.v1alpha1.MessageProxyService/{method}", methods=["POST", "OPTIONS"])
+    async def proxy(request: Request, method: str) -> StreamingResponse:
         client: httpx.AsyncClient = httpx.AsyncClient(timeout=None)
-        upstream: httpx.Request = client.build_request(request.method, f"http://127.0.0.1:{port}/{path}", params=request.url.query, headers={key: value for key, value in request.headers.items() if key.lower() not in {"host", "connection", "content-length"}}, content=request.stream())
+        upstream: httpx.Request = client.build_request(request.method, f"http://127.0.0.1:{grpc_port}/rerun.sdk_comms.v1alpha1.MessageProxyService/{method}", headers={key: value for key, value in request.headers.items() if key.lower() not in {"host", "connection", "content-length"}}, content=request.stream())
         try:
             response: httpx.Response = await client.send(upstream, stream=True)
         except BaseException:
@@ -82,15 +45,138 @@ def build_ui(control: CaptureControl, *, viewer_port: int = 9091, grpc_port: int
 
         return StreamingResponse(response.aiter_raw(), status_code=response.status_code, headers={key: value for key, value in response.headers.items() if key.lower() not in {"transfer-encoding", "connection"}}, background=BackgroundTask(close))
 
-    @app.api_route("/viewer/{path:path}", methods=["GET"])
-    async def viewer(request: Request, path: str) -> StreamingResponse:
-        return await forward(request, viewer_port, path)
+    with gr.Blocks(title="iPhone Rerun", fill_width=True) as demo:
+        gr.Markdown("# iPhone Rerun\nOne local RRD per phone. Optional live preview; phone copies remain after download.")
+        status: gr.Markdown = gr.Markdown("Waiting for phones")
+        phones: gr.CheckboxGroup = gr.CheckboxGroup(label="Phones (select one to four)", choices=[])
+        with gr.Row():
+            preview: gr.Checkbox = gr.Checkbox(value=True, label="Live preview")
+            confidence: gr.Checkbox = gr.Checkbox(value=False, label="Include confidence")
+            start: gr.Button = gr.Button("Start capture", variant="primary", interactive=False)
+            stop: gr.Button = gr.Button("Stop capture", interactive=False)
+        gr.Markdown("Bandwidth, drops, file growth, clock uncertainty, and errors are retained in **Recording statistics**.")
+        downloads: gr.Markdown = gr.Markdown()
+        with gr.Row():
+            retry_target: gr.Dropdown = gr.Dropdown(label="Failed download", choices=[], visible=False)
+            retry: gr.Button = gr.Button("Retry download", visible=False)
+        with gr.Accordion("Delete a verified phone copy", open=False):
+            delete_target: gr.Dropdown = gr.Dropdown(label="Phone copy", choices=[])
+            delete_confirm: gr.Checkbox = gr.Checkbox(label="Confirm deletion from phone; keep the verified Mac file", value=False)
+            delete: gr.Button = gr.Button("Delete phone copy")
+        viewer: Rerun = Rerun(height="700px", streaming=True, elem_id="capture-viewer", show_label=False)
+        origin: gr.Textbox = gr.Textbox(value="", visible=False)
+        command_result: gr.Textbox = gr.Textbox(visible=False)
+        source_key: gr.State = gr.State("")
+        proxy_attached: gr.State = gr.State(False)
+        initialized: gr.State = gr.State(False)
+        timer: gr.Timer = gr.Timer(1.0)
 
-    @app.api_route("/rerun.sdk_comms.v1alpha1.MessageProxyService/{method}", methods=["POST", "OPTIONS"])
-    async def proxy(request: Request, method: str) -> StreamingResponse:
-        return await forward(request, grpc_port, f"rerun.sdk_comms.v1alpha1.MessageProxyService/{method}")
+        async def refresh_capture(selection: list[str], current_key: str, attached: bool, has_selection: bool, browser_origin: str | None) -> UiUpdates:
+            """Refresh controls while sending viewer values only on source transitions."""
+            active: Session | None = control.active
+            if active is not None:
+                selection = active.node_ids
+                has_selection = True
+            elif not has_selection and control.phones:
+                selection = list(control.phones)[:4]
+                has_selection = True
+            choices: list[tuple[str, str]] = []
+            ready_nodes: set[str] = set()
+            rows: list[str] = ["| Phone | State | Clock |", "|---|---|---|"]
+            for node in control.phones.values():
+                synchronized: bool = node.probe_count >= 8 and node.sync is not None and node.sync.uncertainty_ns <= 10_000_000 and time.monotonic() - node.sync_updated <= 45
+                state: str = "Offline" if node.socket is None else (node.state if synchronized else "Synchronizing")
+                label: str = f"{node.name} · {node.node_id[:8]}"
+                choices.append((label, node.node_id))
+                clock: str = "—" if node.sync is None else f"±{node.sync.uncertainty_ns / 1_000_000:.2f} ms · {time.monotonic() - node.sync_updated:.0f}s"
+                rows.append(f"| {html.escape(label)} | {html.escape(state)} | {clock} |")
+                if synchronized and node.socket is not None and node.state in ("ready", "stopped"):
+                    ready_nodes.add(node.node_id)
+            ready: bool = 1 <= len(selection) <= 4 and set(selection) <= ready_nodes
+            phase: str = "Stopping / downloading verified archives" if active is not None and active.stopping else (f"Capturing {len(active.node_ids)} phone(s)" if active is not None else ("Ready" if ready else "Select ready phones"))
+            finished: list[Session] = [s for s in reversed(list(control.sessions.values())) if s.stopping and all(n in s.files or n in s.failures for n in s.node_ids)]
+            latest: Session | None = next((s for s in finished if s.files), None)
+            problem: Session | None = active or (finished[0] if finished else None)
+            errors: list[str] = [f"{html.escape(n.name)}: {html.escape(n.error)}" for n in control.phones.values() if n.error]
+            if problem is not None:
+                errors.extend(f"**Incomplete capture — {html.escape(node)}:** {html.escape(error)}" for node, error in problem.failures.items())
+                errors.extend(f"**Download {html.escape(node)}:** {html.escape(error)}" for node, error in problem.transfer_errors.items())
+            retry_choices: list[tuple[str, str]] = [] if problem is None else [(node[:8], f"{problem.session_id}/{node}") for node in problem.transfer_errors]
+            delete_choices: list[tuple[str, str]] = [] if latest is None else [(node[:8], f"{latest.session_id}/{node}") for node in latest.files if node not in latest.phone_deleted]
+            links: str = ""
+            if latest is not None:
+                links = " · ".join([f"[Download {node[:8]} RRD](/sessions/{latest.session_id}/files/{node}.rrd)" for node in latest.files] + [f"[Download viewer layout](/sessions/{latest.session_id}/blueprint.rbl)"])
+            updates: UiUpdates = {
+                status: f"**{phase}**\n\n" + "\n".join(rows) + ("\n\n" + "\n\n".join(errors) if errors else ""),
+                phones: gr.CheckboxGroup(choices=choices, value=selection, interactive=active is None),
+                preview: gr.Checkbox(value=active.preview_enabled, interactive=False) if active is not None else gr.Checkbox(interactive=True),
+                confidence: gr.Checkbox(value=active.confidence_enabled, interactive=False) if active is not None else gr.Checkbox(interactive=True),
+                start: gr.Button(interactive=active is None and ready), stop: gr.Button(interactive=active is not None and not active.stopping),
+                downloads: links, initialized: has_selection,
+                retry_target: gr.Dropdown(choices=retry_choices, visible=bool(retry_choices)),
+                retry: gr.Button(visible=bool(retry_choices)),
+                delete_target: gr.Dropdown(choices=delete_choices),
+                viewer: gr.skip(), source_key: current_key, proxy_attached: attached,
+            }
+            if browser_origin:
+                key: str = ""
+                urls: list[str] = []
+                if active is not None and not active.stopping and active.preview_enabled:
+                    key = "live:" + active.session_id
+                    urls = [f"{browser_origin}/sessions/{active.session_id}/live-layout.rrd"]
+                    if not attached:
+                        urls.append(f"rerun+{browser_origin}/proxy")
+                        attached = True
+                elif active is None and latest is not None:
+                    key = "archive:" + latest.session_id
+                    urls = [f"{browser_origin}/sessions/{latest.session_id}/layout.rrd", *[f"{browser_origin}/sessions/{latest.session_id}/files/{node}.rrd" for node in latest.files]]
+                if key and key != current_key:
+                    updates.update({viewer: urls, source_key: key, proxy_attached: attached})
+            return updates
 
-    return app
+        async def start_capture(selection: list[str], send_preview: bool, send_confidence: bool) -> str:
+            try:
+                result = await control.start({"node_ids": selection, "preview_enabled": send_preview, "confidence_enabled": send_confidence})
+            except HTTPException as error:
+                raise gr.Error(str(error.detail)) from error
+            return str(result["session_id"])
+
+        async def stop_capture() -> str:
+            try:
+                result = await control.stop()
+            except HTTPException as error:
+                raise gr.Error(str(error.detail)) from error
+            return str(result["session_id"])
+
+        async def retry_download(target: str | None) -> str:
+            if not target:
+                raise gr.Error("Select a failed download")
+            session_id, node_id = target.split("/", 1)
+            try:
+                await control.retry_download(session_id, node_id)
+            except HTTPException as error:
+                raise gr.Error(str(error.detail)) from error
+            return "Retry requested"
+
+        async def delete_phone_copy(target: str | None, confirmed: bool) -> str:
+            if not target or not confirmed:
+                raise gr.Error("Select a phone copy and confirm its deletion")
+            session_id, node_id = target.split("/", 1)
+            try:
+                await control.delete_phone_copy(session_id, node_id)
+            except HTTPException as error:
+                raise gr.Error(str(error.detail)) from error
+            return "Deletion requested"
+
+        inputs: list[gr.components.Component] = [phones, source_key, proxy_attached, initialized, origin]
+        outputs: list[gr.components.Component] = [status, phones, preview, confidence, start, stop, downloads, initialized, retry_target, retry, delete_target, viewer, source_key, proxy_attached]
+        demo.load(fn=None, js="() => window.location.origin", outputs=[origin]).then(refresh_capture, inputs=inputs, outputs=outputs, api_name="refresh_capture")
+        timer.tick(refresh_capture, inputs=inputs, outputs=outputs, api_name=False, show_progress="hidden")
+        start.click(start_capture, inputs=[phones, preview, confidence], outputs=[command_result], api_name="start_capture").then(refresh_capture, inputs=inputs, outputs=outputs, api_name=False)
+        stop.click(stop_capture, outputs=[command_result], api_name="stop_capture").then(refresh_capture, inputs=inputs, outputs=outputs, api_name=False)
+        retry.click(retry_download, inputs=[retry_target], outputs=[command_result], api_name="retry_download")
+        delete.click(delete_phone_copy, inputs=[delete_target, delete_confirm], outputs=[command_result], api_name="delete_phone_copy")
+    return gr.mount_gradio_app(app, demo, path="/", show_error=True)
 
 
 class PreviewProxy:
@@ -158,8 +244,7 @@ async def run() -> None:
     try:
         host: str = await asyncio.to_thread(advertiser.register)
         await proxy.restart()
-        control: CaptureControl = CaptureControl(Path("recordings"), f"rerun+http://{host}:9876/proxy", prepare_preview=proxy.restart)
-        rr.serve_web_viewer(web_port=9091, open_browser=False)
+        control: CaptureControl = CaptureControl(Path("recordings"), f"rerun+http://{host}:9876/proxy")
         servers = [
             CoordinatedServer(uvicorn.Config(create_app(control.recording_dir, control=control, control_only=True), host="0.0.0.0", port=50051, log_level="warning", timeout_graceful_shutdown=5)),
             CoordinatedServer(uvicorn.Config(build_ui(control), host="127.0.0.1", port=7860, log_level="warning", timeout_graceful_shutdown=5)),

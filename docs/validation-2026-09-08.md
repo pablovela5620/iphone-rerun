@@ -21,3 +21,16 @@ Final installed-app smoke session `47a73c593f464fb4af99441b3720c41f` passed afte
 ## Limits
 
 Only two physical phones were available; four-phone behavior is covered by the coordinator design and tests, not a four-device field test. Live following can show different arrival latency per phone; archive playback uses the common timeline. Spatial calibration between phones remains outside this migration. Preview byte statistics measure transport submissions, not Wi-Fi airtime or acknowledged delivery.
+
+
+## Persistent official Gradio viewer
+
+Restored `gradio-rerun==0.37.1` and removed the separate viewer asset server and iframe UI. Gradio is pinned to 6.20.0: an isolated official-component probe repeatedly remounted on 6.26.0, while the same probe on 6.20.0 retained one canvas. The Rerun SDK remains 0.37.1.
+
+The final Python suite passed: 60 passed, 1 optional mDNS soak skipped. Five native integration tests passed, and the opt-in official-proxy test verified separate preview and canonical recording IDs. Preview streams use the session ID with a `-preview` suffix; canonical files retain the session ID. This prevents preview samples from being merged into canonical playback by the component's additive source loading.
+
+Chrome/Playwright validation covered three physical two-phone captures. The official component emitted one mount and one ready event throughout, retained the same canvas, and had zero canvas removals or browser console errors. One proxy ReadMessages connection served the first two capture cycles. Both phones' archives downloaded and verified. Pixels showed both RGB/depth views, shared world, IMU, and saved recording statistics. The third capture visibly advanced the TV clock automatically during live preview, without playback intervention.
+
+The second cycle initially displayed stale frames before switching correctly. The third cycle did not reproduce this delay; its cause remains unproven. No speculative activation workaround was added. Viewer notifications contained only the native-viewer performance recommendation, not decoding errors.
+
+Local evidence: `/tmp/fleet-artifacts/iphone-rerun/gradio-persistent-two-cycles.webm` (68 seconds), `gradio-final-canonical.png`, `gradio-cycle2-statistics.png`, and `/tmp/rrd-gradio-two-cycles-proof.json`. Both phones were left idle, preview on and confidence off, with phone copies retained.

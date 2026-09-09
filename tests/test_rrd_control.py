@@ -325,26 +325,6 @@ def test_periodic_clock_refresh_collects_eight_fresh_probes(tmp_path: Path) -> N
             assert node["sync_age_seconds"] < 0.2
 
 
-def test_viewer_redirect_preserves_all_recording_urls(tmp_path: Path) -> None:
-    """The SDK index redirect must not collapse repeated url query parameters."""
-    from urllib.parse import parse_qs, urlparse
-    from iphone_rerun.rrd_app import build_ui
-
-    upstream: FastAPI = FastAPI()
-
-    @upstream.get("/")
-    async def index(request: Request) -> RedirectResponse:
-        return RedirectResponse("index.html?" + request.url.query)
-
-    with live_service(tmp_path, application=upstream) as upstream_url:
-        port: int = int(upstream_url.rsplit(":", 1)[1])
-        app: FastAPI = build_ui(CaptureControl(tmp_path), viewer_port=port)
-        with live_service(tmp_path, application=app) as url, httpx.Client(base_url=url) as client:
-            response: httpx.Response = client.get("/viewer/", params=[("url", "layout.rrd"), ("url", "phone1.rrd"), ("url", "phone2.rrd")])
-            assert response.status_code == 307
-            assert parse_qs(urlparse(response.headers["location"]).query)["url"] == ["layout.rrd", "phone1.rrd", "phone2.rrd"]
-
-
 def test_stop_during_start_preparation_is_sent_after_start(tmp_path: Path) -> None:
     """Stop during proxy preparation cannot leave a phone recording."""
     import asyncio
@@ -488,43 +468,81 @@ def test_transfer_failure_is_visible_and_retry_preserves_archive(tmp_path: Path)
         assert client.get(state["sessions"][-1]["files"]["phone"]).content == archive
 
 
-@pytest.mark.parametrize("origin", ["http://localhost:7860", "https://capture.example.test"])
-@pytest.mark.parametrize("mode", ["live", "stopping", "archive", "preview_off", "idle"])
-def test_viewer_sources_follow_capture_state(tmp_path: Path, origin: str, mode: str) -> None:
-    """Execute the served GUI script and inspect its generated viewer sources."""
-    import json
-    import shutil
-    import subprocess
+def test_gradio_ui_mounts_one_official_rerun_component(tmp_path: Path) -> None:
+    """The public Gradio config exposes one stable Rerun output and capture controls."""
     from iphone_rerun.rrd_app import build_ui
+    with live_service(tmp_path, application=build_ui(CaptureControl(tmp_path))) as url, httpx.Client(base_url=url) as client:
+        response: httpx.Response = client.get('/config')
+        assert response.status_code == 200
+        config: dict = response.json()
+        viewers: list[dict] = [c for c in config['components'] if c['type'] == 'rerun']
+        assert len(viewers) == 1
+        assert viewers[0]['props']['elem_id'] == 'capture-viewer'
+        assert {'start_capture', 'stop_capture', 'refresh_capture'} <= {d['api_name'] for d in config['dependencies']}
 
-    node: str | None = shutil.which("node")
-    if node is None:
-        pytest.skip("Node is required to execute the browser JavaScript regression")
-    with live_service(tmp_path, application=build_ui(CaptureControl(tmp_path))) as url:
-        html: str = httpx.get(url).text
-    script: str = html.split("<script>", 1)[1].split("</script>", 1)[0]
-    session: dict = {"session_id": "capture", "node_ids": ["phone"], "preview_enabled": True, "confidence_enabled": False, "stopping": False, "finished": False, "files": {}, "failures": {}, "transfer_errors": {}}
-    session["phone_deleted"] = []
-    if mode == "stopping":
-        session["stopping"] = True
-    elif mode == "preview_off":
-        session["preview_enabled"] = False
-    elif mode == "archive":
-        session.update(finished=True, stopping=True, files={"phone": "/files/phone.rrd", "second": "/files/second.rrd"})
-    phone: dict = {"node_id": "phone", "name": "Phone", "connected": True, "state": "recording", "synchronized": True, "sync_uncertainty_ms": 1, "sync_age_seconds": 0, "error": ""}
-    health: dict = {"nodes": [phone], "sessions": [] if mode == "idle" else [session], "active_session_id": "capture" if mode in ("live", "stopping", "preview_off") else None}
-    harness: str = r'''
-const vm=require('node:vm');const fs=require('node:fs');
-const input=JSON.parse(fs.readFileSync(0,'utf8'));const elements=new Map();let navigations=0,source='/viewer/?url='+encodeURIComponent(input.origin+'/previous.rrd');
-const get=id=>{if(!elements.has(id))elements.set(id,{checked:false,querySelectorAll:()=>[],insertAdjacentHTML:()=>{}});return elements.get(id);};
-Object.defineProperty(get('viewer'),'src',{get:()=>source,set:value=>{source=value;navigations++;}});
-const context={document:{getElementById:get},location:new URL(input.origin),URLSearchParams,fetch:async()=>({ok:true,json:async()=>input.health}),setInterval:()=>0};
-Promise.resolve(vm.runInNewContext(input.script+';refresh();',context)).then(()=>console.log(JSON.stringify({urls:new URL(get('viewer').src,input.origin).searchParams.getAll('url'),navigations})));
-'''
-    output: subprocess.CompletedProcess[str] = subprocess.run([node, "-e", harness], input=json.dumps({"script": script, "origin": origin, "health": health}), text=True, capture_output=True, check=True)
-    expected: list[str] = [f"{origin}/previous.rrd"]
-    if mode == "live":
-        expected = [f"{origin}/sessions/capture/live-layout.rrd", f"rerun+{origin}/proxy"]
-    elif mode == "archive":
-        expected = [f"{origin}/sessions/capture/layout.rrd", f"{origin}/files/phone.rrd", f"{origin}/files/second.rrd"]
-    assert json.loads(output.stdout) == {"urls": expected, "navigations": 1 if mode in ("live", "archive") else 0}
+
+def gradio_call(client: httpx.Client, name: str, values: list, browser: str = "browser") -> list:
+    """Call a public Gradio event and wait for its complete SSE result."""
+    import json
+    response: httpx.Response = client.post(f"/gradio_api/call/{name}", json={"data": values, "session_hash": browser})
+    response.raise_for_status()
+    result: str = client.get(f"/gradio_api/call/{name}/{response.json()['event_id']}").text
+    assert "event: complete" in result, result
+    return json.loads(result.split("event: complete\ndata: ", 1)[1].split("\n", 1)[0])
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:7860", "https://capture.example.test"])
+def test_gradio_sources_persist_across_capture_cycles(tmp_path: Path, origin: str) -> None:
+    """One component attaches the proxy once, skips ticks, and opens verified archives."""
+    from iphone_rerun.rrd_app import build_ui
+    archive: bytes = b"RRF2 canonical test recording"
+    digest: str = hashlib.sha256(archive).hexdigest()
+    with live_service(tmp_path, application=build_ui(CaptureControl(tmp_path))) as url, httpx.Client(base_url=url, timeout=20) as client, connect(url.replace('http', 'ws') + '/control') as phone:
+        send(phone, {"type": "hello", "protocol": 1, "node_id": "phone", "state": "ready"})
+        receive(phone, "sync")
+        config: dict = client.get('/config').json()
+        viewer_id: int = next(c['id'] for c in config['components'] if c['type'] == 'rerun')
+        refresh_outputs: list[int] = next(d['outputs'] for d in config['dependencies'] if d['api_name'] == 'refresh_capture')
+        viewer_index: int = refresh_outputs.index(viewer_id)
+        initial: list = gradio_call(client, 'refresh_capture', [[], None, None, None, None])
+        assert initial[viewer_index] == {'__type__': 'update'}
+        gradio_call(client, 'refresh_capture', [[], None, None, None, origin])
+        refresh_values: list = [['phone'], None, None, None, origin]
+        for cycle in range(2):
+            session_id: str = gradio_call(client, 'start_capture', [['phone'], True, False])[0]
+            receive(phone, 'start')
+            live: list = gradio_call(client, 'refresh_capture', refresh_values)
+            expected: list[str] = [f'{origin}/sessions/{session_id}/live-layout.rrd']
+            if cycle == 0:
+                expected.append(f'rerun+{origin}/proxy')
+            assert live[viewer_index] == expected
+            assert gradio_call(client, 'refresh_capture', refresh_values)[viewer_index] == {'__type__': 'update'}
+            gradio_call(client, 'stop_capture', [])
+            receive(phone, 'stop')
+            assert gradio_call(client, 'refresh_capture', refresh_values)[viewer_index] == {'__type__': 'update'}
+            send(phone, {'type': 'finalized', 'session_id': session_id, 'sha256': digest, 'byte_count': len(archive)})
+            upload: dict = receive(phone, 'upload')
+            assert client.post(upload['url'], content=archive, headers={'X-Content-SHA256': digest}).status_code == 200
+            final: list = gradio_call(client, 'refresh_capture', refresh_values)
+            assert final[viewer_index] == [f'{origin}/sessions/{session_id}/layout.rrd', f'{origin}/sessions/{session_id}/files/phone.rrd']
+            assert gradio_call(client, 'refresh_capture', refresh_values)[viewer_index] == {'__type__': 'update'}
+        delete_id: int = next(c['id'] for c in config['components'] if c['props'].get('label') == 'Phone copy')
+        assert 'value' not in final[refresh_outputs.index(delete_id)]
+        failed_id: str = gradio_call(client, 'start_capture', [['phone'], False, False])[0]
+        receive(phone, 'start')
+        assert gradio_call(client, 'refresh_capture', refresh_values)[viewer_index] == {'__type__': 'update'}
+        send(phone, {'type': 'status', 'session_id': failed_id, 'state': 'error', 'error': 'Archive disk failed'})
+        for _ in range(50):
+            if client.get('/health').json()['sessions'][-1]['failures']:
+                break
+            time.sleep(0.01)
+        gradio_call(client, 'stop_capture', [])
+        receive(phone, 'stop')
+        send(phone, {'type': 'status', 'state': 'ready', 'session_id': None, 'error': ''})
+        for _ in range(50):
+            if not client.get('/health').json()['nodes'][0]['error']:
+                break
+            time.sleep(0.01)
+        failed: list = gradio_call(client, 'refresh_capture', refresh_values)
+        assert 'Incomplete capture' in failed[0] and 'Archive disk failed' in failed[0]
+        assert next(c['id'] for c in client.get('/config').json()['components'] if c['type'] == 'rerun') == viewer_id

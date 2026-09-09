@@ -5,6 +5,9 @@ channels = ["conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [pypi-dependencies]
+# Gradio 6.26 repeatedly remounts this official component; 6.20 passes canvas-identity tests.
+gradio = "==6.20.0"
+gradio-rerun = "==0.37.1"
 iphone_rerun = { path = ".", editable = true }
 
 # Values shared by tasks and scripts. The dev-phone UDID is discovered at

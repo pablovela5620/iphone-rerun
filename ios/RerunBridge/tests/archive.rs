@@ -230,7 +230,7 @@ fn samples_round_trip_through_official_proxy() {
                         .unwrap()
                         .to_application((&mut cache, None))
                         .unwrap();
-                    if let re_sdk::log::LogMsg::ArrowMsg(_, arrow) = message {
+                    if let re_sdk::log::LogMsg::ArrowMsg(store_id, arrow) = message {
                         if arrow
                             .batch
                             .schema()
@@ -238,6 +238,10 @@ fn samples_round_trip_through_official_proxy() {
                             .iter()
                             .any(|field| field.name().contains("Scalars"))
                         {
+                            assert_eq!(
+                                store_id.recording_id().to_string(),
+                                "official-proxy-test-preview"
+                            );
                             rows += arrow.batch.num_rows();
                         }
                     }
@@ -251,6 +255,15 @@ fn samples_round_trip_through_official_proxy() {
         assert_eq!(ir_close(handle, error.as_mut_ptr(), error.len()), 0);
     }
     assert_eq!(scalar_rows(&path), 10);
+    let input = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+    let mut archive_batches = 0;
+    for message in re_log_encoding::rrd::DecoderApp::decode_eager(input).unwrap() {
+        if let re_sdk::log::LogMsg::ArrowMsg(store_id, _) = message.unwrap() {
+            assert_eq!(store_id.recording_id().to_string(), "official-proxy-test");
+            archive_batches += 1;
+        }
+    }
+    assert!(archive_batches > 0);
 }
 
 #[test]

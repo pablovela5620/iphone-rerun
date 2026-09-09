@@ -8,7 +8,7 @@ The Swift capture sources remain native. A small C ABI exposes the Rust SDK to S
 
 ## Archive and preview
 
-Rerun's stock multi-sink dispatch can wait on the network sink. That does not meet the requirement that preview failure must not block the archive. The bridge therefore owns an archive recording stream and a separate bounded, cancellable preview stream. Both use the same recording ID, entity paths, and mapped timestamps. The preview transport uses Rerun's own protocol; the former application sensor gRPC services and schemas are removed.
+Rerun's stock multi-sink dispatch can wait on the network sink. That does not meet the requirement that preview failure must not block the archive. The bridge therefore owns an archive recording stream and a separate bounded, cancellable preview stream. Both use the same entity paths and mapped timestamps. Canonical files use the capture ID; all preview streams use that ID with a `-preview` suffix. The official Gradio component opens sources additively, so distinct IDs prevent preview samples from merging into canonical playback. The preview transport uses Rerun's own protocol; the former application sensor gRPC services and schemas are removed.
 
 Preview is enabled by default and fixed for the duration of a capture. A full queue can drop preview data and wait for a new video keyframe. Local capture continues. This protects the archive from network failure, not from disk failure, process termination, or capture-source failure. An SDK flush is not a claim of power-loss durability.
 
@@ -25,3 +25,7 @@ A shared blueprint sidecar opens with live preview and downloaded files in one v
 ## Validation
 
 Release acceptance requires physical-device capture, verified file downloads, decoded RRD contents, Chrome/Playwright viewer pixel evidence, and a visible TV timing probe. Network isolation is also tested through the bridge's public ABI against unavailable and stalled receivers. A successful process exit alone is not viewer validation.
+
+## Viewer lifecycle
+
+Use the official `gradio-rerun==0.37.1` component in Gradio. Keep it mounted across capture transitions; update its sources rather than navigating an iframe. The live proxy stays connected across captures and uses a 512 MiB memory limit; distinct session IDs separate recordings without restarting the connection. Retain the portable blueprint and its HTTP-loadable RRD wrapper. Preview and archive remain distinct recordings in the same viewer.

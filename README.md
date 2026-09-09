@@ -20,7 +20,7 @@ flowchart LR
 
 Sensor samples are logged on the phone. The Mac does not decode and re-log them. Video stays H.264; depth is encoded once on the phone as a 16-bit PNG. Confidence is off by default. The depth display has an explicit 0–5 m range.
 
-Each phone uses its node ID in entity paths and the capture's shared recording ID. Original device timestamps remain on the `source` timeline; mapped timestamps use `video`. Clock synchronization aligns timestamps; it does not provide hardware-triggered exposure or calibrated spatial alignment between phones.
+Each phone uses its node ID in entity paths. Canonical files share the capture's recording ID; live previews share that ID with a `-preview` suffix, so preview rows cannot merge into archive playback. Original device timestamps remain on the `source` timeline; mapped timestamps use `video`. Clock synchronization aligns timestamps; it does not provide hardware-triggered exposure or calibrated spatial alignment between phones.
 
 ## Capture
 
@@ -32,7 +32,7 @@ Each phone uses its node ID in entity paths and the capture's shared recording I
 
 Preview is on by default. If the network fails, phones keep recording locally. A disconnected phone receives a pending Stop when it reconnects. A failed phone marks the session incomplete; healthy phones can still finish. If a transfer fails, the GUI retains its error and offers **Retry download**; the phone keeps the finalized file. Phone recordings remain after download. The explicit delete action requires a verified Mac copy and waits for acknowledgement from the phone.
 
-The viewer blueprint preserves the shared world, per-phone camera/depth views, and IMU plots. A **Recording statistics** tab shows bandwidth, dropped preview frames, file growth, clock uncertainty, and errors. These statistics are recorded on each phone even without a network connection. File-transfer progress is coordinator state because transfer happens after the phone file closes.
+Gradio is pinned to 6.20.0: a minimal browser test with 6.26.0 repeatedly remounted the official component. The official `gradio-rerun==0.37.1` component stays mounted while new preview and archive sources are opened. The viewer blueprint preserves the shared world, per-phone camera/depth views, and IMU plots. A **Recording statistics** tab shows bandwidth, dropped preview frames, file growth, clock uncertainty, and errors. These statistics are recorded on each phone even without a network connection. File-transfer progress is coordinator state because transfer happens after the phone file closes.
 
 The same `.rbl` blueprint opens with live preview and downloaded RRDs. Download it with the RRD files to retain the layout when opening them elsewhere. It does not change the phone file hashes.
 

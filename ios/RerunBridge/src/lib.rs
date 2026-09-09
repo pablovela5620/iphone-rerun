@@ -104,7 +104,7 @@ pub unsafe extern "C" fn ir_open(
         } else {
             Some(preview::Preview::new(
                 unsafe { string(application) }?,
-                unsafe { string(recording) }?,
+                &format!("{}-preview", unsafe { string(recording) }?),
                 unsafe { string(preview) }?,
             )?)
         };

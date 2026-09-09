@@ -89,7 +89,7 @@ def save_layout(directory: Path, session_id: str, cameras: Mapping[str, str], co
     temporary.with_suffix(".rrd").replace(directory / "layout.rrd")
 
     live_layout: rrb.Blueprint = make_blueprint(cameras, confidence, live=True)
-    with rr.RecordingStream("iphone-rerun", recording_id=session_id) as recording:
+    with rr.RecordingStream("iphone-rerun", recording_id=session_id + "-preview") as recording:
         recording.save(temporary.with_suffix(".rrd"))
         recording.send_blueprint(live_layout)
     temporary.with_suffix(".rrd").replace(directory / "live-layout.rrd")

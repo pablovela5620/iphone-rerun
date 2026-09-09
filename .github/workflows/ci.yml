@@ -11,13 +11,12 @@ concurrency:
 
 # Build logic lives in pixi tasks (pixi.toml), not here: every job is
 # checkout + setup-pixi + `pixi run <task>`, so the same commands run
-# identically on a laptop and in CI. `check` covers coordinator/synthetic
-# tests plus the Python codegen drift check. mDNS advertising is
+# identically on a laptop and in CI. `check` covers the coordinator network and RRD analysis tests. mDNS advertising is
 # exercised separately (env-gated soak); tests never advertise.
 #
 # No hosted macOS job: macOS minutes bill at 10x and consumed the entire
 # monthly Actions allowance (removed 2026-07-18). The Swift suite and the
-# full two-language codegen drift check (`pixi run check-macos`) run
+# Rust bridge tests (`pixi run check-macos`) run
 # locally on the development Mac as a required release-gate step per PR.
 jobs:
   python-linux-x86_64:

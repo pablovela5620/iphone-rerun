@@ -23,3 +23,8 @@ spike/.build/
 
 # coordinator transfer storage (runtime data, default transfer root)
 coordinator-recordings/
+
+# Native Rerun build output and captured recordings
+ios/RerunBridge/target/
+ios/StreamCore/.swiftpm/
+recordings/

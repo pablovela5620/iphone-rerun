@@ -1,5 +1,5 @@
 [project]
-dependencies = ["gradio>=6,<7", "gradio-rerun>=0.34.1,<0.35"]
+dependencies = []
 name = "iphone-rerun"
 requires-python = ">= 3.11"
 version = "0.1.0"

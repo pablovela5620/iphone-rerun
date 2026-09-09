@@ -1,7 +1,6 @@
 import AVFoundation
 import Foundation
 import Observation
-import SensorProto
 import StreamCore
 import UIKit
 
@@ -80,7 +79,7 @@ final class PreviewChannel {
 }
 
 /// Wires Bonjour discovery to one generation-guarded capture source and the
-/// gRPC runtime. The picker is diagnostic; launch configuration can select
+/// capture runtime. The picker is diagnostic; launch configuration can select
 /// the mode without interacting with the phone.
 @Observable
 @MainActor
@@ -238,12 +237,8 @@ final class StreamModel {
         configureCaptureCallbacks(source: source, runtime: runtime, generation: generation)
         let initialApplied = await runtime.appliedConfigurationSnapshot()
         await applyDepthConfiguration(initialApplied, to: source)
-        runtime.updateHealth(
-            thermalState: Self.currentThermalState(),
-            batteryLevel: UIDevice.current.batteryLevel
-        )
         appLog.info(
-            "model: starting gRPC runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(source.videoStreamIDs.joined(separator: ","))"
+            "model: starting capture runtime at \(host):\(port), device=\(deviceID), mode=\(selectedMode.rawValue), video=\(source.videoStreamIDs.joined(separator: ","))"
         )
         await runtime.start()
         guard generation == transitionGeneration else {
@@ -290,7 +285,7 @@ final class StreamModel {
             )
         }
         imuSource.onAttitude = { [weak runtime] timestampNs, quaternion in
-            var attitude = IphoneRerun_V1_DeviceAttitude()
+            var attitude = DeviceAttitude()
             attitude.quaternionX = quaternion.x
             attitude.quaternionY = quaternion.y
             attitude.quaternionZ = quaternion.z
@@ -355,7 +350,7 @@ final class StreamModel {
     }
 
     private func applyDepthConfiguration(
-        _ applied: IphoneRerun_V1_AppliedConfiguration,
+        _ applied: AppliedConfiguration,
         to source: any CaptureSource
     ) async {
         let enabled = applied.streamEnabled(source.depthStreamID)
@@ -417,10 +412,6 @@ final class StreamModel {
     }
 
     private func apply(_ snapshot: NodeRuntimeSnapshot) {
-        runtime?.updateHealth(
-            thermalState: Self.currentThermalState(),
-            batteryLevel: UIDevice.current.batteryLevel
-        )
         if case .reconnecting = snapshot.state, previousState != snapshot.state {
             reconnectCount += 1
         }
@@ -461,13 +452,4 @@ final class StreamModel {
         }
     }
 
-    private static func currentThermalState() -> NodeThermalState {
-        switch ProcessInfo.processInfo.thermalState {
-        case .nominal: .nominal
-        case .fair: .fair
-        case .serious: .serious
-        case .critical: .critical
-        @unknown default: .serious
-        }
-    }
 }

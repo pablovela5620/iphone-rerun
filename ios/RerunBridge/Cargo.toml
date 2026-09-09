@@ -1,0 +1,28 @@
+[package]
+name = "iphone-rerun-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[lib]
+name = "iphone_rerun_bridge"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+re_sdk = { version = "=0.37.1", default-features = false }
+re_sdk_types = { version = "=0.37.1", default-features = false }
+
+re_log_encoding = { version = "=0.37.1", default-features = false, features = ["encoder"] }
+re_protos = { version = "=0.37.1", default-features = false }
+tokio = { version = "1.53", features = ["rt", "sync", "time", "net", "macros"] }
+tonic = { version = "0.14.6", default-features = false, features = ["transport", "tls-native-roots"] }
+async-stream = "0.3.6"
+prost = "0.14"
+
+[dev-dependencies]
+re_log_encoding = { version = "=0.37.1", default-features = false, features = ["decoder"] }
+tempfile = "3"
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"

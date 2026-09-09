@@ -30,6 +30,14 @@ PAGE: str = r'''<!doctype html><html><head><meta name="viewport" content="width=
 const $=id=>document.getElementById(id); const selected=new Set(); let initialized=false,viewerKey='',busy=false,commandError='';
 const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function showViewer(key,urls){if(viewerKey===key)return;viewerKey=key;const q=new URLSearchParams({persist:'false'});urls.forEach(u=>q.append('url',u));$('viewer').src='/viewer/?'+q;}
+function viewerSource(active,latest,origin){
+if(active){
+if(active.stopping||!active.preview_enabled)return null;
+return {key:'live:'+active.session_id,urls:[origin+'/sessions/'+active.session_id+'/live-layout.rrd','rerun+'+origin+'/proxy']};
+}
+if(!latest)return null;
+return {key:'archive:'+latest.session_id,urls:[origin+'/sessions/'+latest.session_id+'/layout.rrd',...Object.values(latest.files).map(path=>origin+path)]};
+}
 async function command(path,body){busy=true;try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});if(!r.ok)throw new Error((await r.json()).detail);commandError='';$('error').textContent='';}catch(e){commandError=e.message;$('error').textContent=e.message;}finally{busy=false;await refresh();}}
 $('start').onclick=()=>command('/sessions/start',{node_ids:[...selected],preview_enabled:$('preview').checked,confidence_enabled:$('confidence').checked});$('stop').onclick=()=>command('/sessions/stop');
 async function refresh(){try{const r=await fetch('/health');if(!r.ok)throw new Error('Coordinator unavailable');const s=await r.json();const active=s.sessions.find(x=>x.session_id===s.active_session_id);
@@ -45,7 +53,7 @@ $('retries').innerHTML=problem?Object.keys(problem.transfer_errors).map(id=>`<bu
 const latest=[...s.sessions].reverse().find(x=>x.finished&&Object.keys(x.files).length);$('downloads').innerHTML=latest?Object.entries(latest.files).map(([id,path])=>`<a href="${escape(path)}" download>Download ${escape(id)} RRD</a> ${latest.phone_deleted.includes(id)?'Phone copy deleted':`<button data-delete="${escape(id)}">Delete phone copy</button>`}`).join(''):'';
 if(latest)$('downloads').insertAdjacentHTML('beforeend',`<a href="/sessions/${latest.session_id}/blueprint.rbl" download>Download viewer layout</a>`);
 $('downloads').querySelectorAll('[data-delete]').forEach(button=>button.onclick=()=>{if(confirm('Delete this phone copy? The verified Mac recording will remain.'))command('/recordings/'+latest.session_id+'/'+button.dataset.delete+'/delete-phone');});
-if(active&&!active.stopping&&$('preview').checked)showViewer('live:'+active.session_id,[location.origin+'/sessions/'+active.session_id+'/live-layout.rrd','rerun+http://'+location.host+'/proxy']);else if(!active&&latest)showViewer('archive:'+latest.session_id,[location.origin+'/sessions/'+latest.session_id+'/layout.rrd',...Object.values(latest.files).map(path=>location.origin+path)]);
+const source=viewerSource(active,latest,location.origin);if(source)showViewer(source.key,source.urls);
 }catch(e){$('error').textContent=e.message;$('start').disabled=true;}}
 setInterval(refresh,1000);refresh();
 </script></body></html>'''

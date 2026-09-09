@@ -486,3 +486,45 @@ def test_transfer_failure_is_visible_and_retry_preserves_archive(tmp_path: Path)
         assert state["sessions"][-1]["complete"]
         assert not state["sessions"][-1]["transfer_errors"]
         assert client.get(state["sessions"][-1]["files"]["phone"]).content == archive
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:7860", "https://capture.example.test"])
+@pytest.mark.parametrize("mode", ["live", "stopping", "archive", "preview_off", "idle"])
+def test_viewer_sources_follow_capture_state(tmp_path: Path, origin: str, mode: str) -> None:
+    """Execute the served GUI script and inspect its generated viewer sources."""
+    import json
+    import shutil
+    import subprocess
+    from iphone_rerun.rrd_app import build_ui
+
+    node: str | None = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to execute the browser JavaScript regression")
+    with live_service(tmp_path, application=build_ui(CaptureControl(tmp_path))) as url:
+        html: str = httpx.get(url).text
+    script: str = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    session: dict = {"session_id": "capture", "node_ids": ["phone"], "preview_enabled": True, "confidence_enabled": False, "stopping": False, "finished": False, "files": {}, "failures": {}, "transfer_errors": {}}
+    session["phone_deleted"] = []
+    if mode == "stopping":
+        session["stopping"] = True
+    elif mode == "preview_off":
+        session["preview_enabled"] = False
+    elif mode == "archive":
+        session.update(finished=True, stopping=True, files={"phone": "/files/phone.rrd", "second": "/files/second.rrd"})
+    phone: dict = {"node_id": "phone", "name": "Phone", "connected": True, "state": "recording", "synchronized": True, "sync_uncertainty_ms": 1, "sync_age_seconds": 0, "error": ""}
+    health: dict = {"nodes": [phone], "sessions": [] if mode == "idle" else [session], "active_session_id": "capture" if mode in ("live", "stopping", "preview_off") else None}
+    harness: str = r'''
+const vm=require('node:vm');const fs=require('node:fs');
+const input=JSON.parse(fs.readFileSync(0,'utf8'));const elements=new Map();let navigations=0,source='/viewer/?url='+encodeURIComponent(input.origin+'/previous.rrd');
+const get=id=>{if(!elements.has(id))elements.set(id,{checked:false,querySelectorAll:()=>[],insertAdjacentHTML:()=>{}});return elements.get(id);};
+Object.defineProperty(get('viewer'),'src',{get:()=>source,set:value=>{source=value;navigations++;}});
+const context={document:{getElementById:get},location:new URL(input.origin),URLSearchParams,fetch:async()=>({ok:true,json:async()=>input.health}),setInterval:()=>0};
+Promise.resolve(vm.runInNewContext(input.script+';refresh();',context)).then(()=>console.log(JSON.stringify({urls:new URL(get('viewer').src,input.origin).searchParams.getAll('url'),navigations})));
+'''
+    output: subprocess.CompletedProcess[str] = subprocess.run([node, "-e", harness], input=json.dumps({"script": script, "origin": origin, "health": health}), text=True, capture_output=True, check=True)
+    expected: list[str] = [f"{origin}/previous.rrd"]
+    if mode == "live":
+        expected = [f"{origin}/sessions/capture/live-layout.rrd", f"rerun+{origin}/proxy"]
+    elif mode == "archive":
+        expected = [f"{origin}/sessions/capture/layout.rrd", f"{origin}/files/phone.rrd", f"{origin}/files/second.rrd"]
+    assert json.loads(output.stdout) == {"urls": expected, "navigations": 1 if mode in ("live", "archive") else 0}

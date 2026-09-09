@@ -204,7 +204,7 @@ class PreviewProxy:
         self.process = None
 
     async def restart(self) -> None:
-        """Start each live capture with an empty proxy history."""
+        """Start the owned proxy once for this coordinator process."""
         await self.stop()
         executable: Path = Path(sys.executable).parent / "rerun"
         self.process = await asyncio.create_subprocess_exec(str(executable), "--serve-grpc", "--port", str(self.port), "--bind", "0.0.0.0", "--server-memory-limit", "512MiB", start_new_session=True)
@@ -230,24 +230,24 @@ class CoordinatedServer(uvicorn.Server):
         yield
 
 
-async def run() -> None:
+async def run(grpc_port: int = 9876) -> None:
     """Host LAN control separately from the loopback-only operator UI."""
     shutdown: asyncio.Event = asyncio.Event()
     loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, shutdown.set)
     advertiser: ServiceAdvertiser = ServiceAdvertiser(50051)
-    proxy: PreviewProxy = PreviewProxy()
+    proxy: PreviewProxy = PreviewProxy(grpc_port)
     servers: list[CoordinatedServer] = []
     tasks: list[asyncio.Task[None]] = []
     signal_task: asyncio.Task[bool] = asyncio.create_task(shutdown.wait())
     try:
         host: str = await asyncio.to_thread(advertiser.register)
         await proxy.restart()
-        control: CaptureControl = CaptureControl(Path("recordings"), f"rerun+http://{host}:9876/proxy")
+        control: CaptureControl = CaptureControl(Path("recordings"), f"rerun+http://{host}:{grpc_port}/proxy")
         servers = [
             CoordinatedServer(uvicorn.Config(create_app(control.recording_dir, control=control, control_only=True), host="0.0.0.0", port=50051, log_level="warning", timeout_graceful_shutdown=5)),
-            CoordinatedServer(uvicorn.Config(build_ui(control), host="127.0.0.1", port=7860, log_level="warning", timeout_graceful_shutdown=5)),
+            CoordinatedServer(uvicorn.Config(build_ui(control, grpc_port=grpc_port), host="127.0.0.1", port=7860, log_level="warning", timeout_graceful_shutdown=5)),
         ]
         tasks = [asyncio.create_task(server.serve()) for server in servers]
         await asyncio.wait([*tasks, signal_task], return_when=asyncio.FIRST_COMPLETED)

@@ -12,13 +12,13 @@ flowchart LR
     SDK --> File[Local RRD]
     SDK --> Preview[Bounded preview]
     Preview --> Viewer[One Rerun viewer]
-    File -->|After Stop: verified HTTP transfer| Downloads[Mac RRD files]
+    File -->|After Stop: verified HTTP transfer| Downloads[Coordinator RRD files]
     Downloads --> Viewer
     Control[Python coordinator] <-->|Start / Stop / clock probes| Phone[iPhone control]
     Blueprint[Shared blueprint] --> Viewer
 ```
 
-Sensor samples are logged on the phone. The Mac does not decode and re-log them. Video stays H.264; depth is encoded once on the phone as a 16-bit PNG. Confidence is off by default. The depth display has an explicit 0–5 m range.
+Sensor samples are logged on the phone. The coordinator does not decode and re-log them. Video stays H.264; depth is encoded once on the phone as a 16-bit PNG. Confidence is off by default. The depth display has an explicit 0–5 m range.
 
 Each phone uses its node ID in entity paths. Canonical files share the capture's recording ID; live previews share that ID with a `-preview` suffix, so preview rows cannot merge into archive playback. Original device timestamps remain on the `source` timeline; mapped timestamps use `video`. Clock synchronization aligns timestamps; it does not provide hardware-triggered exposure or calibrated spatial alignment between phones.
 
@@ -30,7 +30,7 @@ Each phone uses its node ID in entity paths. Canonical files share the capture's
 4. Start capture. Membership and settings remain fixed until Stop.
 5. Stop capture. Each phone closes its RRD, then transfers it. The UI reports download status and exposes files only after byte-count and SHA-256 verification.
 
-Preview is on by default. If the network fails, phones keep recording locally. A disconnected phone receives a pending Stop when it reconnects. A failed phone marks the session incomplete; healthy phones can still finish. If a transfer fails, the GUI retains its error and offers **Retry download**; the phone keeps the finalized file. Phone recordings remain after download. The explicit delete action requires a verified Mac copy and waits for acknowledgement from the phone.
+Preview is on by default. If the network fails, phones keep recording locally. A disconnected phone receives a pending Stop when it reconnects. A failed phone marks the session incomplete; healthy phones can still finish. If a transfer fails, the GUI retains its error and offers **Retry download**; the phone keeps the finalized file. Phone recordings remain after download. The explicit delete action requires a verified coordinator copy and waits for acknowledgement from the phone.
 
 Gradio is pinned to 6.20.0: a minimal browser test with 6.26.0 repeatedly remounted the official component. The official `gradio-rerun==0.37.1` component stays mounted while new preview and archive sources are opened. The viewer blueprint preserves the shared world, per-phone camera/depth views, and IMU plots. A **Recording statistics** tab shows bandwidth, dropped preview frames, file growth, clock uncertainty, and errors. These statistics are recorded on each phone even without a network connection. File-transfer progress is coordinator state because transfer happens after the phone file closes.
 
@@ -38,7 +38,7 @@ The same `.rbl` blueprint opens with live preview and downloaded RRDs. Download 
 
 ## Development
 
-All dependencies use Pixi. Xcode and a paired physical iPhone are required for device deployment.
+All dependencies use Pixi. The coordinator runs on macOS and Linux (including ARM64/DGX Spark). Xcode on a Mac and a paired physical iPhone are needed only to build and install the phone app.
 
 ```sh
 pixi install
@@ -49,6 +49,10 @@ pixi run app
 ```
 
 The UI binds to `127.0.0.1:7860`. Bonjour advertises the control service on port 50051. The phone connects to that service over WebSocket and uses HTTP for finished-file transfer. Rerun preview uses Rerun's own transport on port 9876. The web viewer assets and browser preview traffic are proxied through the UI origin.
+
+On Linux, run `pixi install --locked` and `pixi run app`; the environment includes Avahi clients and the host must have an active `avahi-daemon`. If another service owns the preview port, use `pixi run app --grpc-port 9877`. The selected port is used by both the phones and the browser proxy. Run only one advertising coordinator on the LAN; stop the old one before switching hosts. The UI can be reached remotely through an existing private reverse proxy to loopback port 7860.
+
+The phone UI has a recording status, color preview with a depth inset, one capture-mode picker, and collapsed capture details. The mode picker is disabled during capture. Start and Stop remain coordinator controls.
 
 Generate the Xcode project with `xcodegen generate` from `ios/`, then build the `iPhoneRerun` scheme. The capture mode can be selected with `--capture-mode arkit` or `--capture-mode dual` when launching the app. Device helper commands are listed in `pixi.toml`.
 

@@ -34,3 +34,16 @@ Chrome/Playwright validation covered three physical two-phone captures. The offi
 The second cycle initially displayed stale frames before switching correctly. The third cycle did not reproduce this delay; its cause remains unproven. No speculative activation workaround was added. Viewer notifications contained only the native-viewer performance recommendation, not decoding errors.
 
 Local evidence: `/tmp/fleet-artifacts/iphone-rerun/gradio-persistent-two-cycles.webm` (68 seconds), `gradio-final-canonical.png`, `gradio-cycle2-statistics.png`, and `/tmp/rrd-gradio-two-cycles-proof.json`. Both phones were left idle, preview on and confidence off, with phone copies retained.
+
+
+## SwiftUI screen and Linux ARM64 coordinator
+
+The phone screen was redesigned with native SwiftUI, retaining the existing capture model and sample-buffer renderer. Color remains the primary preview; depth is an inset. Recording status, camera mode, and a collapsed diagnostics disclosure replace the always-visible low-level counter list. Capture mode is disabled while capture is active, including reconnects. No UI dependencies or additional settings were introduced.
+
+Device and iOS Simulator builds passed. Screenshots were inspected on the physical iPhone 12 Pro in landscape, including idle and recording states, and on an iPhone 17 Pro simulator in portrait and at accessibility-large Dynamic Type. Simulator validation covered layout, not sensor correctness. Both physical phones received the signed app. Two-phone Mac-hosted capture `4521a6937fc1461ba935a1d54ae81175` verified both archives after the inset change.
+
+The same locked Pixi environment installed on DGX Spark (Linux aarch64). All 61 Python tests passed there and on macOS; one optional mDNS soak was skipped on each. The only runtime configuration addition was `--grpc-port`, because Spark's port 9876 already belongs to another project. The capture proxy used port 9877 without disturbing that service.
+
+With the Mac coordinator stopped, both phones discovered Spark through Avahi/Bonjour and synchronized directly with it. Session `a4c23570a34f4991a67bd38441c62a49` was started and stopped through Chrome at the Spark's private HTTPS UI. Both RRD files passed byte-count and SHA-256 verification (16,036,723 and 14,873,566 bytes); no capture or transfer errors and zero reported preview frame drops. Chrome live and archive pixels showed both RGB/depth views and the shared world; console error count was zero. This confirms the coordinator does not require macOS. The browser used the Mac's GPU; this was not a test of native viewer rendering on Spark's GPU.
+
+Evidence: `/tmp/iphone-ui-recording.png`, `/tmp/iphone-ui-large-text-clear.png`, `/tmp/fleet-artifacts/iphone-rerun/spark-live.png`, `spark-archive.png`, and `spark-capture.webm`. The Spark was left as the active coordinator with both phones idle and ready; the Mac's prior recordings remain on the Mac.

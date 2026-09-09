@@ -117,7 +117,7 @@ final class StreamModel {
     private var previousState: NodeRuntimeState?
     private var transitionGeneration = 0
     private var sourceRetryPending = false
-    private var captureActive = false
+    private(set) var captureActive = false
     private var depthPreviewEnabled = false
     @ObservationIgnored let cameraPreviewChannel = PreviewChannel()
     @ObservationIgnored let depthPreviewChannel = PreviewChannel()

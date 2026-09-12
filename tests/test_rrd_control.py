@@ -576,3 +576,30 @@ async def test_delete_reports_command_transport_failure(tmp_path: Path) -> None:
         response: httpx.Response = await client.post("/recordings/capture/phone/delete-phone")
         assert response.status_code == 409
         assert archive.read_bytes() == b"verified fixture"
+
+
+def test_start_explains_offline_phone_and_clears_after_reconnect(tmp_path: Path) -> None:
+    """Selected disconnected phones have actionable feedback beside Start."""
+    from iphone_rerun.rrd_app import build_ui
+    with live_service(tmp_path, application=build_ui(CaptureControl(tmp_path))) as url, httpx.Client(base_url=url, timeout=20) as client:
+        with connect(url.replace("http", "ws") + "/control") as phone:
+            send(phone, {"type": "hello", "protocol": 1, "node_id": "phone", "name": "Test phone", "state": "ready"})
+            receive(phone, "sync")
+        for _ in range(50):
+            if not client.get("/health").json()["nodes"][0]["connected"]:
+                break
+            time.sleep(0.01)
+        config: dict = client.get("/config").json()
+        hint_id: int = next(c["id"] for c in config["components"] if c["props"].get("elem_id") == "capture-readiness")
+        outputs: list[int] = next(d["outputs"] for d in config["dependencies"] if d["api_name"] == "refresh_capture")
+        gradio_call(client, "refresh_capture", [[], None, None, None, "http://localhost:7860"])
+        response: list = gradio_call(client, "refresh_capture", [["phone"], None, None, None, "http://localhost:7860"])
+        assert "offline" in response[outputs.index(hint_id)].lower()
+        assert "Test phone" in response[outputs.index(hint_id)]
+        assert "open" in response[outputs.index(hint_id)].lower()
+        with connect(url.replace("http", "ws") + "/control") as phone:
+            send(phone, {"type": "hello", "protocol": 1, "node_id": "phone", "name": "Test phone", "state": "ready"})
+            receive(phone, "sync")
+            response = gradio_call(client, "refresh_capture", [["phone"], None, None, None, "http://localhost:7860"])
+            assert "ready" in response[outputs.index(hint_id)].lower()
+            assert "offline" not in response[outputs.index(hint_id)].lower()

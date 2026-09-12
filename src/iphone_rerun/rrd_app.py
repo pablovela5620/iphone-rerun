@@ -63,6 +63,7 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876, catalog: Capture
             confidence: gr.Checkbox = gr.Checkbox(value=False, label="Include confidence")
             start: gr.Button = gr.Button("Start capture", variant="primary", interactive=False)
             stop: gr.Button = gr.Button("Stop capture", interactive=False)
+        readiness: gr.Markdown = gr.Markdown(elem_id="capture-readiness")
         gr.Markdown("Bandwidth, drops, file growth, clock uncertainty, and errors are retained in **Recording statistics**.")
         downloads: gr.Markdown = gr.Markdown()
         with gr.Row():
@@ -104,7 +105,6 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876, catalog: Capture
                 selection = list(control.phones)[:4]
                 has_selection = True
             choices: list[tuple[str, str]] = []
-            ready_nodes: set[str] = set()
             rows: list[str] = ["| Phone | State | Clock |", "|---|---|---|"]
             for node in control.phones.values():
                 synchronized: bool = node.synchronized
@@ -113,9 +113,21 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876, catalog: Capture
                 choices.append((label, node.node_id))
                 clock: str = "—" if node.sync is None else f"±{node.sync.uncertainty_ns / 1_000_000:.2f} ms · {time.monotonic() - node.sync_updated:.0f}s"
                 rows.append(f"| {html.escape(label)} | {html.escape(state)} | {clock} |")
-                if node.ready:
-                    ready_nodes.add(node.node_id)
-            ready: bool = 1 <= len(selection) <= 4 and set(selection) <= ready_nodes
+            blockers: list[str] = []
+            if not selection:
+                blockers.append("Select at least one phone.")
+            elif len(selection) > 4:
+                blockers.append("Select no more than four phones.")
+            for node_id in selection:
+                node = control.phones.get(node_id)
+                label = html.escape(f"{node.name} ({node_id[:8]})" if node is not None else node_id[:8])
+                if node is None or node.socket is None:
+                    blockers.append(f"**{label} is offline.** Open the iPhone app and keep it in the foreground, or uncheck this phone to capture without it.")
+                elif not node.synchronized:
+                    blockers.append(f"**{label} is synchronizing its clock.** Wait for synchronization before starting.")
+                elif not node.ready:
+                    blockers.append(f"**{label} is not ready ({html.escape(node.state)}).** Check its capture status and any error shown above.")
+            ready: bool = not blockers
             phase: str = "Stopping / downloading verified archives" if active is not None and active.stopping else (f"Capturing {len(active.node_ids)} phone(s)" if active is not None else ("Ready" if ready else "Select ready phones"))
             finished: list[Session] = [s for s in reversed(list(control.sessions.values())) if s.finished]
             latest: Session | None = next((s for s in finished if s.files), None)
@@ -144,6 +156,7 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876, catalog: Capture
                 view_saved: gr.Button(interactive=active is None and catalog is not None and bool(catalog.captures())),
                 view_live: gr.Button(interactive=active is not None and not active.stopping and active.preview_enabled),
                 catalog_status: catalog_error,
+                readiness: ("Capture is running." if not active.stopping else "Waiting for phones to finish and transfer their recordings.") if active is not None else ("**Ready to start.** All selected phones are connected and synchronized." if ready else "**Cannot start capture:**\n\n" + "\n\n".join(blockers)),
             }
             if browser_origin:
                 key: str = ""
@@ -210,7 +223,7 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876, catalog: Capture
         focus_viewer: str = "() => { requestAnimationFrame(() => document.querySelector('#capture-viewer canvas')?.focus({preventScroll: true})); }"
         source_key.change(fn=None, js=focus_viewer)
         inputs: list[gr.components.Component] = [phones, source_key, proxy_attached, initialized, origin]
-        outputs: list[gr.components.Component] = [status, phones, preview, confidence, start, stop, downloads, initialized, retry_target, retry, delete_target, viewer, source_key, proxy_attached, saved_capture, view_saved, view_live, catalog_status]
+        outputs: list[gr.components.Component] = [status, phones, preview, confidence, start, stop, downloads, initialized, retry_target, retry, delete_target, viewer, source_key, proxy_attached, saved_capture, view_saved, view_live, catalog_status, readiness]
         demo.load(fn=None, js="() => window.location.origin", outputs=[origin]).then(refresh_capture, inputs=inputs, outputs=outputs, api_name="refresh_capture")
         timer.tick(refresh_capture, inputs=inputs, outputs=outputs, api_name=False, show_progress="hidden")
         start.click(start_capture, inputs=[phones, preview, confidence], outputs=[command_result], api_name="start_capture").then(refresh_capture, inputs=inputs, outputs=outputs, api_name=False)

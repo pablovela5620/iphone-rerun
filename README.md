@@ -4,13 +4,13 @@ Record one to four iPhones into a shared Rerun viewer. Each phone saves its own 
 
 ## Run the coordinator
 
-Prerequisites: [Pixi](https://pixi.sh), phones with the app installed, and a local network that allows Bonjour/mDNS between the phones and coordinator. Linux also needs an active system `avahi-daemon`; Pixi supplies the Avahi client tools.
+Prerequisites: [Pixi](https://pixi.sh), phones with the app installed, an existing Rerun catalog server that can read the coordinator’s recording files, and a local network that allows Bonjour/mDNS between the phones and coordinator. Linux also needs an active system `avahi-daemon`; Pixi supplies the Avahi client tools.
 
 From the repository root:
 
 ```sh
 pixi install --locked
-pixi run app
+pixi run app --catalog-url rerun+http://dgx-spark:9988
 ```
 
 Open **http://localhost:7860/** in Chrome **on that computer**. From another device, use the coordinator's private reverse-proxy URL, if configured—for example, `https://<coordinator-magicdns-name>:7860/`. `localhost` on another device does not reach the coordinator. The UI listens only on loopback.
@@ -20,6 +20,8 @@ If the default preview port is occupied:
 ```sh
 pixi run app --grpc-port 9877
 ```
+
+The app connects to the supplied catalog server; it does not start or stop one. The default catalog URL is `rerun+http://127.0.0.1:9988`. The catalog server must be able to read the recording paths (run on the same host or use shared storage).
 
 Only one coordinator should advertise on the LAN. To switch from the Mac to Linux or back, finish capture and downloads, stop the old coordinator with **Ctrl+C**, then start the new one. Allow a few seconds for discovery to update; reopen the phone app if it keeps reconnecting to the old host.
 
@@ -35,7 +37,7 @@ Only one coordinator should advertise on the LAN. To switch from the Mac to Linu
 
 ## Files and playback
 
-- The catalog groups phone files as layers of one capture and keeps its blueprint. It is rebuilt from verified local files after a restart; it does not replace the phone’s local recording sinks.
+- The `iphone-captures` dataset contains one segment per capture and one layer per phone. Its shared blueprint covers the recorded phones and modes. Verified local files are re-registered after an app restart; phone-local recording sinks stay independent.
 - The coordinator stores files at `recordings/<session-id>/<phone-id>.rrd`, relative to the directory where you launched it. Switching hosts does not move earlier recordings.
 - **Download … RRD** saves a browser copy. **Download viewer layout** saves the `.rbl` blueprint.
 - For standalone replay, open all phone RRDs from the same session and its `.rbl` together in Rerun 0.37.1 or newer. The shared recording ID and `video` timeline align the phone streams.

@@ -1,22 +1,24 @@
 """Replay verified phone archives as layers of one Rerun catalog recording."""
 
 from pathlib import Path
-from types import TracebackType
-from typing import Self
 from urllib.parse import urlsplit
 
-import rerun as rr
-from rerun.catalog import DatasetEntry, OnDuplicateSegmentLayer
+from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 
 from iphone_rerun.rrd_control import Session
+from iphone_rerun.rrd_blueprint import make_blueprint
 
 
 class CaptureCatalog:
-    """Rebuild a disposable catalog from the durable, verified capture index."""
+    """Register verified captures in one dataset on an existing Rerun server."""
 
-    def __init__(self, recording_dir: Path) -> None:
+    def __init__(self, recording_dir: Path, url: str) -> None:
         self.recording_dir: Path = recording_dir
-        self.server: rr.server.Server = rr.server.Server(host="127.0.0.1")
+        self.url: str = url
+        self.client: CatalogClient = CatalogClient(url)
+        self.dataset: DatasetEntry = self.client.create_dataset("iphone-captures", exist_ok=True)
+        self.cameras: dict[str, str] = {}
+        self.confidence: bool = False
         self.registered: dict[str, tuple[tuple[str, str], ...]] = {}
 
     def register(self, session: Session) -> None:
@@ -26,13 +28,20 @@ class CaptureCatalog:
         files: tuple[tuple[str, str], ...] = tuple(sorted(session.files.items()))
         if self.registered.get(session.session_id) == files:
             return
-        dataset: DatasetEntry = self.server.client().create_dataset(session.session_id, exist_ok=True)
+        dataset: DatasetEntry = self.dataset
         dataset.register(
             [Path(path).resolve().as_uri() for _, path in files],
             layer_name=[node for node, _ in files],
             on_duplicate=OnDuplicateSegmentLayer.REPLACE,
         ).wait()
-        dataset.register_blueprint((self.recording_dir / session.session_id / "blueprint.rbl").resolve().as_uri(), set_default=True)
+        # One dataset blueprint covers the union of recorded phones and modes.
+        for node, mode in session.cameras.items():
+            previous: str = self.cameras.get(node, mode)
+            self.cameras[node] = mode if previous == mode else "all"
+        self.confidence = self.confidence or session.confidence_enabled
+        blueprint: Path = self.recording_dir / "catalog-blueprint.rbl"
+        make_blueprint(self.cameras, self.confidence).save("iphone-rerun", blueprint)
+        dataset.register_blueprint(blueprint.resolve().as_uri(), set_default=True)
         self.registered[session.session_id] = files
 
     def captures(self) -> list[str]:
@@ -43,14 +52,8 @@ class CaptureCatalog:
         """Use the browser's same-origin gateway for catalog replay."""
         if session_id not in self.registered:
             raise ValueError("Capture is not registered")
-        dataset: DatasetEntry = self.server.client().get_dataset(session_id)
+        dataset: DatasetEntry = self.dataset
         url: str = dataset.segment_url(session_id)
         path: str = urlsplit(url.removeprefix("rerun+")).path
         query: str = urlsplit(url.removeprefix("rerun+")).query
         return f"rerun+{browser_origin}{path}" + (f"?{query}" if query else "")
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, traceback: TracebackType | None) -> None:
-        self.server.shutdown()

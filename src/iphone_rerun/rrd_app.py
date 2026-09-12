@@ -10,7 +10,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeAlias
-from urllib.parse import urlsplit
 
 import gradio as gr
 import httpx
@@ -36,13 +35,13 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876, catalog: Capture
     @app.api_route("/{service}/{method}", methods=["POST", "OPTIONS"])
     async def proxy(request: Request, service: str, method: str) -> StreamingResponse:
         if service == "rerun.sdk_comms.v1alpha1.MessageProxyService":
-            port: int = grpc_port
+            upstream_origin: str = f"http://127.0.0.1:{grpc_port}"
         elif service == "rerun.cloud.v1alpha1.RerunCloudService" and catalog is not None:
-            port = urlsplit(catalog.server.url().removeprefix("rerun+")).port
+            upstream_origin = catalog.url.removeprefix("rerun+").rstrip("/")
         else:
             raise HTTPException(404, "Unknown Rerun service")
         client: httpx.AsyncClient = httpx.AsyncClient(timeout=None)
-        upstream: httpx.Request = client.build_request(request.method, f"http://127.0.0.1:{port}/{service}/{method}", headers={key: value for key, value in request.headers.items() if key.lower() not in {"host", "connection", "content-length"}}, content=request.stream())
+        upstream: httpx.Request = client.build_request(request.method, f"{upstream_origin}/{service}/{method}", headers={key: value for key, value in request.headers.items() if key.lower() not in {"host", "connection", "content-length"}}, content=request.stream())
         try:
             response: httpx.Response = await client.send(upstream, stream=True)
         except BaseException:
@@ -276,7 +275,7 @@ class CoordinatedServer(uvicorn.Server):
         yield
 
 
-async def run(grpc_port: int = 9876) -> None:
+async def run(grpc_port: int = 9876, catalog_url: str = "rerun+http://127.0.0.1:9988") -> None:
     """Host LAN control separately from the loopback-only operator UI."""
     shutdown: asyncio.Event = asyncio.Event()
     loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
@@ -292,7 +291,7 @@ async def run(grpc_port: int = 9876) -> None:
         host: str = await asyncio.to_thread(advertiser.register)
         await proxy.restart()
         control: CaptureControl = CaptureControl(Path("recordings"), f"rerun+http://{host}:{grpc_port}/proxy")
-        catalog = CaptureCatalog(control.recording_dir)
+        catalog = CaptureCatalog(control.recording_dir, catalog_url)
         servers = [
             CoordinatedServer(uvicorn.Config(create_app(control.recording_dir, control=control, control_only=True), host="0.0.0.0", port=50051, log_level="warning", timeout_graceful_shutdown=5)),
             CoordinatedServer(uvicorn.Config(build_ui(control, grpc_port=grpc_port, catalog=catalog), host="127.0.0.1", port=7860, log_level="warning", timeout_graceful_shutdown=5)),
@@ -305,8 +304,6 @@ async def run(grpc_port: int = 9876) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
         signal_task.cancel()
         await asyncio.gather(signal_task, return_exceptions=True)
-        if catalog is not None:
-            catalog.server.shutdown()
         await proxy.stop()
         await asyncio.to_thread(advertiser.unregister)
         for signum in (signal.SIGINT, signal.SIGTERM):

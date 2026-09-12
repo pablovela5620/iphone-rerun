@@ -9,7 +9,7 @@ from iphone_rerun.rrd_catalog import CaptureCatalog
 from iphone_rerun.rrd_control import Session
 
 
-def test_verified_phone_files_reopen_together_after_catalog_restart(tmp_path: Path) -> None:
+def test_captures_share_external_dataset_across_client_restarts(tmp_path: Path) -> None:
     session: Session = Session("capture", ["left", "right"], True, False, cameras={"left": "arkit-rgb", "right": "arkit-rgb"}, stopping=True)
     directory: Path = tmp_path / session.session_id
     save_layout(directory, session.session_id, session.cameras, False)
@@ -20,13 +20,23 @@ def test_verified_phone_files_reopen_together_after_catalog_restart(tmp_path: Pa
             recording.set_time("video", duration=1.0)
             recording.log(f"{node}/value", rr.Scalars(1.0))
         session.files[node] = str(path)
-    for _ in range(2):
-        with CaptureCatalog(tmp_path) as catalog:
+    with rr.server.Server(host="127.0.0.1") as server:
+        for _ in range(2):
+            catalog: CaptureCatalog = CaptureCatalog(tmp_path, server.url())
             catalog.register(session)
             catalog.register(session)
-            assert catalog.captures() == ["capture"]
-            dataset = catalog.server.client().get_dataset("capture")
-            assert dataset.segment_ids() == ["capture"]
+            second: Session = Session("second", ["left"], True, False, cameras={"left": "arkit-rgb"}, stopping=True)
+            second_dir: Path = tmp_path / "second"
+            save_layout(second_dir, "second", second.cameras, False)
+            with rr.RecordingStream("iphone-rerun", recording_id="second") as recording:
+                recording.save(second_dir / "left.rrd")
+                recording.log("left/value", rr.Scalars(2.0))
+            second.files["left"] = str(second_dir / "left.rrd")
+            catalog.register(second)
+            assert catalog.captures() == ["second", "capture"]
+            assert list(server.client().dataset_names()) == ["iphone-captures"]
+            dataset = server.client().get_dataset("iphone-captures")
+            assert set(dataset.segment_ids()) == {"capture", "second"}
             assert dataset.default_blueprint() is not None
             schema = str(dataset.schema())
             assert "left/value" in schema and "right/value" in schema

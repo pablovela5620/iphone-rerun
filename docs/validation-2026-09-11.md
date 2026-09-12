@@ -5,9 +5,10 @@ preview; Stop leaves the last frame visible. Saved capture / View saved capture
 opens a Rerun catalog segment. View live reselects the active preview.
 
 Each verified phone RRD is registered as a distinct layer of the shared capture
-ID. Each capture has its own dataset and default blueprint, preserving different
-phone selections and camera modes. The catalog is disposable and rebuilt from
-the existing verified capture index. Phone-local recording and bounded preview
+ID. All captures are segments in the shared `iphone-captures` dataset. Phone files
+remain distinct layers. Its shared blueprint covers the union of recorded phones
+and camera modes. The app connects to the existing catalog at
+`rerun+http://dgx-spark:9988`; it no longer owns a catalog server. Phone-local recording and bounded preview
 sinks are unchanged. No RRD is rewritten or compacted by registration.
 
 ## Findings and fixes
@@ -46,3 +47,16 @@ The second phone was offline for this run. Two-phone replay was validated using
 existing recordings; this is not a new two-phone synchronization measurement.
 The live viewer still reported roughly 2 seconds of latency in one sample. The
 idle-canvas fix is not proof that all end-to-end streaming latency is removed.
+
+## Shared dataset correction
+
+The initial per-capture datasets were removed by shutting down the old app-owned
+catalog. Original RRD files were retained and registered on the existing server.
+Regression coverage now requires two captures in one dataset across client
+recreation. The live-preview proxy remains because the existing catalog server
+returns HTTP 404 for MessageProxyService/ReadMessages.
+
+Verified on the existing 0.37.0 server at port 9988: `iphone-captures` contains
+four capture segments; all 11 pre-existing datasets remain. Chrome replay of
+`a4c23570a34f4991a67bd38441c62a49` shows both phone images, depth, world, and IMU
+with no browser errors. Screenshot: /tmp/shared-dataset-two-phones.png.

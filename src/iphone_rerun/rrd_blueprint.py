@@ -23,10 +23,10 @@ def make_blueprint(cameras: Mapping[str, str], confidence: bool, *, live: bool =
     columns: list[rrb.Vertical] = []
     for node_id, mode in sorted(cameras.items()):
         views: list[rrb.Spatial2DView] = []
-        if mode == "rear-dual":
+        if mode in ("rear-dual", "all"):
             for camera in ("wide", "ultrawide", "depth"):
                 views.append(rrb.Spatial2DView(name=camera, origin=f"{node_id}/world/rig/{camera}", contents=["$origin/image"]))
-        else:
+        if mode != "rear-dual":
             views.append(rrb.Spatial2DView(name="camera", origin=f"{node_id}/world/camera/pinhole", contents=["$origin/video"]))
             views.append(rrb.Spatial2DView(name="depth", origin=f"{node_id}/world/camera/pinhole_lowres", contents=["$origin/depth"]))
             if confidence:

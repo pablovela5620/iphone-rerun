@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeAlias
+from urllib.parse import urlsplit
 
 import gradio as gr
 import httpx
@@ -20,19 +21,28 @@ from gradio_rerun import Rerun
 from starlette.background import BackgroundTask
 
 from iphone_rerun.discovery import ServiceAdvertiser
+from iphone_rerun.rrd_catalog import CaptureCatalog
 from iphone_rerun.rrd_control import CaptureControl, Json, Session, create_app
 
 UiUpdates: TypeAlias = dict[gr.components.Component, gr.components.Component | Json]
 
 
-def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
+def build_ui(control: CaptureControl, *, grpc_port: int = 9876, catalog: CaptureCatalog | None = None) -> FastAPI:
     """Mount one official viewer; update its sources without replacing its canvas."""
     app: FastAPI = create_app(control.recording_dir, control=control)
 
-    @app.api_route("/rerun.sdk_comms.v1alpha1.MessageProxyService/{method}", methods=["POST", "OPTIONS"])
-    async def proxy(request: Request, method: str) -> StreamingResponse:
+    catalog_lock: asyncio.Lock = asyncio.Lock()
+
+    @app.api_route("/{service}/{method}", methods=["POST", "OPTIONS"])
+    async def proxy(request: Request, service: str, method: str) -> StreamingResponse:
+        if service == "rerun.sdk_comms.v1alpha1.MessageProxyService":
+            port: int = grpc_port
+        elif service == "rerun.cloud.v1alpha1.RerunCloudService" and catalog is not None:
+            port = urlsplit(catalog.server.url().removeprefix("rerun+")).port
+        else:
+            raise HTTPException(404, "Unknown Rerun service")
         client: httpx.AsyncClient = httpx.AsyncClient(timeout=None)
-        upstream: httpx.Request = client.build_request(request.method, f"http://127.0.0.1:{grpc_port}/rerun.sdk_comms.v1alpha1.MessageProxyService/{method}", headers={key: value for key, value in request.headers.items() if key.lower() not in {"host", "connection", "content-length"}}, content=request.stream())
+        upstream: httpx.Request = client.build_request(request.method, f"http://127.0.0.1:{port}/{service}/{method}", headers={key: value for key, value in request.headers.items() if key.lower() not in {"host", "connection", "content-length"}}, content=request.stream())
         try:
             response: httpx.Response = await client.send(upstream, stream=True)
         except BaseException:
@@ -63,6 +73,11 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
             delete_target: gr.Dropdown = gr.Dropdown(label="Phone copy", choices=[])
             delete_confirm: gr.Checkbox = gr.Checkbox(label="Confirm deletion from phone; keep the verified Mac file", value=False)
             delete: gr.Button = gr.Button("Delete phone copy")
+        with gr.Row():
+            saved_capture: gr.Dropdown = gr.Dropdown(label="Saved capture", choices=[])
+            view_saved: gr.Button = gr.Button("View saved capture", interactive=False)
+            view_live: gr.Button = gr.Button("View live", interactive=False)
+        catalog_status: gr.Markdown = gr.Markdown()
         viewer: Rerun = Rerun(height="700px", streaming=True, elem_id="capture-viewer", show_label=False)
         origin: gr.Textbox = gr.Textbox(value="", visible=False)
         command_result: gr.Textbox = gr.Textbox(visible=False)
@@ -73,7 +88,16 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
 
         async def refresh_capture(selection: list[str], current_key: str, attached: bool, has_selection: bool, browser_origin: str | None) -> UiUpdates:
             """Refresh controls while sending viewer values only on source transitions."""
+            catalog_error: str = ""
+            if catalog is not None:
+                async with catalog_lock:
+                    for session in list(control.sessions.values()):
+                        try:
+                            await asyncio.to_thread(catalog.register, session)
+                        except (RuntimeError, ValueError, OSError) as error:
+                            catalog_error = f"Could not index capture {session.session_id[:8]}: {error}"
             active: Session | None = control.active
+            set_selection: bool = active is not None or not has_selection
             if active is not None:
                 selection = active.node_ids
                 has_selection = True
@@ -108,7 +132,7 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
                 links = " · ".join([f"[Download {node[:8]} RRD](/sessions/{latest.session_id}/files/{node}.rrd)" for node in latest.files] + [f"[Download viewer layout](/sessions/{latest.session_id}/blueprint.rbl)"])
             updates: UiUpdates = {
                 status: f"**{phase}**\n\n" + "\n".join(rows) + ("\n\n" + "\n\n".join(errors) if errors else ""),
-                phones: gr.CheckboxGroup(choices=choices, value=selection, interactive=active is None),
+                phones: gr.CheckboxGroup(choices=choices, value=selection, interactive=active is None) if set_selection else gr.CheckboxGroup(choices=choices, interactive=True),
                 preview: gr.Checkbox(value=active.preview_enabled, interactive=False) if active is not None else gr.Checkbox(interactive=True),
                 confidence: gr.Checkbox(value=active.confidence_enabled, interactive=False) if active is not None else gr.Checkbox(interactive=True),
                 start: gr.Button(interactive=active is None and ready), stop: gr.Button(interactive=active is not None and not active.stopping),
@@ -117,6 +141,10 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
                 retry: gr.Button(visible=bool(retry_choices)),
                 delete_target: gr.Dropdown(choices=delete_choices),
                 viewer: gr.skip(), source_key: current_key, proxy_attached: attached,
+                saved_capture: gr.Dropdown(choices=[] if catalog is None else catalog.captures(), interactive=active is None),
+                view_saved: gr.Button(interactive=active is None and catalog is not None and bool(catalog.captures())),
+                view_live: gr.Button(interactive=active is not None and not active.stopping and active.preview_enabled),
+                catalog_status: catalog_error,
             }
             if browser_origin:
                 key: str = ""
@@ -127,12 +155,22 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
                     if not attached:
                         urls.append(f"rerun+{browser_origin}/proxy")
                         attached = True
-                elif active is None and latest is not None:
-                    key = "archive:" + latest.session_id
-                    urls = [f"{browser_origin}/sessions/{latest.session_id}/layout.rrd", *[f"{browser_origin}/sessions/{latest.session_id}/files/{node}.rrd" for node in latest.files]]
                 if key and key != current_key:
                     updates.update({viewer: urls, source_key: key, proxy_attached: attached})
             return updates
+
+        async def open_saved(session_id: str | None, browser_origin: str) -> list[str]:
+            if catalog is None or session_id is None:
+                raise gr.Error("Select a saved capture")
+            if control.active is not None:
+                raise gr.Error("Stop capture before opening a saved recording")
+            return [await asyncio.to_thread(catalog.recording_url, session_id, browser_origin)]
+
+        async def open_live(browser_origin: str) -> list[str]:
+            active: Session | None = control.active
+            if active is None or active.stopping or not active.preview_enabled:
+                raise gr.Error("No live preview is running")
+            return [f"{browser_origin}/sessions/{active.session_id}/live-layout.rrd"]
 
         async def start_capture(selection: list[str], send_preview: bool, send_confidence: bool) -> str:
             try:
@@ -168,12 +206,18 @@ def build_ui(control: CaptureControl, *, grpc_port: int = 9876) -> FastAPI:
                 raise gr.Error(str(error.detail)) from error
             return "Deletion requested"
 
+        # Rerun 0.37.1 can queue open() while an idle canvas is asleep.
+        # Focus once after a source change to wake it without remounting or scrolling.
+        focus_viewer: str = "() => { requestAnimationFrame(() => document.querySelector('#capture-viewer canvas')?.focus({preventScroll: true})); }"
+        source_key.change(fn=None, js=focus_viewer)
         inputs: list[gr.components.Component] = [phones, source_key, proxy_attached, initialized, origin]
-        outputs: list[gr.components.Component] = [status, phones, preview, confidence, start, stop, downloads, initialized, retry_target, retry, delete_target, viewer, source_key, proxy_attached]
+        outputs: list[gr.components.Component] = [status, phones, preview, confidence, start, stop, downloads, initialized, retry_target, retry, delete_target, viewer, source_key, proxy_attached, saved_capture, view_saved, view_live, catalog_status]
         demo.load(fn=None, js="() => window.location.origin", outputs=[origin]).then(refresh_capture, inputs=inputs, outputs=outputs, api_name="refresh_capture")
         timer.tick(refresh_capture, inputs=inputs, outputs=outputs, api_name=False, show_progress="hidden")
         start.click(start_capture, inputs=[phones, preview, confidence], outputs=[command_result], api_name="start_capture").then(refresh_capture, inputs=inputs, outputs=outputs, api_name=False)
         stop.click(stop_capture, outputs=[command_result], api_name="stop_capture").then(refresh_capture, inputs=inputs, outputs=outputs, api_name=False)
+        view_saved.click(open_saved, inputs=[saved_capture, origin], outputs=[viewer], api_name="view_saved").then(fn=None, js=focus_viewer)
+        view_live.click(open_live, inputs=[origin], outputs=[viewer], api_name="view_live").then(fn=None, js=focus_viewer)
         retry.click(retry_download, inputs=[retry_target], outputs=[command_result], api_name="retry_download")
         delete.click(delete_phone_copy, inputs=[delete_target, delete_confirm], outputs=[command_result], api_name="delete_phone_copy")
     return gr.mount_gradio_app(app, demo, path="/", show_error=True)
@@ -207,7 +251,9 @@ class PreviewProxy:
         """Start the owned proxy once for this coordinator process."""
         await self.stop()
         executable: Path = Path(sys.executable).parent / "rerun"
-        self.process = await asyncio.create_subprocess_exec(str(executable), "--serve-grpc", "--port", str(self.port), "--bind", "0.0.0.0", "--server-memory-limit", "512MiB", start_new_session=True)
+        environment: dict[str, str] = dict(os.environ)
+        environment.setdefault("RERUN_FLUSH_TICK_SECS", "0.008")
+        self.process = await asyncio.create_subprocess_exec(str(executable), "--serve-grpc", "--port", str(self.port), "--bind", "0.0.0.0", "--server-memory-limit", "512MiB", start_new_session=True, env=environment)
         deadline: float = asyncio.get_running_loop().time() + 5.0
         while asyncio.get_running_loop().time() < deadline:
             if self.process.returncode is not None:
@@ -238,6 +284,7 @@ async def run(grpc_port: int = 9876) -> None:
         loop.add_signal_handler(signum, shutdown.set)
     advertiser: ServiceAdvertiser = ServiceAdvertiser(50051)
     proxy: PreviewProxy = PreviewProxy(grpc_port)
+    catalog: CaptureCatalog | None = None
     servers: list[CoordinatedServer] = []
     tasks: list[asyncio.Task[None]] = []
     signal_task: asyncio.Task[bool] = asyncio.create_task(shutdown.wait())
@@ -245,9 +292,10 @@ async def run(grpc_port: int = 9876) -> None:
         host: str = await asyncio.to_thread(advertiser.register)
         await proxy.restart()
         control: CaptureControl = CaptureControl(Path("recordings"), f"rerun+http://{host}:{grpc_port}/proxy")
+        catalog = CaptureCatalog(control.recording_dir)
         servers = [
             CoordinatedServer(uvicorn.Config(create_app(control.recording_dir, control=control, control_only=True), host="0.0.0.0", port=50051, log_level="warning", timeout_graceful_shutdown=5)),
-            CoordinatedServer(uvicorn.Config(build_ui(control, grpc_port=grpc_port), host="127.0.0.1", port=7860, log_level="warning", timeout_graceful_shutdown=5)),
+            CoordinatedServer(uvicorn.Config(build_ui(control, grpc_port=grpc_port, catalog=catalog), host="127.0.0.1", port=7860, log_level="warning", timeout_graceful_shutdown=5)),
         ]
         tasks = [asyncio.create_task(server.serve()) for server in servers]
         await asyncio.wait([*tasks, signal_task], return_when=asyncio.FIRST_COMPLETED)
@@ -257,6 +305,8 @@ async def run(grpc_port: int = 9876) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
         signal_task.cancel()
         await asyncio.gather(signal_task, return_exceptions=True)
+        if catalog is not None:
+            catalog.server.shutdown()
         await proxy.stop()
         await asyncio.to_thread(advertiser.unregister)
         for signum in (signal.SIGINT, signal.SIGTERM):

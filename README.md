@@ -30,10 +30,12 @@ Only one coordinator should advertise on the LAN. To switch from the Mac to Linu
 3. In the browser, select **one to four phones**. Wait for them to be ready and clock-synchronized; **Start capture** then becomes available.
 4. Set **Live preview** (default on) and **Include confidence** (default off), then click **Start capture**. Membership and settings stay fixed during capture. Start and Stop are browser controls, not phone controls.
 5. Click **Stop capture**. Keep the phones connected while their local RRD files close and transfer. Download links appear after byte-count and SHA-256 verification. Wait until the session is finished before starting another.
-6. Use **Capture** in the viewer for cameras, depth, world, and IMU. **Recording statistics** contains recorded bandwidth, preview drops, file growth, clock uncertainty, and errors.
+6. Select a **Saved capture** and click **View saved capture** to replay verified files through the Rerun catalog. **View live** selects the running preview. Stop leaves the last preview visible until you choose a saved capture.
+7. Use **Capture** in the viewer for cameras, depth, world, and IMU. **Recording statistics** contains recorded bandwidth, preview drops, file growth, clock uncertainty, and errors.
 
 ## Files and playback
 
+- The catalog groups phone files as layers of one capture and keeps its blueprint. It is rebuilt from verified local files after a restart; it does not replace the phone’s local recording sinks.
 - The coordinator stores files at `recordings/<session-id>/<phone-id>.rrd`, relative to the directory where you launched it. Switching hosts does not move earlier recordings.
 - **Download … RRD** saves a browser copy. **Download viewer layout** saves the `.rbl` blueprint.
 - For standalone replay, open all phone RRDs from the same session and its `.rbl` together in Rerun 0.37.1 or newer. The shared recording ID and `video` timeline align the phone streams.

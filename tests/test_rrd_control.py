@@ -493,7 +493,7 @@ def gradio_call(client: httpx.Client, name: str, values: list, browser: str = "b
 
 @pytest.mark.parametrize("origin", ["http://localhost:7860", "https://capture.example.test"])
 def test_gradio_sources_persist_across_capture_cycles(tmp_path: Path, origin: str) -> None:
-    """One component attaches the proxy once, skips ticks, and opens verified archives."""
+    """One component attaches the proxy once; Stop leaves replay selection to the user."""
     from iphone_rerun.rrd_app import build_ui
     archive: bytes = b"RRF2 canonical test recording"
     digest: str = hashlib.sha256(archive).hexdigest()
@@ -524,8 +524,10 @@ def test_gradio_sources_persist_across_capture_cycles(tmp_path: Path, origin: st
             upload: dict = receive(phone, 'upload')
             assert client.post(upload['url'], content=archive, headers={'X-Content-SHA256': digest}).status_code == 200
             final: list = gradio_call(client, 'refresh_capture', refresh_values)
-            assert final[viewer_index] == [f'{origin}/sessions/{session_id}/layout.rrd', f'{origin}/sessions/{session_id}/files/phone.rrd']
+            assert final[viewer_index] == {'__type__': 'update'}
             assert gradio_call(client, 'refresh_capture', refresh_values)[viewer_index] == {'__type__': 'update'}
+        phone_id: int = next(c['id'] for c in config['components'] if c['props'].get('label') == 'Phones (select one to four)')
+        assert 'value' not in final[refresh_outputs.index(phone_id)]
         delete_id: int = next(c['id'] for c in config['components'] if c['props'].get('label') == 'Phone copy')
         assert 'value' not in final[refresh_outputs.index(delete_id)]
         failed_id: str = gradio_call(client, 'start_capture', [['phone'], False, False])[0]

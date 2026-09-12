@@ -85,6 +85,7 @@ beartype = ">=0.22.9,<0.23"
 tyro = ">=1.0.15,<2"
 pyserde = ">=0.24"
 orjson = ">=3.9"
+datafusion = "==54.0.0"
 
 [target.osx-arm64.dependencies]
 rust = "==1.96.0"

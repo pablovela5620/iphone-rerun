@@ -1,6 +1,6 @@
 # ADR 0001: MCAP is the device-local master recording format
 
-**Status:** Accepted (2026-07-13, revalidated by the V4 writer spike)
+**Status:** Superseded by [ADR 0002](0002-device-local-rrd.md) on 2026-09-08. Retained as historical context.
 
 ## Context
 

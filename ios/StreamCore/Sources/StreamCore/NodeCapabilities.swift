@@ -1,4 +1,3 @@
-import SensorProto
 
 public struct NodeStreamCapability: Sendable, Equatable {
     public var streamID: String
@@ -70,32 +69,7 @@ public struct NodeCapabilities: Sendable, Equatable {
         }
     }
 
-    var protobuf: IphoneRerun_V1_NodeCapabilities {
-        var result = IphoneRerun_V1_NodeCapabilities()
-        result.streams = streams.map { capability in
-            var stream = IphoneRerun_V1_StreamCapability()
-            stream.streamID = capability.streamID
-            stream.supported = capability.supported
-            stream.detail = capability.detail
-            return stream
-        }
-        return result
-    }
 
-    func initialAppliedConfiguration() -> IphoneRerun_V1_AppliedConfiguration {
-        var configuration = IphoneRerun_V1_AppliedConfiguration()
-        configuration.streams = streams.map { capability in
-            var applied = IphoneRerun_V1_AppliedStreamConfig()
-            applied.streamID = capability.streamID
-            applied.supported = capability.supported
-            applied.detail = capability.detail
-            applied.enabled = capability.supported
-                && !capability.streamID.hasPrefix(NodeRuntimeStream.depthPrefix)
-                && capability.streamID != NodeRuntimeStream.confidence
-            return applied
-        }
-        return configuration
-    }
 }
 
 public enum NodeRuntimeStream {

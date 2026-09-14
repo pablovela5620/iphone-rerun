@@ -1,5 +1,4 @@
 import AVFoundation
-import SensorProto
 import StreamCore
 
 protocol CaptureSource: AnyObject, Sendable {
@@ -13,7 +12,7 @@ protocol CaptureSource: AnyObject, Sendable {
     func stop() async
     func requestKeyframe()
     func setDepthEnabled(_ enabled: Bool) async
-    func calibrations() async -> [IphoneRerun_V1_CameraCalibration]
+    func calibrations() async -> [CameraCalibration]
     func configureRuntimeCallbacks(
         submissions: CaptureRuntimeSubmissions,
         onEncoded: @escaping @Sendable () -> Void,

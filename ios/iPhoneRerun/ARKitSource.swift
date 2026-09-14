@@ -1,6 +1,5 @@
 import ARKit
 import Foundation
-import SensorProto
 import StreamCore
 import Synchronization
 
@@ -25,7 +24,7 @@ extension ARKitSource: CaptureSource {
         )
     }
 
-    func calibrations() async -> [IphoneRerun_V1_CameraCalibration] { [] }
+    func calibrations() async -> [CameraCalibration] { [] }
 
     func configureRuntimeCallbacks(
         submissions: CaptureRuntimeSubmissions,

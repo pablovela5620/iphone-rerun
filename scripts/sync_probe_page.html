@@ -1,42 +1,73 @@
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>sync probe</title>
+<html lang="en"><head><meta charset="utf-8"><title>Camera synchronization clock</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-  html,body{margin:0;height:100%;background:#000;cursor:none;overflow:hidden}
-  #flash{position:fixed;inset:0;background:#000}
-  #clock{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
-         font:700 22vw "SF Mono","Menlo",monospace;color:#fff;letter-spacing:.05em;
-         font-variant-numeric:tabular-nums}
-  #label{position:fixed;bottom:4vh;width:100%;text-align:center;color:#666;font:400 3vh monospace}
+html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}
+canvas{display:block;width:100%;height:100%}
+button{position:fixed;right:18px;bottom:18px;padding:12px 20px;font:16px system-ui;
+background:#222;color:white;border:1px solid #888;border-radius:8px}
+:fullscreen button{display:none}:fullscreen{cursor:none}
 </style></head><body>
-<div id="flash"></div>
-<div id="clock">00.00</div>
-<div id="label">sync probe — clock: seconds.centiseconds · flash every 2 s</div>
+<canvas aria-label="Elapsed millisecond clock with frame markers"></canvas>
+<button type="button">Full screen</button>
 <script>
-// Continuous centisecond clock (human evidence + drift canary) with
-// 250 ms white flashes every 2000 ms (machine gate), 12 flashes then clock only.
-const t0 = performance.now();
-const clock = document.getElementById('clock');
-const flash = document.getElementById('flash');
+// Every visible element is painted in one animation callback. Display refresh,
+// camera exposure, and rolling shutter limit precision, not the clock digits.
+const canvas = document.querySelector('canvas');
+const context = canvas.getContext('2d');
+const start = performance.now();
+let frame = 0;
 const log = [];
-function tick() {
-  const s = (performance.now() - t0) / 1000;
-  clock.textContent = (Math.floor(s) % 100).toString().padStart(2, '0') + '.' +
-                      Math.floor((s % 1) * 100).toString().padStart(2, '0');
+let previousPulse = -1;
+window.syncProbe = { log, marker: '16-bit Gray code, MSB first, black/white reference cells' };
+document.querySelector('button').onclick = () => document.documentElement.requestFullscreen();
+function marker(y, height, gray) {
+  const cell = canvas.width / 20;
+  // Quiet black margins, then black and white reference cells, then 16 bits.
+  context.fillStyle = '#000';
+  context.fillRect(0, y, canvas.width, height);
+  context.fillStyle = '#fff';
+  context.fillRect(2 * cell, y, cell, height);
+  for (let bit = 0; bit < 16; bit++) {
+    context.fillStyle = ((gray >>> (15 - bit)) & 1) ? '#fff' : '#000';
+    context.fillRect((3 + bit) * cell, y, cell + 0.5, height);
+  }
+}
+function tick(now) {
+  const elapsed = now - start;
+  const width = innerWidth;
+  const height = innerHeight;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width; canvas.height = height;
+  }
+  frame = (frame + 1) & 65535;
+  // Repeat pulses indefinitely so a late-starting capture still has evidence.
+  const pulse = Math.floor(Math.max(0, elapsed - 3000) / 2000);
+  const flash = elapsed >= 3000 && (elapsed - 3000) % 2000 < 250;
+  if (flash && pulse !== previousPulse) {
+    previousPulse = pulse;
+    log.push({pulse, elapsed_ms: elapsed, epoch_ms: performance.timeOrigin + now, frame});
+    if (log.length > 3600) log.shift();
+  }
+  context.fillStyle = flash ? '#fff' : '#000';
+  context.fillRect(0, 0, width, height);
+  context.fillStyle = flash ? '#000' : '#fff';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  context.font = `700 ${width * 0.155}px Menlo,monospace`;
+  const seconds = Math.floor(elapsed / 1000) % 1000;
+  const millis = Math.floor(elapsed % 1000);
+  const text = `${String(seconds).padStart(3,'0')}.${String(millis).padStart(3,'0')}`;
+  context.fillText(text, width / 2, height * 0.47);
+  context.font = `${Math.min(width * 0.022, height * 0.045)}px Menlo,monospace`;
+  context.fillText(`seconds.milliseconds    FRAME ${String(frame).padStart(5,'0')}`, width / 2, height * 0.69);
+  context.font = `${Math.min(width * 0.016, height * 0.033)}px Menlo,monospace`;
+  context.fillText('Same TV frame should match in both camera views', width / 2, height * 0.79);
+  const gray = frame ^ (frame >>> 1);
+  marker(height * 0.05, height * 0.1, gray);
+  marker(height * 0.85, height * 0.1, gray);
+  window.syncProbe.current = {frame, elapsed_ms: elapsed, gray, flash, text};
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);
-let n = 0;
-function fire() {
-  if (n >= 12) { console.log(JSON.stringify(log)); return; }
-  n += 1;
-  flash.style.background = '#fff';
-  clock.style.visibility = 'hidden';
-  log.push({flash: n, on_epoch_ms: performance.timeOrigin + performance.now()});
-  setTimeout(() => {
-    flash.style.background = '#000';
-    clock.style.visibility = 'visible';
-    setTimeout(fire, 1750);
-  }, 250);
-}
-setTimeout(fire, 3000);
 </script></body></html>

@@ -8,8 +8,9 @@ from typing import Final
 
 import av
 import numpy as np
+from PIL import Image, ImageStat
 
-from iphone_rerun.samples import VideoSampleEvent
+from iphone_rerun.sync_probe.capture_load import EncodedVideoSample
 
 
 BRIGHT_REFERENCE_PERCENTILE: Final[float] = 99.0
@@ -50,7 +51,7 @@ def detect_flash_onsets(
     The point estimate treats the decoded PTS as the exposure midpoint and
     the frame period as the exposure duration: a normalized luma fraction of
     one places onset at the leading edge, and zero at the trailing edge.
-    Neither assumption is proven by today's MCAP payload, so every onset
+    Neither assumption is proven by the recorded video timestamps, so every onset
     carries half a frame period of uncertainty. AVFoundation exposure start
     and duration metadata would replace both assumptions when recorded.
 
@@ -115,65 +116,41 @@ def detect_flash_onsets(
     return onsets
 
 
-def decode_luma_frames(events: Sequence[VideoSampleEvent]) -> list[LumaFrame]:
-    """Decode Annex-B video access units and calculate mean luma per frame.
+def decode_luma_frames(
+    events: Sequence[EncodedVideoSample], *, region: tuple[float, float, float, float] | None = None,
+) -> list[LumaFrame]:
+    """Decode H.264 access units on the stored shared timeline.
 
-    Args:
-        events: Time-ordered video events from one node and logical stream.
-
-    Returns:
-        Decoded frame midpoints in node time with mean grayscale luma.
+    Invalid compressed frames raise an error: a corrupt master must not silently
+    pass synchronization analysis after affected frames are discarded.
     """
-    ordered_events: list[VideoSampleEvent] = sorted(
-        events,
-        key=lambda event: (
-            event.stream_epoch,
-            event.source_timestamp_ns,
-            event.sequence,
-        ),
-    )
-    luma_frames: list[LumaFrame] = []
-    decoder: av.CodecContext | None = None
-    decoder_key: tuple[int, int] | None = None
+    ordered: list[EncodedVideoSample] = sorted(events, key=lambda event: event.timestamp_ns)
+    frames: list[LumaFrame] = []
+    decoder: av.CodecContext = av.CodecContext.create("h264", "r")
 
-    def append_frames(decoded_frames: Sequence[av.VideoFrame]) -> None:
-        """Reduce decoded gray frames while preserving packet timestamps."""
-        decoded_frame: av.VideoFrame
-        for decoded_frame in decoded_frames:
-            if decoded_frame.pts is None or decoded_frame.time_base is None:
-                continue
-            midpoint_ns: int = round(
-                decoded_frame.pts * decoded_frame.time_base * 1_000_000_000
-            )
-            gray_hw: np.ndarray = decoded_frame.to_ndarray(format="gray")
-            mean_luma: float = float(np.mean(gray_hw, dtype=np.float64))
-            luma_frames.append(
-                LumaFrame(midpoint_ns=midpoint_ns, mean_luma=mean_luma)
-            )
+    def append_frames(decoded: Sequence[av.VideoFrame]) -> None:
+        """Reduce real decoded pixels while preserving nanosecond timestamps."""
+        frame: av.VideoFrame
+        for frame in decoded:
+            if frame.pts is None or frame.time_base is None:
+                raise ValueError("decoded frame has no timestamp")
+            image: Image.Image = frame.to_image().convert("L")
+            if region is not None:
+                left, top, right, bottom = region
+                if not 0.0 <= left < right <= 1.0 or not 0.0 <= top < bottom <= 1.0:
+                    raise ValueError("region must be normalized left,top,right,bottom within the image")
+                image = image.crop((round(left * image.width), round(top * image.height), round(right * image.width), round(bottom * image.height)))
+            frames.append(LumaFrame(
+                midpoint_ns=round(frame.pts * frame.time_base * 1_000_000_000),
+                mean_luma=float(ImageStat.Stat(image).mean[0]),
+            ))
 
-    def flush_decoder(active_decoder: av.CodecContext) -> None:
-        """Flush delayed frames while tolerating a truncated final access unit."""
-        try:
-            append_frames(active_decoder.decode(None))
-        except av.error.InvalidDataError:
-            pass
-
-    event: VideoSampleEvent
-    for event in ordered_events:
-        event_decoder_key: tuple[int, int] = (event.stream_epoch, event.codec_config_id)
-        if decoder is None or event_decoder_key != decoder_key:
-            if decoder is not None:
-                flush_decoder(decoder)
-            decoder = av.CodecContext.create("h264", "r")
-            decoder_key = event_decoder_key
+    event: EncodedVideoSample
+    for event in ordered:
         packet: av.Packet = av.Packet(event.payload)
-        packet.pts = event.source_timestamp_ns
-        packet.dts = event.source_timestamp_ns
+        packet.pts = event.timestamp_ns
+        packet.dts = event.timestamp_ns
         packet.time_base = Fraction(1, 1_000_000_000)
-        try:
-            append_frames(decoder.decode(packet))
-        except av.error.InvalidDataError:
-            continue
-    if decoder is not None:
-        flush_decoder(decoder)
-    return sorted(luma_frames, key=lambda frame: frame.midpoint_ns)
+        append_frames(decoder.decode(packet))
+    append_frames(decoder.decode(None))
+    return sorted(frames, key=lambda frame: frame.midpoint_ns)

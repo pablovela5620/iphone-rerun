@@ -1,10 +1,9 @@
-import SensorProto
 import simd
 
 /// Wire-ready pose and intrinsics extracted from one ARKit camera frame.
 /// Matrix interpretation is pinned by docs/arkit-conventions.md.
 public struct ARKitFrameMetadata: Sendable, Equatable {
-    public let world: IphoneRerun_V1_WorldPose
+    public let world: WorldPose
     public let depth: ArkitDepthFrame?
 
     public init(
@@ -16,7 +15,7 @@ public struct ARKitFrameMetadata: Sendable, Equatable {
     ) {
         let rotation = simd_quatf(transform).vector
 
-        var world = IphoneRerun_V1_WorldPose()
+        var world = WorldPose()
         world.translationX = Double(transform.columns.3.x)
         world.translationY = Double(transform.columns.3.y)
         world.translationZ = Double(transform.columns.3.z)
@@ -25,7 +24,7 @@ public struct ARKitFrameMetadata: Sendable, Equatable {
         world.quaternionZ = Double(rotation.z)
         world.quaternionW = Double(rotation.w)
 
-        var cameraIntrinsics = IphoneRerun_V1_CameraIntrinsics()
+        var cameraIntrinsics = CameraIntrinsics()
         cameraIntrinsics.fx = Double(intrinsics.columns.0.x)
         cameraIntrinsics.fy = Double(intrinsics.columns.1.y)
         cameraIntrinsics.cx = Double(intrinsics.columns.2.x)

@@ -20,8 +20,6 @@ targets:
     dependencies:
       - package: StreamCore
         product: StreamCore
-      - package: StreamCore
-        product: SensorProto
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.iPhoneRerun
@@ -30,6 +28,8 @@ targets:
     info:
       path: iPhoneRerun/Info.plist
       properties:
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         NSCameraUsageDescription: Streams the rear ultra-wide camera to the Rerun coordinator on your Mac.
         NSLocalNetworkUsageDescription: Finds and connects to the Rerun coordinator on your local network.
         NSMotionUsageDescription: Motion data orients the camera rig in the live 3D view.

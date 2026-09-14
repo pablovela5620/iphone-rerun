@@ -21,6 +21,9 @@ enum DepthEncoding {
   // Packed little-endian IEEE-754 float32, one value per pixel, meters.
   // Used by the local master (V4), not the V3 live path.
   DEPTH_ENCODING_FLOAT32_METERS_LE = 2;
+  // Lossless 16-bit grayscale PNG; integer values are millimeters.
+  // row_stride_bytes describes the decoded packed rows (width * 2).
+  DEPTH_ENCODING_PNG_UINT16_MILLIMETERS = 3;
 }
 
 message DepthSample {

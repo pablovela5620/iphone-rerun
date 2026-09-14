@@ -3,7 +3,7 @@ import Network
 import StreamCore
 
 /// Discovers the coordinator over Bonjour and resolves service endpoints to
-/// the concrete host/port required by the gRPC transport.
+/// the concrete host/port required by the control connection.
 final class DiscoveryClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.emve.iphonererun.discovery")
     private var browser: NWBrowser?
@@ -79,7 +79,7 @@ final class DiscoveryClient: @unchecked Sendable {
         resolve(endpoint)
     }
 
-    /// Renders a resolved host in a form the gRPC dialer accepts. Network
+    /// Renders a resolved host in a form the control client accepts. Network
     /// framework attaches the resolving interface as a "%en0" scope suffix,
     /// which is meaningless for same-subnet IPv4 routing and unparseable as
     /// a DNS target.

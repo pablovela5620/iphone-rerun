@@ -1,0 +1,4 @@
+module CRerunBridge {
+    header "RerunBridge.h"
+    export *
+}

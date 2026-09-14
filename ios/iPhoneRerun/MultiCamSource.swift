@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import SensorProto
 import StreamCore
 import Synchronization
 import simd
@@ -117,8 +116,8 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let width: UInt32
         let height: UInt32
 
-        var proto: IphoneRerun_V1_CameraIntrinsics {
-            var value = IphoneRerun_V1_CameraIntrinsics()
+        var proto: CameraIntrinsics {
+            var value = CameraIntrinsics()
             value.fx = Double(fx)
             value.fy = Double(fy)
             value.cx = Double(cx)
@@ -297,7 +296,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         return lidarVideoFormat(for: lidar, ultraWide: ultraWide) != nil
     }
 
-    func calibrations() async -> [IphoneRerun_V1_CameraCalibration] {
+    func calibrations() async -> [CameraCalibration] {
         for _ in 0..<50 {
             let values = await intrinsicsSnapshot()
             if let wide = values.0, let ultraWide = values.1 {
@@ -338,7 +337,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         ultraWide: FirstFrameIntrinsics,
         depth: FirstFrameIntrinsics?,
         extrinsic: [Float]?
-    ) -> [IphoneRerun_V1_CameraCalibration] {
+    ) -> [CameraCalibration] {
         let revision = calibrationRevision.withLock { value in
             precondition(value < UInt32.max, "calibration revision exhausted")
             value += 1
@@ -365,7 +364,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         )
         var calibrations = [wideCalibration, ultraWideCalibration]
         if let depth {
-            var depthCalibration = IphoneRerun_V1_CameraCalibration()
+            var depthCalibration = CameraCalibration()
             depthCalibration.streamID = NodeRuntimeStream.depthLidar
             depthCalibration.intrinsics = depth.proto
             depthCalibration.calibrationID = revision

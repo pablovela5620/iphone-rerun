@@ -1,153 +1,62 @@
-"""Serve or analyze the hybrid clock-and-flash synchronization probe.
+"""Analyze the shared video timeline directly from downloaded phone RRD files.
 
-Usage:
-    pixi run sync-probe serve --port 8765
-    pixi run sync-probe analyze --accepted coordinator-recordings/accepted
-    pixi run sync-probe analyze --accepted coordinator-recordings/accepted --json sync-probe.json
-
-Open the URL printed by ``serve`` in kiosk/fullscreen mode on the TV. Record
-the page with at least two nodes, stop the capture, wait for accepted MCAP
-segments and ``sync_report.json`` sidecars, then run ``analyze`` on that
-capture store's ``accepted`` directory. The command exits nonzero when the
-coverage falls below 80 percent or the worst observed delta plus mapping and
-exposure-timing uncertainty exceeds 33 ms. It reports the 10 ms target with
-the same uncertainty arithmetic.
+Display the clock at:
+https://pablos-4800gt.ilish-ruler.ts.net:8768/iphone-rerun/camera-sync-clock.html
+The clock source is scripts/sync_probe_page.html; generated copies belong under
+/tmp/fleet-artifacts, not a new local HTTP server.
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
-from socket import gethostname
-from typing import Annotated, TypeAlias
 
 import tyro
 
-from iphone_rerun.sync_probe import (
-    CaptureProbeAnalysis,
-    analyze_capture,
-    write_analysis_json,
-)
-
-PAGE_PATH: Path = Path(__file__).with_name("sync_probe_page.html")
-
-
-@dataclass(frozen=True, slots=True)
-class Serve:
-    """Serve the self-contained probe page for a kiosk display."""
-
-    port: int = 8765
-    """Local HTTP port."""
-    host: str = "0.0.0.0"
-    """Bind address; the printed URL uses the machine hostname for wildcards."""
+from iphone_rerun.sync_probe import CaptureProbeAnalysis, analyze_capture, write_analysis_json
 
 
 @dataclass(frozen=True, slots=True)
 class Analyze:
-    """Analyze accepted per-node MCAP recordings for flash alignment."""
+    """Compare real flash events from two or more camera recordings."""
 
-    accepted: Path
-    """Capture store's accepted directory containing recording subdirectories."""
-    capture_id: str | None = None
-    """Capture id to select if accepted contains reports from several captures."""
+    recordings: list[Path]
+    """One combined RRD or the individual downloaded phone RRDs."""
+    timeline: str = "video"
+    """Already synchronized RRD timeline; do not use device-local source time."""
     stream_id: str | None = None
-    """Video stream override; defaults to wide, then ultrawide."""
-    threshold_fraction: float = 0.5
-    """Normalized dark-to-bright luma crossing threshold."""
+    """Optional entity path suffix selecting one video stream per node."""
+    regions_json: Path | None = None
+    """JSON mapping node IDs to normalized [left,top,right,bottom] TV crops."""
     start_seconds: float = 0.0
-    """Seconds after the first coordinator-mapped frame to begin analysis."""
     duration_seconds: float | None = None
-    """Optional probe-window duration in seconds."""
-    json: Path | None = None
-    """Optional JSON evidence output path."""
-
-
-Command: TypeAlias = (
-    Annotated[Serve, tyro.conf.subcommand("serve")]
-    | Annotated[Analyze, tyro.conf.subcommand("analyze")]
-)
-
-
-def serve(arguments: Serve) -> None:
-    """Serve the vendored probe page until interrupted."""
-    handler: Callable[..., SimpleHTTPRequestHandler] = partial(
-        SimpleHTTPRequestHandler,
-        directory=str(PAGE_PATH.parent),
-    )
-    server: ThreadingHTTPServer = ThreadingHTTPServer(
-        (arguments.host, arguments.port),
-        handler,
-    )
-    display_host: str = arguments.host
-    if display_host in {"0.0.0.0", "::"}:
-        display_host = gethostname() or "localhost"
-    actual_port: int = int(server.server_address[1])
-    print(
-        f"Open http://{display_host}:{actual_port}/{PAGE_PATH.name} in kiosk mode",
-        flush=True,
-    )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-
-
-def analyze(arguments: Analyze) -> bool:
-    """Analyze one accepted capture and print gate evidence."""
-    result: CaptureProbeAnalysis = analyze_capture(
-        arguments.accepted,
-        capture_id=arguments.capture_id,
-        stream_id=arguments.stream_id,
-        threshold_fraction=arguments.threshold_fraction,
-        start_seconds=arguments.start_seconds,
-        duration_seconds=arguments.duration_seconds,
-    )
-    if arguments.json is not None:
-        write_analysis_json(arguments.json, result)
-    flash_delta_ms: float
-    for flash in result.comparison.flashes:
-        flash_delta_ms = flash.delta_ns / 1_000_000.0
-        uncertainty_ms: float = flash.combined_uncertainty_ns / 1_000_000.0
-        adjusted_delta_ms: float = flash.adjusted_delta_ns / 1_000_000.0
-        print(
-            f"flash {flash.flash_index}: observed {flash_delta_ms:.2f} ms + "
-            f"uncertainty {uncertainty_ms:.2f} ms = {adjusted_delta_ms:.2f} ms"
-        )
-    verdict: str = "PASS" if result.comparison.passed else "FAIL"
-    target: str = "met" if result.comparison.target_met else "missed"
-    print(
-        f"{verdict}: observed mean {result.comparison.mean_delta_ns / 1_000_000.0:.2f} ms, "
-        f"observed max {result.comparison.max_delta_ns / 1_000_000.0:.2f} ms, "
-        f"uncertainty-adjusted max "
-        f"{result.comparison.max_adjusted_delta_ns / 1_000_000.0:.2f} ms "
-        f"(gate {result.comparison.threshold_ns / 1_000_000.0:.2f} ms; "
-        f"target {result.comparison.target_ns / 1_000_000.0:.2f} ms {target}; "
-        f"coverage {'met' if result.comparison.coverage_passed else 'missed'})",
-        flush=True,
-    )
-    reason: str
-    for reason in result.comparison.failure_reasons:
-        print(f"reason: {reason}", flush=True)
-    if arguments.json is not None:
-        print(f"JSON evidence: {arguments.json}", flush=True)
-    return result.comparison.passed
+    output: Path | None = None
+    """Optional JSON evidence report."""
 
 
 def main() -> None:
-    """Dispatch the selected sync-probe mode."""
-    command: Command = tyro.cli(Command)
-    if isinstance(command, Serve):
-        serve(command)
-        return
-    try:
-        passed: bool = analyze(command)
-    except (OSError, ValueError) as error:
-        print(f"sync-probe: {error}", flush=True)
-        raise SystemExit(2) from None
-    if not passed:
+    """Decode actual RRD video, report observed timing and its uncertainty."""
+    arguments: Analyze = tyro.cli(Analyze)
+    regions: dict[str, tuple[float, float, float, float]] | None = None
+    if arguments.regions_json is not None:
+        values: dict[str, list[float]] = json.loads(arguments.regions_json.read_text())
+        if any(len(region) != 4 for region in values.values()):
+            raise ValueError("each region must contain left,top,right,bottom")
+        regions = {node: (region[0], region[1], region[2], region[3]) for node, region in values.items()}
+    result: CaptureProbeAnalysis = analyze_capture(
+        arguments.recordings, timeline=arguments.timeline, stream_id=arguments.stream_id,
+        start_seconds=arguments.start_seconds, duration_seconds=arguments.duration_seconds,
+        regions_by_node=regions,
+    )
+    if arguments.output is not None:
+        write_analysis_json(arguments.output, result)
+    print(f"Decoded frames: { {node: evidence.frame_count for node, evidence in result.nodes.items()} }")
+    print(f"Matched flashes: {len(result.comparison.flashes)}")
+    print(f"Observed maximum: {result.comparison.max_delta_ns / 1e6:.2f} ms")
+    print(f"Uncertainty-adjusted maximum: {result.comparison.max_adjusted_delta_ns / 1e6:.2f} ms")
+    print("PASS" if result.comparison.passed else "FAIL")
+    for reason in result.comparison.failure_reasons:
+        print(reason)
+    if not result.comparison.passed:
         raise SystemExit(1)
 
 

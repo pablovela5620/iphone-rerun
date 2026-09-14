@@ -1,207 +1,75 @@
 # iphone-rerun
 
-An iPhone live-streams its sensors — hardware-encoded H.264 video, poses,
-IMU, LiDAR depth — into a [Rerun](https://rerun.io) viewer embedded in a
-Gradio coordinator, while simultaneously recording everything on-device
-into MCAP as the authoritative master. The phone discovers the coordinator
-over Bonjour, connects one gRPC/HTTP2 channel, and reconnects on its own
-through coordinator restarts and app relaunches; capture starts and stops
-only from the coordinator's UI.
+Record one to four iPhones into a shared Rerun viewer. Each phone saves its own RRD; optional live preview goes to a macOS or Linux coordinator. Rerun is pinned to **0.37.1**.
 
-| iPhone 12 mini — ARKit (world, camera, IMU) | iPhone 12 mini — dual (rig, wide, ultrawide) |
-| --- | --- |
-| ![arkit live](https://github.com/pablovela5620/iphone-rerun/blob/evidence/v45-thermo/mini1-arkit-live.png?raw=true) | ![dual live](https://github.com/pablovela5620/iphone-rerun/blob/evidence/v45-thermo/mini1-dual-live.png?raw=true) |
+## Run the coordinator
 
-| iPhone 16 Pro — ARKit + LiDAR depth + confidence | iPhone 16 Pro — dual + LiDAR depth |
-| --- | --- |
-| ![arkit depth](https://github.com/pablovela5620/iphone-rerun/blob/evidence/v45-thermo/16pro-arkit-depth-live.png?raw=true) | ![dual lidar](https://github.com/pablovela5620/iphone-rerun/blob/evidence/v45-thermo/16pro-dual-lidar-live.png?raw=true) |
+Prerequisites: [Pixi](https://pixi.sh), phones with the app installed, an existing Rerun catalog server that can read the coordinator’s recording files, and a local network that allows Bonjour/mDNS between the phones and coordinator. Linux also needs an active system `avahi-daemon`; Pixi supplies the Avahi client tools.
 
-## Architecture
-
-```mermaid
-flowchart LR
-  subgraph Phone["iPhone sensor node (Swift)"]
-    direction TB
-    SRC["CaptureSource<br/>(ARKitSource | MultiCamSource)"]
-    ENC["H264Encoders + IMU<br/>+ optional depth"]
-    RT["NodeRuntime<br/>one StreamChannel per stream"]
-    PRE["on-screen previews<br/>(camera + turbo depth)"]
-    REC["LocalRecorder<br/>MCAP segments + manifest"]
-    TA["TransferAgent<br/>resumable upload"]
-    SRC --> ENC --> RT
-    SRC --> PRE
-    RT --> REC --> TA
-  end
-
-  subgraph Coordinator["Coordinator (Python)"]
-    direction TB
-    ADV["mDNS advertiser<br/>single-coordinator election"]
-    GRPC["CoordinatorServer :50051"]
-    ADM["admission ledger<br/>+ sample validation"]
-    LOGQ["bounded logging queue"]
-    RR["VideoLogger facade<br/>(arkit | dual loggers, blueprints)"]
-    UI["Gradio UI + embedded viewer :7860"]
-    ACC["accepted/ recording store"]
-    ST["health → status.json (1 Hz)"]
-    GRPC --> ADM --> LOGQ --> RR --> UI
-    GRPC --> ST
-    GRPC --> ACC
-  end
-
-  ADV -. "Bonjour _iphone-rerun._tcp" .-> SRC
-  RT <--> |"Control (bidi): hello/welcome, Start/Stop,<br/>Configure, status, calibration report"| GRPC
-  RT --> |"5 sample-stream RPCs:<br/>video · pose · imu · depth · confidence"| GRPC
-  TA --> |"ReportInventory + UploadSegment"| GRPC
-```
-
-- **The wire contract is the proto tree** (`proto/iphone_rerun/v1/`, protocol
-  version 5, no negotiation — mismatches fail the handshake loudly). Bindings
-  for both languages are generated and committed; `pixi run codegen`
-  regenerates and CI rejects drift.
-- **Every sample carries a full identity**: node, stream, coordinator session,
-  stream epoch, per-epoch sequence, capture id, monotonic source timestamp,
-  clock domain. Poses are honest at the schema level — `PoseSample` is a
-  `oneof` of `WorldPose` (translation + quaternion + exact-frame intrinsics)
-  or `DeviceAttitude` (quaternion only). Camera calibrations travel once per
-  epoch on Control: pinhole intrinsics per stream plus an optional `Mat4`
-  factory extrinsic — absent when the device cannot vouch for one.
-- **Live is disposable, the recording is not.** The live path uses bounded
-  drop-oldest queues so capture never waits on the network, and drops surface
-  as visible sequence gaps. The on-device MCAP recorder sits before those
-  queues and misses nothing that was captured.
-
-## Capture modes
-
-ARKit and any second capture session evict each other at the OS level
-(probed on-device, both start orders — `docs/v4.5-dual-camera-probe.md`),
-so poses and dual-camera capture are a per-capture choice:
-
-| | **Dual camera** (default) | **ARKit** |
-| --- | --- | --- |
-| video | `video/wide` + `video/ultrawide`, 720p30 each | `video/wide` (from the ARKit frame) |
-| pose | `pose/motion` — gravity-referenced attitude, 30 Hz (yaw arbitrary, no translation) | `pose/arkit` — full 6-DoF world pose + per-frame intrinsics |
-| depth | `depth/lidar` on LiDAR hardware (optional) | `depth/arkit` scene depth (optional) |
-| confidence | — (AVFoundation exposes none) | `confidence/arkit` per-pixel classes (optional) |
-| imu | `imu/motion`, 100 Hz | `imu/motion`, 100 Hz |
-| calibration | intrinsics per camera + factory wide→ultrawide extrinsic (`Mat4`) | intrinsics ride each pose |
-| viewer | gravity-aligned rig with calibrated frustums | world view, trajectory, posed video |
-
-Video, pose, depth, and confidence from one ARKit frame share a capture id,
-so they associate exactly — never by timestamp. In dual mode the wide leg
-upgrades to the LiDAR depth camera when the hardware supports pairing it
-with the ultra-wide, and depth geometry comes exclusively from the
-`AVDepthData` calibration on the wire; uncalibrated depth logs 2D-only.
-Offline pose derivation for dual captures (VIO on wide + IMU) is future
-work; the recorded master carries everything it needs.
-
-The phone's screen shows the live wide camera and, when depth flows, a
-turbo-colorized depth pane — both fed through one-slot latest-frame handoffs
-strictly after encoder submission, so a slow display can only drop preview
-frames, never stall capture:
-
-| camera preview | depth pane |
-| --- | --- |
-| ![camera preview](https://github.com/pablovela5620/iphone-rerun/blob/evidence/v45-phone-preview/02-demo-frames-rendering.png?raw=true) | ![depth preview](https://github.com/pablovela5620/iphone-rerun/blob/evidence/v45-depth-preview/01-depth-pane-simulator.png?raw=true) |
-
-## Recording, transfer, replay
-
-The phone is the recorder of record: every captured sample is written
-on-device into chunked, CRC'd protobuf MCAP segments (official Swift writer;
-each schema embeds the `FileDescriptorSet` that wrote it), independent of
-the network.
-
-```mermaid
-flowchart LR
-  CAP["capture<br/>(new epoch per Start)"] --> ING["RecorderIngress<br/>ordered, byte-bounded"]
-  ING --> SEG["MCAP .partial segment<br/>video gated to first keyframe"]
-  SEG --> SEAL["seal at ~30 s / 256 MiB:<br/>fsync · magic check · SHA-256"]
-  SEAL --> UP["TransferAgent: resume from<br/>durable offset, yields to live"]
-  UP --> VER["coordinator verifies size,<br/>SHA-256, MCAP structure"]
-  VER --> OK["accepted recording store"]
-  OK --> REP["pixi run replay"]
-  REP --> RRD["derived .rrd"]
-  REP --> RECON["reconciliation.json:<br/>authoritative vs live"]
-```
-
-Interrupted partials are frozen, uploaded as recovery candidates once the
-recording completes, and recovered with the official `mcap` CLI (truthfully
-marked lossy when bytes were lost). Replay reads accepted segments only —
-including recordings made by older builds, decoded through their embedded
-schema descriptors — and the reconciliation report quantifies exactly what
-the disposable live path missed. `docs/adr/0001-mcap-local-master.md`
-records the format decision.
-
-## Using it
+From the repository root:
 
 ```sh
-pixi run app                 # coordinator + web UI on 0.0.0.0:7860 (run unsandboxed)
-pixi run ios-build           # xcodegen + xcodebuild for the dev phone
-pixi run ios-install         # devicectl install (update-in-place)
-pixi run ios-launch          # launch with console attached (default: dual mode)
-pixi run ios-launch-arkit    # launch in ARKit mode
-pixi run ios-launch-dual     # launch in dual-camera mode
-pixi run ios-terminate       # stop the app (launch fails silently if it's already running)
-pixi run replay -- --recording-id <id> --output out.rrd   # derived RRD from accepted MCAP
-pixi run sync-probe serve --port 8765                     # fullscreen flash-pattern page
-pixi run sync-probe analyze --accepted coordinator-recordings/accepted --json sync-probe.json
-pixi run check               # portable CI gate: codegen drift + python tests
-pixi run check-macos         # + swift tests and full two-language codegen check
-pixi run synthetic-client    # phone-free gRPC sensor node (full lifecycle)
-pixi run soak -- --cycles 6  # unattended restart/reconnect soak
-pixi run fetch-mcap-cli      # pinned official mcap CLI into .tools/ (recovery/doctor)
+pixi install --locked
+pixi run app --catalog-url rerun+http://dgx-spark:9988
 ```
 
-macOS prerequisite: `brew install xcodegen` (the one tool pixi cannot
-deliver on macOS today). The dev phone is discovered automatically
-(`scripts/select_device.py`); set `IPHONE_RERUN_DEVICE_UDID` to pin one.
+Open **http://localhost:7860/** in Chrome **on that computer**. From another device, use the coordinator's private reverse-proxy URL, if configured—for example, `https://<coordinator-magicdns-name>:7860/`. `localhost` on another device does not reach the coordinator. The UI listens only on loopback.
 
-**Workflow.** Start the coordinator, launch the app on the phone (the mode
-is fixed per launch), and open `http://localhost:7860`. Phones connect on
-their own and remain visible in the **Nodes** table across disconnects.
-**Start capture** and **Stop capture** are session-scoped broadcasts to all
-participating nodes. Every Start opens a fresh viewer recording under an
-application id derived from the sorted node-mode multiset (for example,
-`iphone-rerun-arkit+dual`), preserving a layout compatible with that exact
-capture composition.
+If the default preview port is occupied:
 
-Coordinator state mirrors to `/tmp/iphone-rerun-status.json` once per
-second. Schema 8 has top-level `session_id`, `capture`,
-`viewer_recording_id`, and persistent `nodes`; each node carries lifecycle,
-per-stream rates/drops/ages, latency, capabilities/configuration,
-thermal/battery, recording state, calibrations, and clock-sync quality.
-Protocol v6 adds periodic `TimePing`/`TimePong` exchange; the node list shows
-the resulting offset and uncertainty. Each accepted recording also receives
-a `sync_report.json` with the capture/session ids, per-node affine mapping
-history, drift and uncertainty, freshness, and flagged quality failures.
+```sh
+pixi run app --grpc-port 9877
+```
 
-For an optical cross-check, serve the sync-probe page fullscreen, capture it
-with at least two nodes, then run `sync-probe analyze` over the accepted
-tree. Analysis applies the mapping valid at each flash, reports unmatched
-coverage, and gates the observed delta plus mapping/exposure uncertainty at
-33 ms while reporting the 10 ms target separately.
+The app connects to the supplied catalog server; it does not start or stop one. The default catalog URL is `rerun+http://127.0.0.1:9988`. The catalog server must be able to read the recording paths (run on the same host or use shared storage).
 
-For unattended automation only,
-`IPHONE_RERUN_AUTO_START=1 pixi run app` restores handshake-triggered
-capture (note: the embedded live view still attaches on the UI's Start).
+Only one coordinator should advertise on the LAN. To switch from the Mac to Linux or back, finish capture and downloads, stop the old coordinator with **Ctrl+C**, then start the new one. Allow a few seconds for discovery to update; reopen the phone app if it keeps reconnecting to the old host.
 
-## Platforms & operational notes
+## Capture
 
-Supported coordinator platforms: macOS ARM64, Linux x86_64, Linux ARM64
-(pixi-declared and exercised in CI). Linux discovery requires avahi-utils
-plus a running avahi-daemon; `IPHONE_RERUN_NO_ADVERTISE=1` is the explicit
-synthetic/CI opt-out — advertising is never silently disabled. A second
-coordinator on the same network refuses to start (owner-election over
-mDNS, best-effort); `IPHONE_RERUN_ALLOW_MULTIPLE_COORDINATORS=1` overrides.
+1. Open the app on each phone. Allow **Camera**, **Local Network**, and **Motion** access when requested. Keep the app open.
+2. Choose **ARKit** for color, LiDAR depth, and tracked camera motion, or **Dual camera** for wide/ultra-wide capture. Hardware support varies; the tested phones are iPhone 12 Pro devices. Mode changes are disabled during capture.
+3. In the browser, select **one to four phones**. Wait for them to be ready and clock-synchronized; **Start capture** then becomes available.
+4. Set **Live preview** (default on) and **Include confidence** (default off), then click **Start capture**. Membership and settings stay fixed during capture. Start and Stop are browser controls, not phone controls.
+5. Click **Stop capture**. Keep the phones connected while their local RRD files close and transfer. Download links appear after byte-count and SHA-256 verification. Wait until the session is finished before starting another.
+6. Select a **Saved capture** and click **View saved capture** to replay verified files through the Rerun catalog. **View live** selects the running preview. Stop leaves the last preview visible until you choose a saved capture.
+7. Use **Capture** in the viewer for cameras, depth, world, and IMU. **Recording statistics** contains recorded bandwidth, preview drops, file growth, clock uncertainty, and errors.
 
-Hard-won constraints: the dev phones are network-paired CoreDevice only,
-so phone diagnostics come from a stdout mirror via `devicectl launch
---console` (libimobiledevice cannot see them); the coordinator must run
-unsandboxed or mDNS registration and inbound connections silently fail;
-mDNS registration goes through the OS daemon (`dns-sd`/`avahi-publish`,
-supervised) because python-zeroconf stopped answering queries after ~2
-minutes.
+## Files and playback
 
-Deeper docs: `docs/arkit-conventions.md` (every ARKit frame/axis
-convention, pinned), `docs/v4.5-dual-camera-probe.md` (why ARKit + a second
-session is impossible, measured), `docs/adr/0001-mcap-local-master.md`
-(recording format decision).
+- The `iphone-captures` dataset contains one segment per capture and one layer per phone. Its shared blueprint covers the recorded phones and modes. Verified local files are re-registered after an app restart; phone-local recording sinks stay independent.
+- The coordinator stores files at `recordings/<session-id>/<phone-id>.rrd`, relative to the directory where you launched it. Switching hosts does not move earlier recordings.
+- **Download … RRD** saves a browser copy. **Download viewer layout** saves the `.rbl` blueprint.
+- For standalone replay, open all phone RRDs from the same session and its `.rbl` together in Rerun 0.37.1 or newer. The shared recording ID and `video` timeline align the phone streams.
+- Phone copies remain after transfer. **Delete a verified phone copy** requires explicit confirmation and an existing verified coordinator copy.
+
+Live preview can drop frames; the phone's local RRD is the canonical recording. Network failure does not stop local capture. A pending Stop is delivered after reconnection. For a failed transfer, reconnect the phone and use **Retry download**. Capture failures remain visible even if a partial archive arrives.
+
+## Troubleshooting
+
+- **No phones / Start disabled:** check permissions, keep the apps open, use the same LAN, and allow mDNS plus TCP **50051** (control/transfers) and **9876** (preview, or your override). On Linux, check `systemctl is-active avahi-daemon`.
+- **Another coordinator is advertising:** stop the old instance and wait for its advertisement to expire. Do not bypass the check for normal capture.
+- **Remote page cannot load:** use the configured coordinator URL, not `localhost`. The private reverse proxy must forward to `127.0.0.1:7860`; MagicDNS alone does not expose a loopback service.
+- **Recording continues after disconnect:** this is intentional. Reconnect the phone so Stop and file transfer can finish. Do not force-quit an active recording.
+
+## Build the phone app (Mac only)
+
+Xcode, XcodeGen, a development signing team, and a paired iPhone with Developer Mode are required. Building the phone app is separate from running the coordinator on Linux.
+
+```sh
+pixi install --locked
+pixi run bridge-build
+cd ios
+xcodegen generate
+open iPhoneRerun.xcodeproj
+```
+
+In Xcode, select the `iPhoneRerun` scheme, your signing team, and the paired phone, then **Run**. Repeat for each phone. CLI build/install/launch helpers are listed in [pixi.toml](pixi.toml).
+
+## Development and limits
+
+Run `pixi run test` for Python checks; on macOS, `pixi run check-macos` also runs Swift and Rust checks. See the [validation record](docs/validation-2026-09-08.md) for physical capture and Chrome pixel evidence, including Linux ARM64/DGX Spark.
+
+The phone encodes H.264 video and 16-bit PNG depth and logs directly through a Swift-to-Rust bridge. There is no MCAP or custom sensor gRPC schema. Rerun's own transport uses gRPC; a small WebSocket channel handles control and clock probes. Separate archive and bounded preview streams protect recording from network stalls. See [the architecture decision](docs/adr/0002-device-local-rrd.md).
+
+Clock alignment is not hardware-triggered exposure or spatial calibration. Only two physical phones have been field-tested; four-phone coordination has automated coverage. Disk failure or process termination can still damage a capture. The iOS Rerun build is project-tested, not an official SDK support claim. Keep the locked Gradio versions: 6.26.0 caused repeated viewer remounts in testing; the project uses 6.20.0 with `gradio-rerun==0.37.1`.

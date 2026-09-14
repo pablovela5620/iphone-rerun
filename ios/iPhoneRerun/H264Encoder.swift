@@ -121,7 +121,7 @@ final class H264Encoder: @unchecked Sendable {
         }
     }
 
-    /// Queue-confined request used by segment rotation. The next submitted
+    /// Queue-confined request for a fresh video keyframe. The next submitted
     /// frame is forced to be an IDR by VideoToolbox.
     func requestKeyframe() {
         callbackQueue.async { [weak self] in self?.forceNextKeyframe = true }

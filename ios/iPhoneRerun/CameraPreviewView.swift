@@ -78,6 +78,8 @@ final class PreviewPairContainerView: UIView {
         backgroundColor = .clear
         cameraPreview.layer.cornerRadius = 12
         depthPreview.layer.cornerRadius = 12
+        depthPreview.layer.borderWidth = 2
+        depthPreview.layer.borderColor = UIColor.white.withAlphaComponent(0.6).cgColor
         depthPreview.isAccessibilityElement = true
         depthPreview.accessibilityIdentifier = "depth-preview"
         addSubview(cameraPreview)
@@ -90,19 +92,18 @@ final class PreviewPairContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        cameraPreview.frame = bounds
         if showsDepth {
-            let spacing: CGFloat = 12
-            let availableHeight = max(0, bounds.height - spacing)
-            let cameraHeight = min(bounds.width * 9 / 16, availableHeight)
-            cameraPreview.frame = CGRect(x: 0, y: 0, width: bounds.width, height: cameraHeight)
+            // Depth is a small inset, keeping the color preview and capture controls visible.
+            let width = bounds.width * 0.32
+            let portrait = window?.windowScene?.interfaceOrientation.isPortrait ?? true
+            let height = width * (portrait ? 16.0 / 9.0 : 9.0 / 16.0)
             depthPreview.frame = CGRect(
-                x: 0,
-                y: cameraHeight + spacing,
-                width: bounds.width,
-                height: max(0, availableHeight - cameraHeight)
+                x: max(0, bounds.width - width - 12),
+                y: max(0, bounds.height - height - 12),
+                width: width, height: height
             )
         } else {
-            cameraPreview.frame = bounds
             depthPreview.frame = .zero
         }
         cameraPreview.updateDisplayGeometry()

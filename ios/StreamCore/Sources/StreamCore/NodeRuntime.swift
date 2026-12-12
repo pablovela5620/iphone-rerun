@@ -3,8 +3,8 @@ import Foundation
 import simd
 
 public actor NetworkNodeRuntime {
-    private let host: String, port: Int, identity: NodeIdentity, callbacks: NodeRuntimeCallbacks, directory: URL
-    private var socket: URLSessionWebSocketTask?
+    private let identity: NodeIdentity, callbacks: NodeRuntimeCallbacks, directory: URL
+    private var host: String, port: Int, socket: URLSessionWebSocketTask?
     private var connectionTask, statusTask, statsTask, uploadTask: Task<Void, Never>?
     private var sessionID = "", captureError = "", originNs: Int64 = 0, captureGen: UInt64 = 0, recording = false, stopped = false
     private var finalized: [String: RecordingFile] = [:]
@@ -39,6 +39,7 @@ public actor NetworkNodeRuntime {
         await stopCapture()
     }
 
+    public func updateTarget(host: String, port: Int) { self.host = host; self.port = port }
     public func reportCalibration() async { writer.calibrate(await callbacks.onProvideCalibration()) }
     public nonisolated func submitVideo(camera: String, sourceNs: Int64, keyframe: Bool, payload: Data) { writer.video(camera: camera, source: sourceNs, data: payload, keyframe: keyframe) }
     public nonisolated func submitArkitFrame(sourceNs: Int64, keyframe: Bool, payload: Data, world: WorldPose, depth: ArkitDepthFrame?) { writer.arkit(source: sourceNs, data: payload, keyframe: keyframe, world: world, depth: depth) }

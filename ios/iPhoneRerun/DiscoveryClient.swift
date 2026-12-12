@@ -50,7 +50,9 @@ final class DiscoveryClient: @unchecked Sendable {
 
     private func resolve(_ endpoint: NWEndpoint) {
         resolver?.cancel(); retryPending = false; generation += 1
-        let gen = generation, conn = NWConnection(to: endpoint, using: .tcp)
+        let params = NWParameters.tcp
+        (params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
+        let gen = generation, conn = NWConnection(to: endpoint, using: params)
         resolver = conn
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn else { return }

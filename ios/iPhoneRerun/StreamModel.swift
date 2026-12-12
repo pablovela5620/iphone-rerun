@@ -73,6 +73,12 @@ final class StreamModel {
 
     private func connect(host: String, port: Int) async {
         if let cur = currentTarget, cur == (host, port), runtime != nil { return }
+        // Keep active local capture running if Bonjour resolves a different address on coordinator restart.
+        if let runtime, captureActive {
+            currentTarget = (host, port)
+            await runtime.updateTarget(host: host, port: port)
+            return
+        }
         generation += 1; let gen = generation
         let prev = runtime; currentTarget = nil
         if let prev {

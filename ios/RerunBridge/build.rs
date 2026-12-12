@@ -8,4 +8,5 @@ fn main() {
     cc::Build::new().include(prefix.join("include")).file("src/depth.c").compile("depth");
     println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
     println!("cargo:rustc-link-lib={}aom", if ios { "static=" } else { "" });
+    if !ios { println!("cargo:rustc-link-arg=-Wl,-rpath,{}", prefix.join("lib").display()); }
 }

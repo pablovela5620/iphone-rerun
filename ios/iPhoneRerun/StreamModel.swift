@@ -28,8 +28,11 @@ enum CaptureMode: String, CaseIterable, Identifiable {
 final class StreamModel {
     private(set) var clientState: ClientState = .discovering
     private(set) var cameraGranted: Bool?
-    private(set) var framesCaptured = 0, reconnectCount = 0, samplesSent: UInt64 = 0
-    private(set) var lastError: String?, captureActive = false
+    private(set) var framesCaptured = 0
+    private(set) var reconnectCount = 0
+    private(set) var samplesSent: UInt64 = 0
+    private(set) var lastError: String?
+    private(set) var captureActive = false
 
     var mode: CaptureMode = .dual {
         didSet {
@@ -40,9 +43,15 @@ final class StreamModel {
         }
     }
 
-    private let arkit = ARKitSource(), multiCam = MultiCamSource(), imu = ImuSource()
-    private var discovery: DiscoveryClient?, runtime: NetworkNodeRuntime?, currentTarget: (String, Int)?
-    private var previousState: NodeRuntimeState?, generation = 0, retryPending = false
+    @ObservationIgnored private let arkit = ARKitSource()
+    @ObservationIgnored private let multiCam = MultiCamSource()
+    @ObservationIgnored private let imu = ImuSource()
+    @ObservationIgnored private var discovery: DiscoveryClient?
+    @ObservationIgnored private var runtime: NetworkNodeRuntime?
+    @ObservationIgnored private var currentTarget: (String, Int)?
+    @ObservationIgnored private var previousState: NodeRuntimeState?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var retryPending = false
 
     func start() async {
         guard discovery == nil else { return }
@@ -105,12 +114,17 @@ final class StreamModel {
         runtime = rt; currentTarget = (host, port)
         let onCounters: @Sendable (Int) -> Void = { [weak self] n in Task { @MainActor in if self?.generation == gen { self?.framesCaptured = n } } }
         let onError: @Sendable (String) -> Void = { [weak self] m in Task { @MainActor in if self?.generation == gen { self?.lastError = m; self?.scheduleRetry(gen) } } }
-        arkit.setCallbacks(frame: isArkit ? { [weak rt] ts, kf, d, w, dep in rt?.submitArkitFrame(sourceNs: ts, keyframe: kf, payload: d, world: w, depth: dep) } : nil,
-                           counters: isArkit ? onCounters : nil, error: isArkit ? onError : nil)
-        multiCam.setCallbacks(video: isArkit ? nil : { [weak rt] cam, ts, kf, d in rt?.submitVideo(camera: cam, sourceNs: ts, keyframe: kf, payload: d) },
-                              depth: isArkit ? nil : { [weak rt] ts, d in rt?.submitDepth(sourceNs: ts, packed: d) },
-                              calibration: isArkit ? nil : { [weak rt] in Task { await rt?.reportCalibration() } },
-                              counters: isArkit ? nil : onCounters, error: isArkit ? nil : onError)
+        if isArkit {
+            arkit.setCallbacks(frame: { [weak rt] ts, kf, d, w, dep in rt?.submitArkitFrame(sourceNs: ts, keyframe: kf, payload: d, world: w, depth: dep) },
+                               counters: onCounters, error: onError)
+            multiCam.setCallbacks(video: nil, depth: nil, calibration: nil, counters: nil, error: nil)
+        } else {
+            arkit.setCallbacks(frame: nil, counters: nil, error: nil)
+            multiCam.setCallbacks(video: { [weak rt] cam, ts, kf, d in rt?.submitVideo(camera: cam, sourceNs: ts, keyframe: kf, payload: d) },
+                                  depth: { [weak rt] ts, d in rt?.submitDepth(sourceNs: ts, packed: d) },
+                                  calibration: { [weak rt] in Task { await rt?.reportCalibration() } },
+                                  counters: onCounters, error: onError)
+        }
         imu.setCallbacks(sample: { [weak rt] ts, a, g in rt?.submitImu(sourceNs: ts, accel: a, gyro: g) },
                          attitude: { [weak rt] ts, q in rt?.submitAttitude(sourceNs: ts, quaternion: q) })
         appLog.info("model: starting runtime at \(host):\(port), device=\(deviceID), mode=\(mode.rawValue)")

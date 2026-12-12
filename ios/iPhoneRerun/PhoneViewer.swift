@@ -5,7 +5,7 @@ import WebKit
 
 /// Loopback 127.0.0.1 HTTP server serving bundled `viewer/` and Application Support `phone.rbl`
 /// so WKWebView gets a secure context for WebCodecs/WebGL.
-private final class LocalViewerServer: @unchecked Sendable {
+fileprivate final class LocalViewerServer: @unchecked Sendable {
     private static let mime = ["html": "text/html; charset=utf-8", "js": "application/javascript; charset=utf-8", "wasm": "application/wasm"]
     private let queue = DispatchQueue(label: "iphone.local-viewer-server", qos: .userInitiated), rootDir: URL
     private var listener: NWListener?
@@ -59,7 +59,7 @@ struct PhoneViewer: UIViewRepresentable {
     @Environment(\.scenePhase) private var phase
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        let server = LocalViewerServer()
+        fileprivate let server = LocalViewerServer()
         var backgroundedAt: Date?
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
         func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {

@@ -14,6 +14,7 @@ public actor NetworkNodeRuntime {
     private var recordingStatisticsTask: Task<Void, Never>?
     private var uploadTask: Task<Void, Never>?
     private var sessionID = ""
+    private var originNs: Int64 = 0
     private var recording = false
     private var captureError = ""
     private var stopped = false
@@ -63,7 +64,7 @@ public actor NetworkNodeRuntime {
             socket = ws; ws.resume()
             do {
                 try await send(["type":"hello", "protocol":1, "node_id":identity.nodeID, "name":identity.model,
-                                "camera":identity.camera, "state":recording ? "recording" : "ready", "session_id":sessionID])
+                                "has_depth":capabilities.streams.contains { $0.supported && $0.streamID.hasPrefix("depth") }, "camera":identity.camera, "state":recording ? "recording" : "ready", "session_id":sessionID])
                 statusTask?.cancel()
                 statusTask = Task {
                     while !Task.isCancelled {
@@ -101,6 +102,7 @@ public actor NetworkNodeRuntime {
         case "start":
             guard !recording, let id = message["session_id"] as? String else { break }
             sessionID = id
+            originNs = message["origin_ns"] as? Int64 ?? 0
             captureError = ""
             do {
                 guard let sync = message["sync"] as? [String: Any] else { throw RuntimeError("missing clock mapping") }
@@ -109,8 +111,11 @@ public actor NetworkNodeRuntime {
                 let confidence = message["confidence_enabled"] as? Bool ?? false
                 if !confidence { enabled.remove(NodeRuntimeStream.confidence) }
                 await callbacks.onConfigurationChange(AppliedConfiguration(enabled: enabled))
+                if let layout = message["layout"] as? String, let data = Data(base64Encoded: layout) {
+                    try data.write(to: URL.applicationSupportDirectory.appendingPathComponent("phone.rbl"), options: .atomic)
+                }
                 try writer.open(file: directory.appendingPathComponent(id + ".rrd"), recordingID: message["recording_id"] as? String ?? id,
-                                previewURL: (message["preview_enabled"] as? Bool ?? true) ? message["grpc_url"] as? String : nil,
+                                port: (message["preview_enabled"] as? Bool ?? true) ? 9877 : 0,
                                 confidence: confidence)
                 recording = true; epoch += 1
                 recordingStatisticsTask = Task {
@@ -160,7 +165,10 @@ public actor NetworkNodeRuntime {
         }
     }
     private func decodeClock(_ value: [String: Any]) throws -> CaptureClock {
-        try JSONDecoder().decode(CaptureClock.self, from: JSONSerialization.data(withJSONObject: value))
+        var mapping = try JSONDecoder().decode(CaptureClock.self, from: JSONSerialization.data(withJSONObject: value))
+        mapping.offset_ns -= originNs
+        mapping.anchor_coordinator_ns -= originNs
+        return mapping
     }
     private func stopCapture() async {
         guard recording else { return }
@@ -215,14 +223,12 @@ public actor NetworkNodeRuntime {
         let stats = writer.snapshot()
         let error = captureError.isEmpty ? stats.error : captureError
         try await send(["type":"status", "state":recording ? "recording" : "ready", "session_id":sessionID,
-                        "preview_bytes_sent":stats.previewBytes, "preview_bytes_dropped":stats.droppedBytes,
-                        "preview_frames_dropped":stats.droppedFrames, "archive_bytes":stats.archiveBytes,
-                        "error":error, "preview_error":stats.previewError])
+                        "archive_bytes":stats.archiveBytes, "error":error])
         publish(error.isEmpty ? (recording ? .streaming : .ready) : .error(error))
     }
     private func publish(_ state: NodeRuntimeState) {
         let stats = writer.snapshot()
-        callbacks.onStateChange(NodeRuntimeSnapshot(state:state, samplesSent:stats.samples, drops:UInt64(stats.droppedFrames), epoch:epoch, lastSequence:stats.samples))
+        callbacks.onStateChange(NodeRuntimeSnapshot(state:state, samplesSent:stats.samples, drops:0, epoch:epoch, lastSequence:stats.samples))
     }
     public func reportCalibration() async {
         let values = await callbacks.onProvideCalibration()

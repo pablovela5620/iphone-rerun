@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow as pa
-from rerun.experimental import Chunk, RrdReader
+from rerun.chunk import Chunk, RrdReader
 
 
 @dataclass(frozen=True, slots=True)

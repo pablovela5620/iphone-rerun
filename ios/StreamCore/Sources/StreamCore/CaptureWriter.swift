@@ -4,14 +4,10 @@ import simd
 
 struct CaptureStats: Sendable {
     var samples: UInt64 = 0
-    var previewBytes: UInt64 = 0
-    var droppedBytes: UInt64 = 0
-    var droppedFrames: UInt64 = 0
     var archiveBytes: UInt64 = 0
-    var previewError = ""
     var error = ""
 }
-/// Serializes the Rerun API; the SDK owns the archive writer and isolated preview worker.
+/// Serializes the Rerun API; the SDK owns the archive and live sinks.
 final class CaptureWriter: Sendable {
     private struct State {
         var recording: RerunRecording?
@@ -20,8 +16,6 @@ final class CaptureWriter: Sendable {
         var confidence = false
         var stats = CaptureStats()
         var calibrations: [String: CameraIntrinsics] = [:]
-        var lastStatisticsTime: Int64 = 0
-        var lastPreviewBytes: UInt64 = 0
         var lastLoggedError = ""
         var loggedDepthIntrinsics: CameraIntrinsics?
     }
@@ -29,14 +23,13 @@ final class CaptureWriter: Sendable {
     private let prefix: String
     init(nodeID: String) { prefix = "\(nodeID)/world" }
     func setClock(_ clock: CaptureClock) { state.withLock { $0.clock = clock } }
-    func open(file: URL, recordingID: String, previewURL: String?, confidence: Bool) throws {
+    func open(file: URL, recordingID: String, port: UInt16, confidence: Bool) throws {
         try state.withLock { value in
             guard value.recording == nil else { throw RuntimeError("capture already active") }
             value.loggedDepthIntrinsics = nil
             value.lastLoggedError = ""
-            value.lastStatisticsTime = 0; value.lastPreviewBytes = 0
             value.stats = CaptureStats(); value.calibrations = [:]; value.confidence = confidence; value.file = file
-            let recording = try RerunRecording(filePath:file, recordingID:recordingID, previewURL:previewURL)
+            let recording = try RerunRecording(filePath:file, recordingID:recordingID, port:port)
             try recording.logWorld(entity:prefix)
             value.recording = recording
         }
@@ -50,12 +43,6 @@ final class CaptureWriter: Sendable {
     }
     func snapshot() -> CaptureStats {
         state.withLock { value in
-            if let recording = value.recording {
-                let stats = recording.statistics()
-                value.stats.previewError = stats.previewError ?? ""
-                value.stats.previewBytes = stats.previewBytes
-                value.stats.droppedFrames = stats.previewDroppedVideoFrames
-            }
             if let file = value.file, let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
                let size = attributes[.size] as? NSNumber { value.stats.archiveBytes = size.uint64Value }
             return value.stats
@@ -65,7 +52,7 @@ final class CaptureWriter: Sendable {
         let stats = snapshot()
         let source = NodeClock.nowNanoseconds()
         state.withLock { value in
-            let error = [stats.error, stats.previewError].filter { !$0.isEmpty }.joined(separator: "; ")
+            let error = stats.error
             if !error.isEmpty, error != value.lastLoggedError, let rec = value.recording {
                 // A failed storage device may also reject the diagnostic itself.
                 let node = String(prefix.dropLast("/world".count))
@@ -74,19 +61,14 @@ final class CaptureWriter: Sendable {
             }
         }
         write(source) { rec, time, value in
-            let elapsed = Double(source - value.lastStatisticsTime) / 1_000_000_000
-            let mbps = value.lastStatisticsTime == 0 || elapsed <= 0 ? 0 :
-                Double(stats.previewBytes - min(stats.previewBytes, value.lastPreviewBytes)) * 8 / elapsed / 1_000_000
             let metrics: [(String, Double)] = [
-                ("preview_mbps", mbps), ("preview_bytes_sent", Double(stats.previewBytes)),
-                ("preview_frames_dropped", Double(stats.droppedFrames)), ("archive_bytes", Double(stats.archiveBytes)),
+                ("archive_bytes", Double(stats.archiveBytes)),
                 ("clock_uncertainty_ms", Double(value.clock.uncertainty_ns) / 1_000_000)
             ]
             let node = String(prefix.dropLast("/world".count))
             for (name, metric) in metrics {
                 try rec.logScalar(entity:"\(node)/recording_statistics/\(name)",time:time,source:source,value:metric)
             }
-            value.lastStatisticsTime = source; value.lastPreviewBytes = stats.previewBytes
         }
     }
     private func write(_ source: Int64, _ body: (RerunRecording, Int64, inout State) throws -> Void) {
@@ -116,14 +98,13 @@ final class CaptureWriter: Sendable {
             }
             try rec.logVideo(entity:camera + "/pinhole/video", time:time, source:source, data:data, keyframe:keyframe)
             if let depth {
-                guard let png = DepthPNG.encode(width:Int(depth.width),height:Int(depth.height),rowStrideBytes:Int(depth.width)*2,data:depth.depthMillimetersLE) else { throw RuntimeError("depth PNG encoding failed") }
                 guard let intrinsics = world.intrinsics.scaled(width:depth.width,height:depth.height) else {
                     throw RuntimeError("invalid ARKit camera calibration")
                 }
                 if value.calibrations[camera + "/pinhole_lowres"] != intrinsics {
                     try pinhole(rec,camera + "/pinhole_lowres",time,source,intrinsics); value.calibrations[camera + "/pinhole_lowres"] = intrinsics
                 }
-                try rec.logDepth(entity:camera + "/pinhole_lowres/depth",time:time,source:source,data:png)
+                try rec.logDepth(entity:camera + "/pinhole_lowres/depth",time:time,source:source,data:depth.depthMillimetersLE,width:depth.width,height:depth.height,stride:depth.width*2)
                 if value.confidence, let confidence = depth.confidence {
                     try rec.logConfidence(entity:camera + "/pinhole_lowres/confidence",time:time,source:source,data:confidence,width:depth.width,height:depth.height)
                 }
@@ -138,8 +119,7 @@ final class CaptureWriter: Sendable {
                 try pinhole(rec,path,time,source,intrinsics)
                 value.loggedDepthIntrinsics = intrinsics
             }
-            guard let png = DepthPNG.encode(width:packed.width,height:packed.height,rowStrideBytes:packed.rowStrideBytes,data:packed.data) else { throw RuntimeError("depth PNG encoding failed") }
-            try rec.logDepth(entity:"\(prefix)/rig/depth/image",time:time,source:source,data:png)
+            try rec.logDepth(entity:"\(prefix)/rig/depth/image",time:time,source:source,data:packed.data,width:UInt32(packed.width),height:UInt32(packed.height),stride:UInt32(packed.rowStrideBytes))
         }
     }
     func imu(source: Int64, accel: (Double,Double,Double), gyro: (Double,Double,Double)) {

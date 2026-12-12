@@ -1,11 +1,15 @@
 """Replay verified phone archives as layers of one Rerun catalog recording."""
 
+import hashlib
 from pathlib import Path
-from urllib.parse import urlsplit
+
+import tyro
+from serde.json import from_json
+from rerun.chunk import RrdReader
 
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 
-from iphone_rerun.rrd_control import Session
+from iphone_rerun.rrd_control import Session, SessionCatalog
 from iphone_rerun.rrd_blueprint import make_blueprint
 
 
@@ -23,7 +27,7 @@ class CaptureCatalog:
 
     def register(self, session: Session) -> None:
         """Index only sealed, verified files; retain one layer per phone."""
-        if not session.finished or not session.files:
+        if not session.finished or session.failures or set(session.files) != set(session.node_ids):
             return
         files: tuple[tuple[str, str], ...] = tuple(sorted(session.files.items()))
         if self.registered.get(session.session_id) == files:
@@ -32,7 +36,7 @@ class CaptureCatalog:
         dataset.register(
             [Path(path).resolve().as_uri() for _, path in files],
             layer_name=[node for node, _ in files],
-            on_duplicate=OnDuplicateSegmentLayer.REPLACE,
+            on_duplicate=OnDuplicateSegmentLayer.SKIP,
         ).wait()
         # One dataset blueprint covers the union of recorded phones and modes.
         for node, mode in session.cameras.items():
@@ -48,12 +52,25 @@ class CaptureCatalog:
         """List successfully registered captures, newest registration first."""
         return list(reversed(self.registered))
 
-    def recording_url(self, session_id: str, browser_origin: str) -> str:
-        """Use the browser's same-origin gateway for catalog replay."""
-        if session_id not in self.registered:
-            raise ValueError("Capture is not registered")
-        dataset: DatasetEntry = self.dataset
-        url: str = dataset.segment_url(session_id)
-        path: str = urlsplit(url.removeprefix("rerun+")).path
-        query: str = urlsplit(url.removeprefix("rerun+")).query
-        return f"rerun+{browser_origin}{path}" + (f"?{query}" if query else "")
+
+def register_copy(directory: Path, manifest: Path, catalog_url: str) -> None:
+    """Verify a transferred session directory on the catalog host before indexing it."""
+    index: SessionCatalog = from_json(SessionCatalog, manifest.read_text())
+    session: Session = next(item for item in index.sessions if item.session_id == directory.name)
+    if not session.finished or session.failures or set(session.files) != set(session.node_ids):
+        raise ValueError("Incomplete session")
+    for node in session.node_ids:
+        path: Path = directory / f"{node}.rrd"
+        with path.open("rb") as stream:
+            digest: str = hashlib.file_digest(stream, "sha256").hexdigest()
+        if (digest, path.stat().st_size) != session.finalized[node]:
+            raise ValueError(f"Archive mismatch for {node}")
+        stores = RrdReader(path).recordings()
+        if len(stores) != 1 or stores[0].recording_id != session.session_id or stores[0].application_id != "iphone-rerun":
+            raise ValueError(f"Recording identity mismatch for {node}")
+        session.files[node] = str(path.resolve())
+    CaptureCatalog(directory, catalog_url).register(session)
+
+
+if __name__ == "__main__":
+    tyro.cli(register_copy)

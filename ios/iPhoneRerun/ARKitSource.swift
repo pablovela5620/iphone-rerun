@@ -46,18 +46,6 @@ extension ARKitSource: CaptureSource {
         onError = nil
     }
 
-    func setPreviewTargets(
-        camera: @escaping @Sendable (CMSampleBuffer) -> Void,
-        depth: @escaping @Sendable (CMSampleBuffer) -> Void
-    ) {
-        onPreviewFrame = camera
-        onDepthPreviewFrame = depth
-    }
-
-    func clearPreviewTargets() {
-        onPreviewFrame = nil
-        onDepthPreviewFrame = nil
-    }
 
     func samplesEncoded(from snapshot: NodeRuntimeSnapshot, currentValue: Int) -> Int {
         currentValue
@@ -67,15 +55,12 @@ extension ARKitSource: CaptureSource {
 /// Gravity-aligned world tracking whose encoded access units retain metadata
 /// from the exact ARFrame through the VideoToolbox completion callback.
 final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
-    typealias PreviewFrameCallback = @Sendable (CMSampleBuffer) -> Void
     typealias EncodedSampleCallback = @Sendable (
         _ ptsNs: Int64, _ keyframe: Bool, _ codecConfigID: UInt32,
         _ data: Data, _ metadata: ARKitFrameMetadata
     ) -> Void
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
-        var previewFrame: PreviewFrameCallback?
-        var depthPreviewFrame: PreviewFrameCallback?
         var counters: (@Sendable (Int) -> Void)?
         var error: (@Sendable (String) -> Void)?
     }
@@ -89,14 +74,6 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var encodedCount = 0
     private var generation: UInt64 = 0
     private var depthEnabled = false
-    private let previewHandoff = LatestFrameHandoff<CVPixelBuffer>.cameraPreview(
-        labelSuffix: "arkit",
-        onError: { appLog.error("arkit: preview sample creation failed: \($0)") }
-    )
-    private let depthPreviewHandoff = LatestFrameHandoff<PackedDepthBuffer>.depthPreview(
-        labelSuffix: "arkit",
-        onError: { appLog.error("arkit: depth preview sample creation failed: \($0)") }
-    )
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -105,14 +82,6 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
         set { callbacks.withLock { $0.encodedSample = newValue } }
-    }
-    var onPreviewFrame: PreviewFrameCallback? {
-        get { callbacks.withLock { $0.previewFrame } }
-        set { callbacks.withLock { $0.previewFrame = newValue } }
-    }
-    var onDepthPreviewFrame: PreviewFrameCallback? {
-        get { callbacks.withLock { $0.depthPreviewFrame } }
-        set { callbacks.withLock { $0.depthPreviewFrame = newValue } }
     }
     var onCounters: (@Sendable (Int) -> Void)? {
         get { callbacks.withLock { $0.counters } }
@@ -291,26 +260,6 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
                 data,
                 metadata
             )
-            if let depth = metadata.depth,
-               let preview = self.callbacks.withLock({ $0.depthPreviewFrame }) {
-                self.depthPreviewHandoff.submit(
-                    PackedDepthBuffer(
-                        width: Int(depth.width),
-                        height: Int(depth.height),
-                        rowStrideBytes: Int(depth.width) * 2,
-                        data: depth.depthMillimetersLE
-                    ),
-                    presentationTimeStamp: presentationTimeStamp,
-                    target: preview
-                )
-            }
-        }
-        if let preview = callbacks.withLock({ $0.previewFrame }) {
-            previewHandoff.submit(
-                pixelBuffer,
-                presentationTimeStamp: presentationTimeStamp,
-                target: preview
-            )
         }
         if capturedCount % 150 == 0 {
             callbacks.withLock { $0.counters }?(capturedCount)
@@ -362,16 +311,16 @@ final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
         failLocked("session failed: \(error)")
     }
 
-    func sessionWasInterrupted(_ session: ARSession) {
-        guard session === self.session else { return }
-        appLog.info("arkit: session interrupted")
-    }
-
-    func sessionInterruptionEnded(_ session: ARSession) {
-        guard session === self.session else { return }
-        // ARKit resumes its existing configuration and coordinate frame. If
-        // that recovery fails, didFailWithError drives the full source retry.
-        appLog.info("arkit: session interruption ended; awaiting resumed frames")
+    func resumeCamera() {
+        queue.async {
+            guard let session = self.session else { return }
+            // A background interruption can leave VideoToolbox accepting no more frames.
+            self.generation &+= 1
+            self.encoder?.invalidate()
+            self.encoder = nil
+            session.pause()
+            session.run(self.makeConfiguration())
+        }
     }
 
     private func failLocked(_ message: String) {

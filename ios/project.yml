@@ -16,7 +16,10 @@ targets:
   iPhoneRerun:
     type: application
     platform: iOS
-    sources: [iPhoneRerun]
+    sources:
+      - iPhoneRerun
+      - path: viewer
+        type: folder
     dependencies:
       - package: StreamCore
         product: StreamCore

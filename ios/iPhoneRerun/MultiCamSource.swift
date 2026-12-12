@@ -67,18 +67,6 @@ extension MultiCamSource: CaptureSource {
         onError = nil
     }
 
-    func setPreviewTargets(
-        camera: @escaping @Sendable (CMSampleBuffer) -> Void,
-        depth: @escaping @Sendable (CMSampleBuffer) -> Void
-    ) {
-        onPreviewFrame = camera
-        onDepthPreviewFrame = depth
-    }
-
-    func clearPreviewTargets() {
-        onPreviewFrame = nil
-        onDepthPreviewFrame = nil
-    }
 
     func samplesEncoded(from snapshot: NodeRuntimeSnapshot, currentValue: Int) -> Int {
         Int(snapshot.lastSequence)
@@ -94,14 +82,11 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         _ streamID: String, _ ptsNs: Int64, _ keyframe: Bool,
         _ codecConfigID: UInt32, _ data: Data
     ) -> Void
-    typealias PreviewFrameCallback = @Sendable (CMSampleBuffer) -> Void
     typealias DepthSampleCallback = @Sendable (_ ptsNs: Int64, _ depth: PackedDepthBuffer) -> Void
     typealias CalibrationAvailableCallback = @Sendable () -> Void
 
     private struct Callbacks: ~Copyable {
         var encodedSample: EncodedSampleCallback?
-        var previewFrame: PreviewFrameCallback?
-        var depthPreviewFrame: PreviewFrameCallback?
         var depthSample: DepthSampleCallback?
         var calibrationAvailable: CalibrationAvailableCallback?
         var counters: (@Sendable (Int) -> Void)?
@@ -167,14 +152,6 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var encodedCount = 0
     private var generation: UInt64 = 0
     private let calibrationRevision = Mutex<UInt32>(0)
-    private let previewHandoff = LatestFrameHandoff<CVPixelBuffer>.cameraPreview(
-        labelSuffix: "multicam",
-        onError: { appLog.error("multicam: preview sample creation failed: \($0)") }
-    )
-    private let depthPreviewHandoff = LatestFrameHandoff<PackedDepthBuffer>.depthPreview(
-        labelSuffix: "multicam",
-        onError: { appLog.error("multicam: depth preview sample creation failed: \($0)") }
-    )
 
     init(codecConfigIDs: CodecConfigIDAllocator) {
         self.codecConfigIDs = codecConfigIDs
@@ -183,14 +160,6 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     var onEncodedSample: EncodedSampleCallback? {
         get { callbacks.withLock { $0.encodedSample } }
         set { callbacks.withLock { $0.encodedSample = newValue } }
-    }
-    var onPreviewFrame: PreviewFrameCallback? {
-        get { callbacks.withLock { $0.previewFrame } }
-        set { callbacks.withLock { $0.previewFrame = newValue } }
-    }
-    var onDepthPreviewFrame: PreviewFrameCallback? {
-        get { callbacks.withLock { $0.depthPreviewFrame } }
-        set { callbacks.withLock { $0.depthPreviewFrame = newValue } }
     }
     var onDepthSample: DepthSampleCallback? {
         get { callbacks.withLock { $0.depthSample } }
@@ -632,13 +601,6 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     streamID, ptsNs, keyframe, codecConfigID, data
                 )
             }
-            if kind == .wide, let preview = callbacks.withLock({ $0.previewFrame }) {
-                previewHandoff.submit(
-                    imageBuffer,
-                    presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
-                    target: preview
-                )
-            }
             if capturedCount % 150 == 0 {
                 callbacks.withLock { $0.counters }?(capturedCount)
             }
@@ -685,13 +647,6 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         callbacks.withLock { $0.depthSample }?(
             Int64(CMTimeGetSeconds(timestamp) * 1_000_000_000), packed
         )
-        if let preview = callbacks.withLock({ $0.depthPreviewFrame }) {
-            depthPreviewHandoff.submit(
-                packed,
-                presentationTimeStamp: timestamp,
-                target: preview
-            )
-        }
     }
 
     private func encoder(

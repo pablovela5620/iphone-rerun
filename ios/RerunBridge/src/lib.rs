@@ -5,10 +5,26 @@ use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-mod preview;
+use re_types_core::DynamicArchetype;
+use std::ffi::c_void;
+unsafe extern "C" {
+    fn depth_new(w: u32, h: u32) -> *mut c_void;
+    fn depth_free(d: *mut c_void);
+    fn depth_encode(d: *mut c_void, src: *const u8, stride: u32, size: *mut usize) -> *const u8;
+}
+
 pub struct IRRecording {
     recording: RecordingStream,
-    preview: Option<preview::Preview>,
+    depth: *mut c_void,
+    resolution: (u32, u32),
+    annotated: bool,
+}
+impl Drop for IRRecording {
+    fn drop(&mut self) {
+        unsafe {
+            depth_free(self.depth);
+        }
+    }
 }
 impl IRRecording {
     fn log(
@@ -17,9 +33,6 @@ impl IRRecording {
         data: &impl re_sdk::AsComponents,
     ) -> std::result::Result<(), re_sdk::RecordingStreamError> {
         self.recording.log(path, data)?;
-        if let Some(preview) = &self.preview {
-            preview.log(path, data, None, false);
-        }
         Ok(())
     }
 }
@@ -60,8 +73,8 @@ unsafe fn context<'a>(
     path: *const c_char,
     time: i64,
     source: i64,
-) -> Result<(&'a IRRecording, &'a str)> {
-    let context = unsafe { handle.as_ref() }.ok_or("Recording is closed")?;
+) -> Result<(&'a mut IRRecording, &'a str)> {
+    let context = unsafe { handle.as_mut() }.ok_or("Recording is closed")?;
     let path = unsafe { string(path) }?;
     context
         .recording
@@ -69,14 +82,6 @@ unsafe fn context<'a>(
     context
         .recording
         .set_time("source", TimeCell::from_duration_nanos(source));
-    if let Some(preview) = &context.preview {
-        preview
-            .recording
-            .set_time("video", TimeCell::from_duration_nanos(time));
-        preview
-            .recording
-            .set_time("source", TimeCell::from_duration_nanos(source));
-    }
     Ok((context, path))
 }
 unsafe fn bytes(value: *const u8, len: usize) -> Result<Vec<u8>> {
@@ -93,32 +98,43 @@ pub unsafe extern "C" fn ir_open(
     path: *const c_char,
     application: *const c_char,
     recording: *const c_char,
-    preview: *const c_char,
+    port: u16,
     error: *mut c_char,
     capacity: usize,
 ) -> *mut IRRecording {
     let mut output = std::ptr::null_mut();
     boundary(error, capacity, || {
-        let live = if preview.is_null() || unsafe { string(preview) }?.is_empty() {
-            None
-        } else {
-            Some(preview::Preview::new(
-                unsafe { string(application) }?,
-                &format!("{}-preview", unsafe { string(recording) }?),
-                unsafe { string(preview) }?,
-            )?)
-        };
+        let mut sinks: Vec<Box<dyn re_sdk::sink::LogSink>> = vec![Box::new(
+            re_sdk::sink::FileSink::new(unsafe { string(path) }?).map_err(|e| e.to_string())?,
+        )];
+        if port != 0 {
+            let options = re_sdk::ServerOptions {
+                playback_behavior: re_sdk::PlaybackBehavior::NewestFirst,
+                memory_limit: re_sdk::MemoryLimit::from_bytes(16 * 1024 * 1024),
+                cors_allowed_origins: Vec::new(),
+            };
+            sinks.push(Box::new(
+                re_sdk::grpc_server::GrpcServerSink::new("0.0.0.0", port, options)
+                    .map_err(|e| e.to_string())?,
+            ));
+        }
         let rec = RecordingStreamBuilder::new(
             re_sdk::ApplicationId::try_new(unsafe { string(application) }?)
                 .map_err(|e| e.to_string())?,
         )
         .recording_id(unsafe { string(recording) }?.to_owned())
         .enabled(true)
-        .save(unsafe { string(path) }?)
+        .batcher_config(re_sdk::log::ChunkBatcherConfig {
+            flush_tick: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .set_sinks(sinks)
         .map_err(|e| e.to_string())?;
         output = Box::into_raw(Box::new(IRRecording {
             recording: rec,
-            preview: live,
+            depth: std::ptr::null_mut(),
+            resolution: (0, 0),
+            annotated: false,
         }));
         Ok(())
     });
@@ -159,32 +175,57 @@ pub unsafe extern "C" fn ir_log_video(
             .with_sample(unsafe { bytes(data, len) }?)
             .with_is_keyframe(keyframe != 0);
         c.recording.log(p, &data).map_err(|e| e.to_string())?;
-        if let Some(preview) = &c.preview {
-            preview.log(p, &data, Some(keyframe != 0), false);
-        }
         Ok(())
     })
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ir_log_depth_png(
+pub unsafe extern "C" fn ir_log_depth(
     handle: *mut IRRecording,
     path: *const c_char,
     time: i64,
     source: i64,
     data: *const u8,
     len: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
     error: *mut c_char,
     capacity: usize,
 ) -> i32 {
     boundary(error, capacity, || {
         let (c, p) = unsafe { context(handle, path, time, source) }?;
+        if data.is_null()
+            || width == 0
+            || height == 0
+            || width > stride / 2
+            || stride as u64 * height as u64 > len as u64
+        {
+            return Err("Invalid depth dimensions".into());
+        }
+        if c.resolution != (width, height) {
+            unsafe {
+                depth_free(c.depth);
+                c.depth = depth_new(width, height);
+            }
+            if c.depth.is_null() {
+                return Err("AV1 initialization failed".into());
+            }
+            c.resolution = (width, height);
+            c.recording
+                .log_static(
+                    p,
+                    &DynamicArchetype::new("rerun.archetypes.DepthVideoStream")
+                        .with_component::<co::VideoCodec>("codec", [co::VideoCodec::AV1])
+                        .with_component::<co::DepthMeter>("meter", [125.0f32]),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let mut size = 0;
+        let packet = unsafe { depth_encode(c.depth, data, stride, &mut size) };
         c.log(
             p,
-            &ar::EncodedDepthImage::new(unsafe { bytes(data, len) }?)
-                .with_media_type("image/png")
-                .with_meter(1000.0)
-                .with_colormap(co::Colormap::Turbo)
-                .with_depth_range([0.0, 5000.0]),
+            &DynamicArchetype::new("rerun.archetypes.DepthVideoStream")
+                .with_component::<co::VideoSample>("sample", [unsafe { bytes(packet, size) }?]),
         )
         .map_err(|e| e.to_string())
     })
@@ -207,12 +248,32 @@ pub unsafe extern "C" fn ir_log_confidence(
         if u64::from(width) * u64::from(height) != len as u64 {
             return Err("Invalid confidence dimensions".into());
         }
+        if !c.annotated {
+            c.recording
+                .log_static(
+                    p,
+                    &ar::AnnotationContext::new([
+                        (0, "Low", dt::Rgba32::from_rgb(236, 77, 64)),
+                        (1, "Medium", dt::Rgba32::from_rgb(255, 203, 74)),
+                        (2, "High", dt::Rgba32::from_rgb(51, 187, 152)),
+                    ]),
+                )
+                .map_err(|e| e.to_string())?;
+            c.annotated = true;
+        }
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_compression(png::Compression::Fast);
+        encoder
+            .write_header()
+            .map_err(|e| e.to_string())?
+            .write_image_data(&unsafe { bytes(data, len) }?)
+            .map_err(|e| e.to_string())?;
         c.log(
             p,
-            &ar::SegmentationImage::new(
-                unsafe { bytes(data, len) }?,
-                co::ImageFormat::segmentation([width, height], dt::ChannelDatatype::U8),
-            ),
+            &DynamicArchetype::new("rerun.archetypes.EncodedSegmentationImage")
+                .with_component::<co::Blob>("blob", [png])
+                .with_component::<co::MediaType>("media_type", ["image/png"]),
         )
         .map_err(|e| e.to_string())
     })
@@ -268,11 +329,6 @@ pub unsafe extern "C" fn ir_log_pinhole(
             .with_camera_xyz(co::ViewCoordinates::RUB)
             .with_image_plane_distance(0.3);
         c.recording.log(p, &data).map_err(|e| e.to_string())?;
-        // The live view needs the latest calibration even after reconnect/backlog discard.
-        // The archive retains the full timestamped calibration history.
-        if let Some(preview) = &c.preview {
-            preview.log(p, &data, None, true);
-        }
         Ok(())
     })
 }
@@ -290,9 +346,6 @@ pub unsafe extern "C" fn ir_log_world(
         c.recording
             .log_static(path, &data)
             .map_err(|e| e.to_string())?;
-        if let Some(preview) = &c.preview {
-            preview.log(path, &data, None, true);
-        }
         Ok(())
     })
 }
@@ -324,34 +377,6 @@ pub unsafe extern "C" fn ir_close(
             .flush_with_timeout(Duration::from_secs(5))
             .map_err(|e| e.to_string())
     })
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub struct IRStats {
-    pub preview_bytes: u64,
-    pub preview_dropped: u64,
-    pub preview_queued_bytes: u64,
-    pub preview_connected: u64,
-    pub preview_dropped_video_frames: u64,
-    pub preview_error: u64,
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ir_stats(handle: *const IRRecording, output: *mut IRStats) {
-    if let (Some(context), Some(output)) = (unsafe { handle.as_ref() }, unsafe { output.as_mut() })
-    {
-        *output = IRStats::default();
-        if let Some(preview) = &context.preview {
-            use std::sync::atomic::Ordering::Relaxed;
-            output.preview_bytes = preview.metrics.bytes.load(Relaxed);
-            output.preview_dropped = preview.metrics.dropped.load(Relaxed);
-            output.preview_queued_bytes = preview.metrics.queued.load(Relaxed);
-            output.preview_connected = preview.metrics.connected.load(Relaxed);
-            output.preview_error = preview.metrics.error.load(Relaxed);
-            output.preview_dropped_video_frames =
-                preview.metrics.dropped_video_frames.load(Relaxed);
-        }
-    }
 }
 
 /// Log a diagnostic event on the same source and session timelines as capture data.

@@ -5,11 +5,11 @@ capture membership, clock probes and verified archive uploads only.
 """
 
 import asyncio
+from base64 import b64encode
 import hashlib
 import json
 import time
 from dataclasses import asdict, dataclass, field
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeAlias, cast
 from uuid import uuid4
@@ -65,6 +65,8 @@ class Phone:
     """Human-readable device name."""
     camera: str = "arkit-rgb"
     """Capture layout reported during hello."""
+    relay_port: int | None = None
+    """Local forwarding port for browsers without LAN access."""
     socket: WebSocket | None = None
     """Current control connection, absent while offline."""
     state: str = "ready"
@@ -85,18 +87,8 @@ class Phone:
     """Probes still to send in the current eight-probe burst."""
     probe_count: int = 0
     """Number of accepted probes in this connection."""
-    preview_bytes_sent: int = 0
-    """Cumulative network payload bytes reported by the phone."""
-    preview_bytes_dropped: int = 0
-    """Cumulative preview bytes discarded before transmission."""
-    preview_frames_dropped: int = 0
-    """Cumulative preview video frames discarded."""
     archive_bytes: int = 0
     """Current local recording size reported by the phone."""
-    mbps: float = 0.0
-    """Measured preview payload rate over the last status interval."""
-    status_updated: float = 0.0
-    """Time of the last counter report."""
     error: str = ""
     """Latest phone error, displayed without masking failed captures."""
 
@@ -163,14 +155,38 @@ class SessionCatalog:
     """Capture that still needs Stop or archive transfer."""
 
 
+async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, host: str) -> None:
+    """Forward a viewer connection without interpreting or buffering the recording."""
+    async def copy(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
+        while data := await source.read(65536):
+            target.write(data)
+            await target.drain()
+
+    try:
+        upstream, remote = await asyncio.open_connection(host, 9877)
+        try:
+            tasks = [asyncio.create_task(copy(reader, remote)), asyncio.create_task(copy(upstream, writer))]
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            remote.close()
+    except OSError:
+        pass
+    finally:
+        writer.close()
+
+
 class CaptureControl:
     """Coordinate selected phones without receiving or translating sensors."""
 
-    def __init__(self, recording_dir: Path, grpc_url: str = "rerun+http://127.0.0.1:9876/proxy", *, sync_refresh_seconds: float = 30.0, prepare_preview: Callable[[], Awaitable[None]] | None = None) -> None:
+    def __init__(self, recording_dir: Path, *, relay_lan: bool = False, sync_refresh_seconds: float = 30.0) -> None:
+        self.relay_lan: bool = relay_lan
         self.recording_dir: Path = recording_dir.resolve()
-        self.grpc_url: str = grpc_url
         self.sync_refresh_seconds: float = sync_refresh_seconds
-        self.prepare_preview: Callable[[], Awaitable[None]] | None = prepare_preview
         self.phones: dict[str, Phone] = {}
         self.sessions: dict[str, Session] = {}
         self.active: Session | None = None
@@ -237,6 +253,7 @@ class CaptureControl:
         """Handle one phone-initiated WebSocket connection."""
         await socket.accept()
         phone: Phone | None = None
+        listener: asyncio.Server | None = None
         refresh_task: asyncio.Task[None] | None = None
         try:
             hello: Message = await receive_message(socket)
@@ -251,8 +268,14 @@ class CaptureControl:
             if phone.socket is not None:
                 await phone.socket.close(code=1012, reason="New connection")
             phone.socket = socket
+            if self.relay_lan and socket.client:
+                host: str = socket.client.host
+                listener = await asyncio.start_server(lambda r, w: relay(r, w, host), "127.0.0.1", 0)
+                phone.relay_port = listener.sockets[0].getsockname()[1]
             phone.name = str(hello.get("name", phone.name))
             phone.camera = str(hello.get("camera", "arkit-rgb"))
+            if hello.get("has_depth") is False:
+                phone.camera += "-rgb-only"
             phone.state = str(hello.get("state", "ready"))
             phone.session_id = cast(str | None, hello.get("session_id"))
             phone.engine = TimeSyncEngine()
@@ -273,12 +296,13 @@ class CaptureControl:
         except (ValueError, TypeError):
             await socket.close(code=1008, reason="Invalid control message")
         finally:
+            if listener:
+                listener.close()
             if refresh_task is not None:
                 refresh_task.cancel()
                 await asyncio.gather(refresh_task, return_exceptions=True)
             if phone is not None and phone.socket is socket:
                 phone.socket = None
-                phone.mbps = 0.0
 
     async def receive(self, phone: Phone, message: Message) -> None:
         """Apply clock replies, status reports and archive declarations."""
@@ -298,14 +322,6 @@ class CaptureControl:
             else:
                 await self.send(phone, {"type": "sync", **cast(Message, asdict(phone.sync))})
         elif kind == "status":
-            now: float = time.monotonic()
-            count: int = max(0, int(cast(int, message.get("preview_bytes_sent", 0))))
-            if phone.status_updated and count >= phone.preview_bytes_sent:
-                phone.mbps = (count - phone.preview_bytes_sent) * 8 / max(now - phone.status_updated, 0.001) / 1_000_000
-            phone.preview_bytes_sent = count
-            phone.status_updated = now
-            phone.preview_bytes_dropped = int(cast(int, message.get("preview_bytes_dropped", 0)))
-            phone.preview_frames_dropped = int(cast(int, message.get("preview_frames_dropped", 0)))
             phone.archive_bytes = int(cast(int, message.get("archive_bytes", 0)))
             phone.state = str(message.get("state", phone.state))
             phone.session_id = cast(str | None, message.get("session_id", phone.session_id))
@@ -367,22 +383,29 @@ class CaptureControl:
         self.persist()
         try:
             await asyncio.to_thread(save_layout, directory, session.session_id, session.cameras, session.confidence_enabled)
-            if session.preview_enabled and self.prepare_preview is not None:
-                await self.prepare_preview()
         except (OSError, RuntimeError, ValueError):
             self.active = None
             del self.sessions[session.session_id]
             self.persist()
             raise
+        origin_ns: int = time.monotonic_ns()
         for node_id in selected:
             phone = self.phones[node_id]
             phone.state = "starting"
             phone.session_id = session.session_id
-            phone.preview_bytes_sent = 0
-            phone.status_updated = 0.0
-            phone.mbps = 0.0
             phone.error = ""
-            delivered: bool = await self.send(phone, {"type": "start", "command_id": uuid4().hex, "session_id": session.session_id, "recording_id": session.session_id, "preview_enabled": session.preview_enabled, "confidence_enabled": session.confidence_enabled, "grpc_url": self.grpc_url, "sync": accepted_sync[node_id]})
+            delivered: bool = await self.send(phone, {
+                "type": "start",
+                "command_id": uuid4().hex,
+                "session_id": session.session_id,
+                "recording_id": session.session_id,
+                "preview_enabled": session.preview_enabled,
+                "confidence_enabled": session.confidence_enabled,
+                "phone_name": node_id,
+                "origin_ns": origin_ns,
+                "layout": b64encode((directory / f"{node_id}.rbl").read_bytes()).decode("ascii"),
+                "sync": accepted_sync[node_id],
+            })
             if not delivered:
                 phone.error = "Start command could not be delivered; capture may be incomplete"
                 phone.state = "error"
@@ -434,8 +457,17 @@ class CaptureControl:
         """Return GUI state and phone-reported payload counters."""
         nodes: list[Json] = []
         for phone in self.phones.values():
-            fresh: bool = time.monotonic() - phone.status_updated < 3.0
-            nodes.append({"node_id": phone.node_id, "name": phone.name, "connected": phone.socket is not None, "state": phone.state, "synchronized": phone.synchronized, "sync_uncertainty_ms": phone.sync.uncertainty_ns / 1_000_000 if phone.sync else None, "sync_age_seconds": time.monotonic() - phone.sync_updated if phone.sync else None, "mbps": phone.mbps if fresh and phone.socket else 0.0, "preview_bytes_sent": phone.preview_bytes_sent, "preview_bytes_dropped": phone.preview_bytes_dropped, "preview_frames_dropped": phone.preview_frames_dropped, "archive_bytes": phone.archive_bytes, "error": phone.error})
+            peer = phone.socket.client if phone.socket else None
+            nodes.append({
+                "node_id": phone.node_id, "name": phone.name, "connected": phone.socket is not None,
+                "state": phone.state, "ready": phone.ready, "synchronized": phone.synchronized,
+                "sync_uncertainty_ms": phone.sync.uncertainty_ns / 1_000_000 if phone.sync else None,
+                "sync_age_seconds": time.monotonic() - phone.sync_updated if phone.sync else None,
+                "offset_ns": phone.sync.offset_ns if phone.sync else None,
+                "proxy": (f"rerun+http://127.0.0.1:{phone.relay_port}/proxy" if phone.relay_port
+                          else f"rerun+http://{peer.host}:9877/proxy") if peer else None,
+                "archive_bytes": phone.archive_bytes, "error": phone.error,
+            })
         sessions: list[Json] = [{"session_id": session.session_id, "node_ids": cast(list[Json], session.node_ids), "stopping": session.stopping, "preview_enabled": session.preview_enabled, "confidence_enabled": session.confidence_enabled, "files": {node: f"/sessions/{session.session_id}/files/{node}.rrd" for node in session.files}, "complete": len(session.files) == len(session.node_ids) and not session.failures, "failures": cast(Json, session.failures), "phone_deleted": cast(Json, session.phone_deleted), "transfer_errors": cast(Json, session.transfer_errors), "finished": session.finished} for session in self.sessions.values()]
         return {"nodes": nodes, "sessions": sessions, "active_session_id": self.active.session_id if self.active else None}
 

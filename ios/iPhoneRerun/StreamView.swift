@@ -3,35 +3,38 @@ import SwiftUI
 /// The coordinator owns Start and Stop; this screen monitors the phone.
 struct StreamView: View {
     @State private var model = StreamModel()
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let accent = Color(red: 1, green: 0.43, blue: 0.23)
     private let surface = Color(red: 0.085, green: 0.095, blue: 0.105)
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                if verticalSizeClass == .compact && !dynamicTypeSize.isAccessibilitySize {
-                    HStack(alignment: .top, spacing: 24) {
-                        previewPanel.frame(maxWidth: .infinity)
-                        VStack(alignment: .leading, spacing: 24) {
-                            header
-                            controls
-                        }.frame(maxWidth: .infinity)
+        Group {
+            if model.captureActive {
+                VStack(spacing: 0) {
+                    HStack {
+                        Label("Recording", systemImage: "record.circle").foregroundStyle(.red).accessibilityIdentifier("stream-active")
+                        Spacer()
+                        Text(model.clientState.label)
+                    }.font(.caption.bold()).padding(10)
+                    PhoneViewer()
+                }.preferredColorScheme(.dark)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        header
+                        controls
                     }
-                } else {
-                    header
-                    previewPanel
-                    controls
+                    .padding(24)
+                    .frame(maxWidth: 1000)
+                    .frame(maxWidth: .infinity)
                 }
+                .background(Color(red: 0.035, green: 0.043, blue: 0.05))
+                .preferredColorScheme(.dark)
+                .tint(accent)
             }
-            .padding(24)
-            .frame(maxWidth: 1000)
-            .frame(maxWidth: .infinity)
         }
-        .background(Color(red: 0.035, green: 0.043, blue: 0.05))
-        .preferredColorScheme(.dark)
-        .tint(accent)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            model.resumeCapture()
+        }
         .task {
             UIApplication.shared.isIdleTimerDisabled = true
             await model.start()
@@ -63,37 +66,6 @@ struct StreamView: View {
         }
     }
 
-    private var previewPanel: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Label("Camera", systemImage: "camera")
-                Spacer()
-                Text(model.depthPreviewHasFrame ? "RGB + DEPTH" : "RGB")
-                    .font(.caption2.monospaced().weight(.medium)).foregroundStyle(.secondary)
-            }
-            .font(.caption.weight(.medium)).padding(16)
-            ZStack {
-                CameraPreviewView(model: model, showsDepth: model.depthPreviewHasFrame)
-                    .aspectRatio(verticalSizeClass == .compact ? 1.25 : (model.previewHasFrame ? 0.75 : 1.25), contentMode: .fit)
-                if !model.previewHasFrame {
-                    VStack(spacing: 14) {
-                        Image(systemName: "viewfinder")
-                            .font(.system(size: 36, weight: .ultraLight))
-                            .foregroundStyle(accent.opacity(0.8))
-                        Text("Your next perspective.").font(.headline)
-                        Text("The preview appears when capture starts.")
-                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    }
-                    .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(surface).allowsHitTesting(false)
-                }
-            }
-            .padding([.horizontal, .bottom], 8)
-        }
-        .background(surface, in: RoundedRectangle(cornerRadius: 24))
-        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.07)))
-    }
-
     private var controls: some View {
         @Bindable var model = model
         return VStack(alignment: .leading, spacing: 24) {
@@ -120,7 +92,6 @@ struct StreamView: View {
                     detail("Camera access", model.cameraGranted.map { $0 ? "Allowed" : "Denied" } ?? "Checking")
                     detail("Frames captured", model.framesCaptured.formatted())
                     detail("Samples logged", model.samplesSent.formatted())
-                    detail("Preview frames dropped", model.drops.formatted())
                     detail("Reconnects", model.reconnectCount.formatted())
                 }.padding(.top, 12)
             } label: {

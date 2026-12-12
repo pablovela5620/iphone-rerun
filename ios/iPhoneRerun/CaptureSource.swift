@@ -20,11 +20,6 @@ protocol CaptureSource: AnyObject, Sendable {
         onError: @escaping @Sendable (String) -> Void
     )
     func clearRuntimeCallbacks()
-    func setPreviewTargets(
-        camera: @escaping @Sendable (CMSampleBuffer) -> Void,
-        depth: @escaping @Sendable (CMSampleBuffer) -> Void
-    )
-    func clearPreviewTargets()
     func samplesEncoded(from snapshot: NodeRuntimeSnapshot, currentValue: Int) -> Int
 }
 

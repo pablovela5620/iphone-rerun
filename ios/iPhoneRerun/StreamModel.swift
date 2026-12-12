@@ -29,55 +29,6 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-protocol PreviewRenderTarget: Sendable {
-    func activate(generation: UInt64)
-    func enqueue(_ sampleBuffer: CMSampleBuffer, generation: UInt64)
-    func flush(invalidatedBy generation: UInt64)
-}
-
-@Observable
-@MainActor
-final class PreviewChannel {
-    private(set) var hasFrame = false
-
-    @ObservationIgnored private var target: (any PreviewRenderTarget)?
-    @ObservationIgnored private var activeGeneration: UInt64?
-
-    func install(_ target: any PreviewRenderTarget) {
-        self.target = target
-    }
-
-    func uninstall() {
-        target = nil
-        activeGeneration = nil
-        hasFrame = false
-    }
-
-    func activate(generation: UInt64) -> (@Sendable (CMSampleBuffer) -> Void)? {
-        guard let target else { return nil }
-        activeGeneration = generation
-        hasFrame = false
-        target.activate(generation: generation)
-        return { sampleBuffer in target.enqueue(sampleBuffer, generation: generation) }
-    }
-
-    func flush(invalidatedBy generation: UInt64) {
-        activeGeneration = generation
-        target?.flush(invalidatedBy: generation)
-        hasFrame = false
-    }
-
-    func didDisplayFirstFrame(generation: UInt64) {
-        guard generation == activeGeneration, target != nil else { return }
-        hasFrame = true
-    }
-
-    func didFlush(generation: UInt64) {
-        guard generation == activeGeneration else { return }
-        hasFrame = false
-    }
-}
-
 /// Wires Bonjour discovery to one generation-guarded capture source and the
 /// capture runtime. The picker is diagnostic; launch configuration can select
 /// the mode without interacting with the phone.
@@ -94,14 +45,11 @@ final class StreamModel {
     private(set) var drops: UInt64 = 0
     private(set) var sequence: UInt64 = 0
     private(set) var lastError: String?
-    var previewHasFrame: Bool { cameraPreviewChannel.hasFrame }
-    var depthPreviewHasFrame: Bool { depthPreviewChannel.hasFrame }
 
     var mode: CaptureMode = .dual {
         didSet {
             guard mode != oldValue else { return }
             appLog.info("model: mode -> \(mode.rawValue)")
-            clearPreviewCallbacksAndFlush()
             Task { await restartForModeChange() }
         }
     }
@@ -118,26 +66,12 @@ final class StreamModel {
     private var transitionGeneration = 0
     private var sourceRetryPending = false
     private(set) var captureActive = false
-    private var depthPreviewEnabled = false
-    @ObservationIgnored let cameraPreviewChannel = PreviewChannel()
-    @ObservationIgnored let depthPreviewChannel = PreviewChannel()
-    @ObservationIgnored private let previewDemo = PreviewDemoSource()
-    // Installation tokens reject stale SwiftUI dismantles; preview generations
-    // reject already-loaded capture closures and queued renderer work.
-    @ObservationIgnored private var previewGeneration: UInt64 = 0
-    @ObservationIgnored private var previewInstallationToken: UInt64 = 0
-    @ObservationIgnored private var activePreviewInstallationToken: UInt64?
-
     init() {
         let codecConfigIDs = CodecConfigIDAllocator()
         self.codecConfigIDs = codecConfigIDs
         arkitSource = ARKitSource(codecConfigIDs: codecConfigIDs)
         multiCamSource = MultiCamSource(codecConfigIDs: codecConfigIDs)
         imuSource = ImuSource()
-    }
-
-    private var previewChannels: [PreviewChannel] {
-        [cameraPreviewChannel, depthPreviewChannel]
     }
 
     func start() async {
@@ -178,7 +112,6 @@ final class StreamModel {
         let generation = transitionGeneration
         let previousRuntime = runtime
         currentTarget = nil
-        clearPreviewCallbacksAndFlush()
         if let previousRuntime {
             await previousRuntime.stop()
             guard generation == transitionGeneration else { return }
@@ -192,18 +125,17 @@ final class StreamModel {
             attitudeAvailable: imuSource.isAttitudeAvailable
         )
         let capabilities = source.capabilities(imu: imuCapabilities)
-        let deviceID = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
+        let deviceID = UserDefaults.standard.string(forKey: "phoneName") ?? UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
         let runtime = NetworkNodeRuntime(
             target: target,
             identity: NodeIdentity(
                 nodeID: deviceID,
-                model: UIDevice.current.model,
+                model: UserDefaults.standard.string(forKey: "phoneName") ?? UIDevice.current.model,
                 camera: source.cameraName
             ),
             capabilities: capabilities,
             callbacks: NodeRuntimeCallbacks(
                 onStartCapture: { [weak self, imuSource] in
-                    await self?.activatePreviewCallbacks(for: source)
                     try await source.start()
                     await self?.setCaptureActive(true)
                     imuSource.start(includeAttitude: source.includeAttitude)
@@ -212,7 +144,6 @@ final class StreamModel {
                     imuSource.stop()
                     await self?.setCaptureActive(false)
                     await source.stop()
-                    await self?.clearPreviewCallbacksAndFlush()
                 },
                 onStateChange: { [weak self] snapshot in
                     Task { @MainActor in
@@ -297,56 +228,14 @@ final class StreamModel {
         }
     }
 
-    func installPreviewTargets(
-        camera: any PreviewRenderTarget,
-        depth: any PreviewRenderTarget
-    ) -> UInt64 {
-        if activePreviewInstallationToken != nil {
-            clearPreviewCallbacksAndFlush()
-        }
-        previewInstallationToken &+= 1
-        let installationToken = previewInstallationToken
-        activePreviewInstallationToken = installationToken
-        for (channel, target) in zip(previewChannels, [camera, depth]) {
-            channel.install(target)
-        }
-        if runtime != nil || PreviewDemoSource.isRequested {
-            activatePreviewCallbacks(for: sessionSource)
-        }
-        return installationToken
-    }
-
-    func uninstallPreviewTargets(token: UInt64) {
-        guard activePreviewInstallationToken == token else { return }
-        // Drop the token before clearing so the demo fixture's
-        // keep-alive in clearPreviewCallbacksAndFlush cannot restart.
-        activePreviewInstallationToken = nil
-        clearPreviewCallbacksAndFlush()
-        for channel in previewChannels { channel.uninstall() }
-    }
-
-    private func activatePreviewCallbacks(for source: (any CaptureSource)?) {
-        previewGeneration &+= 1
-        let generation = previewGeneration
-        let targets = previewChannels.compactMap { $0.activate(generation: generation) }
-        guard targets.count == previewChannels.count else { return }
-        if PreviewDemoSource.isRequested {
-            source?.clearPreviewTargets()
-            previewDemo.start(enqueue: targets[0], depthEnqueue: targets[1])
-        } else {
-            source?.setPreviewTargets(camera: targets[0], depth: targets[1])
-        }
+    func resumeCapture() {
+        guard captureActive else { return }
+        if mode == .arkit { arkitSource.resumeCamera() }
+        else { sessionSource?.requestKeyframe() }
     }
 
     private func setCaptureActive(_ active: Bool) {
         captureActive = active
-    }
-
-    private func applyDepthEnabledState(_ enabled: Bool) {
-        guard depthPreviewEnabled != enabled else { return }
-        depthPreviewEnabled = enabled
-        guard captureActive else { return }
-        restartPreviewCallbacksForDepthChange()
     }
 
     private func applyDepthConfiguration(
@@ -354,32 +243,7 @@ final class StreamModel {
         to source: any CaptureSource
     ) async {
         let enabled = applied.streamEnabled(source.depthStreamID)
-        applyDepthEnabledState(enabled)
         await source.setDepthEnabled(enabled)
-    }
-
-    private func restartPreviewCallbacksForDepthChange() {
-        clearPreviewCallbacksAndFlush(reactivateDemo: false)
-        activatePreviewCallbacks(for: sessionSource)
-    }
-
-    private func clearPreviewCallbacksAndFlush(reactivateDemo: Bool = true) {
-        previewGeneration &+= 1
-        let invalidatedGeneration = previewGeneration
-        // The renderer token is invalidated synchronously before callback
-        // removal, so a capture callback that already loaded its closure can
-        // only queue work that the renderer executor will reject.
-        for channel in previewChannels {
-            channel.flush(invalidatedBy: invalidatedGeneration)
-        }
-        sessionSource?.clearPreviewTargets()
-        previewDemo.stop()
-        // The simulator demo fixture survives connect/mode churn for as long
-        // as a preview installation is live; device builds compile this out.
-        if reactivateDemo, PreviewDemoSource.isRequested,
-           activePreviewInstallationToken != nil {
-            activatePreviewCallbacks(for: sessionSource)
-        }
     }
 
     private func restartForModeChange() async {

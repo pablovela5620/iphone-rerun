@@ -8,17 +8,12 @@ public final class RerunRecording: @unchecked Sendable {
     }
     private var handle: OpaquePointer?
 
-    public init(filePath: URL, recordingID: String, previewURL: String? = nil) throws {
+    public init(filePath: URL, recordingID: String, port: UInt16 = 0) throws {
         var error = [CChar](repeating: 0, count: 1024)
         handle = filePath.path.withCString { path in
             recordingID.withCString { identifier in
                 "iphone-rerun".withCString { application in
-                    if let previewURL {
-                        return previewURL.withCString { preview in
-                            ir_open(path, application, identifier, preview, &error, error.count)
-                        }
-                    }
-                    return ir_open(path, application, identifier, nil, &error, error.count)
+                    ir_open(path, application, identifier, port, &error, error.count)
                 }
             }
         }
@@ -37,9 +32,9 @@ public final class RerunRecording: @unchecked Sendable {
             ir_log_video(handle, path, time, source, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, keyframe ? 1 : 0, error, capacity)
         } } }
     }
-    public func logDepth(entity: String, time: Int64, source: Int64, data: Data) throws {
+    public func logDepth(entity: String, time: Int64, source: Int64, data: Data, width: UInt32, height: UInt32, stride: UInt32) throws {
         try call { handle, error, capacity in entity.withCString { path in data.withUnsafeBytes { bytes in
-            ir_log_depth_png(handle, path, time, source, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, error, capacity)
+            ir_log_depth(handle, path, time, source, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, width, height, stride, error, capacity)
         } } }
     }
     public func logConfidence(entity: String, time: Int64, source: Int64, data: Data, width: UInt32, height: UInt32) throws {
@@ -70,21 +65,6 @@ public final class RerunRecording: @unchecked Sendable {
     }
     public func logWorld(entity: String) throws {
         try call { handle, error, capacity in entity.withCString { path in ir_log_world(handle, path, error, capacity) } }
-    }
-    public struct Statistics: Sendable {
-        public let previewBytes: UInt64
-        public let previewDropped: UInt64
-        public let previewQueuedBytes: UInt64
-        public let previewConnected: Bool
-        public let previewDroppedVideoFrames: UInt64
-        public let previewError: String?
-    }
-    public func statistics() -> Statistics {
-        var value = IRStats()
-        if let handle { ir_stats(handle, &value) }
-        return Statistics(previewBytes: value.preview_bytes, previewDropped: value.preview_dropped,
-                          previewQueuedBytes: value.preview_queued_bytes, previewConnected: value.preview_connected != 0, previewDroppedVideoFrames: value.preview_dropped_video_frames,
-                          previewError: value.preview_error == 0 ? nil : "Preview disabled: local SDK flush timed out; archive recording continues")
     }
     public func flush() throws { try call { ir_flush($0, $1, $2) } }
     public func close() throws {

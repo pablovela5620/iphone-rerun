@@ -40,7 +40,7 @@ Open [the coordinator](http://127.0.0.1:7860/) on that machine. The relay flag f
 2. Select both phones and wait for **Ready**. Choose **Confidence** and click **Start capture**. The phone view shows its colour stream next to sensor tabs. Use the arrow in the tab bar to reach the IMU plots. The desktop view shows both local ARKit poses with a tab for each phone and a shared IMU tab.
 3. Keep the apps in the foreground. Backgrounding interrupts the camera. A coordinator outage leaves local recording running. Reconnect before stopping.
 4. Click **Stop capture** and leave the apps open until transfer completes. The coordinator checks byte counts and SHA-256. Use **Retry download** if a transfer fails. Phone copies remain until explicitly deleted.
-5. Select the session from the **Live** menu to replay both verified files. The files and layouts are under `recordings/<session-id>/`. The common `video` timeline starts at the coordinator's session origin. `source` preserves each phone's monotonic time. The clocks are synchronized in software. Camera exposures and physical camera origins are independent.
+5. Select the session from the **Live** menu to replay both verified files. The files and layouts are under `recordings/<session-id>/`. The common `video` timeline starts at the coordinator's session origin. `source` preserves each phone's monotonic time. The clocks are synchronized in software. Camera exposures are independent, and each phone has its own local ARKit world origin (the two phones are not spatially aligned).
 
 ## Catalog
 

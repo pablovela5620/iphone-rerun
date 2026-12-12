@@ -4,692 +4,246 @@ import StreamCore
 import Synchronization
 import simd
 
-enum MultiCamSourceError: LocalizedError {
-    case unsupported
-    case noCamera(String)
-    case noSupportedFormat(String)
-    case cannotAdd(String)
-    case hardwareCost(Float)
-
-    var errorDescription: String? {
-        switch self {
-        case .unsupported:
-            "dual-camera capture requires AVCaptureMultiCamSession support"
-        case .noCamera(let name):
-            "dual-camera capture could not find the rear \(name) camera"
-        case .noSupportedFormat(let name):
-            "rear \(name) camera has no MultiCam-supported 1280x720@30 format"
-        case .cannotAdd(let component):
-            "dual-camera capture could not add \(component)"
-        case .hardwareCost(let cost):
-            "dual-camera capture hardware cost \(cost) exceeds the runnable limit of 1.0"
-        }
-    }
-}
-
-extension MultiCamSource: CaptureSource {
-    var cameraName: String { "rear-dual" }
-    var videoStreamIDs: [String] {
-        [NodeRuntimeStream.videoWide, NodeRuntimeStream.videoUltraWide]
-    }
-    var depthStreamID: String { NodeRuntimeStream.depthLidar }
-    var includeAttitude: Bool { true }
-
-    func capabilities(imu: ImuCapabilities) -> NodeCapabilities {
-        NodeCapabilities.captureMode(
-            camera: cameraName,
-            videoStreamIDs: videoStreamIDs,
-            supportsImu: imu.available,
-            supportsMotionAttitude: imu.available && imu.attitudeAvailable,
-            supportsArkitDepth: false,
-            supportsLidarDepth: Self.lidarCapabilityAvailable()
-        )
-    }
-
-    func configureRuntimeCallbacks(
-        submissions: CaptureRuntimeSubmissions,
-        onEncoded: @escaping @Sendable () -> Void,
-        onCounters: @escaping @Sendable (Int) -> Void,
-        onError: @escaping @Sendable (String) -> Void
-    ) {
-        onEncodedSample = submissions.video
-        onDepthSample = submissions.depth
-        onCalibrationAvailable = submissions.reportCalibration
-        self.onCounters = onCounters
-        self.onError = onError
-    }
-
-    func clearRuntimeCallbacks() {
-        onEncodedSample = nil
-        onDepthSample = nil
-        onCalibrationAvailable = nil
-        onCounters = nil
-        onError = nil
-    }
-
-
-    func samplesEncoded(from snapshot: NodeRuntimeSnapshot, currentValue: Int) -> Int {
-        Int(snapshot.lastSequence)
-    }
-}
-
-/// Simultaneous rear wide and ultra-wide capture with independent H.264
-/// encoders. Both outputs and encoders run on one serial queue.
-final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
-    AVCaptureDepthDataOutputDelegate,
-    @unchecked Sendable {
-    typealias EncodedSampleCallback = @Sendable (
-        _ streamID: String, _ ptsNs: Int64, _ keyframe: Bool,
-        _ codecConfigID: UInt32, _ data: Data
-    ) -> Void
-    typealias DepthSampleCallback = @Sendable (_ ptsNs: Int64, _ depth: PackedDepthBuffer) -> Void
-    typealias CalibrationAvailableCallback = @Sendable () -> Void
-
+/// Simultaneous rear wide + ultra-wide MultiCam capture with optional LiDAR depth and factory extrinsic.
+final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate, @unchecked Sendable {
     private struct Callbacks: ~Copyable {
-        var encodedSample: EncodedSampleCallback?
-        var depthSample: DepthSampleCallback?
-        var calibrationAvailable: CalibrationAvailableCallback?
-        var counters: (@Sendable (Int) -> Void)?
-        var error: (@Sendable (String) -> Void)?
+        var onVideo: (@Sendable (String, Int64, Bool, Data) -> Void)?
+        var onDepth: (@Sendable (Int64, PackedDepthBuffer) -> Void)?
+        var onCalibration: (@Sendable () -> Void)?
+        var onCounters: (@Sendable (Int) -> Void)?
+        var onError: (@Sendable (String) -> Void)?
     }
-
-    private struct FirstFrameIntrinsics: Sendable {
-        let fx: Float
-        let fy: Float
-        let cx: Float
-        let cy: Float
-        let width: UInt32
-        let height: UInt32
-
-        var proto: CameraIntrinsics {
-            var value = CameraIntrinsics()
-            value.fx = Double(fx)
-            value.fy = Double(fy)
-            value.cx = Double(cx)
-            value.cy = Double(cy)
-            value.width = width
-            value.height = height
-            return value
-        }
-    }
-
-    private enum CameraKind: Hashable, Sendable {
-        case wide
-        case ultraWide
-
-        var name: String {
-            switch self {
-            case .wide: "wide"
-            case .ultraWide: "ultra-wide"
-            }
-        }
-
-        var streamID: String {
-            switch self {
-            case .wide: NodeRuntimeStream.videoWide
-            case .ultraWide: NodeRuntimeStream.videoUltraWide
-            }
-        }
-    }
-
+    private enum Cam: String { case wide, ultrawide }
     private static let factoryCalibration = FactoryCalibrationCache()
 
-    private let queue = DispatchQueue(label: "com.emve.iphonererun.multicam")
-    private let callbacks = Mutex(Callbacks())
-    private let codecConfigIDs: CodecConfigIDAllocator
-    private var session: AVCaptureMultiCamSession?
-    private var depthOutput: AVCaptureDepthDataOutput?
-    private var lidarInput: AVCaptureDeviceInput?
-    private var depthEnabled = false
-    private(set) var isLidarActive = false
-    private var outputKinds: [ObjectIdentifier: CameraKind] = [:]
-    private var observers: [NSObjectProtocol] = []
-    private var encoders: [CameraKind: H264Encoder] = [:]
-    private var intrinsics: [CameraKind: FirstFrameIntrinsics] = [:]
-    private var depthIntrinsics: FirstFrameIntrinsics?
-    private var ultraWideParentFromCamera: [Float]?
-    private var capturedCount = 0
-    private var encodedCount = 0
-    private var generation: UInt64 = 0
-    private let calibrationRevision = Mutex<UInt32>(0)
+    private let queue = DispatchQueue(label: "com.emve.iphonererun.multicam"), callbacks = Mutex(Callbacks())
+    private var session: AVCaptureMultiCamSession?, observers: [NSObjectProtocol] = []
+    private var outputKinds: [ObjectIdentifier: Cam] = [:], encoders: [Cam: H264Encoder] = [:]
+    private var intrinsics: [Cam: CameraIntrinsics] = [:], depthIntrinsics: CameraIntrinsics?
+    private var ultraWideExtrinsic: [Float]?, captured = 0, encoded = 0, generation: UInt64 = 0
 
-    init(codecConfigIDs: CodecConfigIDAllocator) {
-        self.codecConfigIDs = codecConfigIDs
+    func setCallbacks(
+        video: (@Sendable (String, Int64, Bool, Data) -> Void)?, depth: (@Sendable (Int64, PackedDepthBuffer) -> Void)?,
+        calibration: (@Sendable () -> Void)?, counters: (@Sendable (Int) -> Void)?, error: (@Sendable (String) -> Void)?
+    ) {
+        callbacks.withLock { $0.onVideo = video; $0.onDepth = depth; $0.onCalibration = calibration; $0.onCounters = counters; $0.onError = error }
     }
 
-    var onEncodedSample: EncodedSampleCallback? {
-        get { callbacks.withLock { $0.encodedSample } }
-        set { callbacks.withLock { $0.encodedSample = newValue } }
-    }
-    var onDepthSample: DepthSampleCallback? {
-        get { callbacks.withLock { $0.depthSample } }
-        set { callbacks.withLock { $0.depthSample = newValue } }
-    }
-    var onCalibrationAvailable: CalibrationAvailableCallback? {
-        get { callbacks.withLock { $0.calibrationAvailable } }
-        set { callbacks.withLock { $0.calibrationAvailable = newValue } }
-    }
-    var onCounters: (@Sendable (Int) -> Void)? {
-        get { callbacks.withLock { $0.counters } }
-        set { callbacks.withLock { $0.counters = newValue } }
-    }
-    var onError: (@Sendable (String) -> Void)? {
-        get { callbacks.withLock { $0.error } }
-        set { callbacks.withLock { $0.error = newValue } }
+    static var supportsDepth: Bool {
+        guard let uw = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back),
+              let lidar = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) else { return false }
+        return lidarVideoFormat(for: lidar, ultraWide: uw) != nil
     }
 
     func start() async throws {
         guard AVCaptureMultiCamSession.isMultiCamSupported else {
-            let error = MultiCamSourceError.unsupported
-            callbacks.withLock { $0.error }?(error.localizedDescription)
-            throw error
+            let e = err("dual-camera capture requires AVCaptureMultiCamSession support")
+            callbacks.withLock { $0.onError }?(e.localizedDescription); throw e
         }
-
-        // The virtual-device photo session and MultiCam cannot run together.
-        // Fetch once per process and wait for it to stop before MultiCam starts.
-        let factoryExtrinsic = await Self.factoryCalibration.value()
-        try await withCheckedThrowingContinuation { continuation in
+        // Dual-wide virtual photo session cannot coexist with MultiCam; fetch once and stop it first.
+        let ext = await Self.factoryCalibration.value()
+        try await withCheckedThrowingContinuation { cont in
             queue.async {
-                do {
-                    try self.startLocked(factoryExtrinsic: factoryExtrinsic)
-                    continuation.resume()
-                } catch {
-                    let message = error.localizedDescription
-                    appLog.error("multicam: start failed: \(message)")
-                    self.callbacks.withLock { $0.error }?(message)
-                    self.stopLocked()
-                    continuation.resume(throwing: error)
+                do { try self.startLocked(extrinsic: ext); cont.resume() }
+                catch {
+                    appLog.error("multicam: start failed: \(error.localizedDescription)")
+                    self.callbacks.withLock { $0.onError }?(error.localizedDescription)
+                    self.stopLocked(); cont.resume(throwing: error)
                 }
             }
         }
     }
 
-    func stop() async {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                self.stopLocked()
-                continuation.resume()
-            }
-        }
-    }
-
-    func requestKeyframe() {
-        queue.async {
-            for encoder in self.encoders.values { encoder.requestKeyframe() }
-        }
-    }
-
-    func setDepthEnabled(_ enabled: Bool) async {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                self.depthEnabled = enabled
-                guard let session = self.session,
-                      DualCameraDepthPolicy.shouldWireDepthOutput(
-                        depthEnabled: enabled,
-                        sessionRunning: session.isRunning,
-                        lidarActive: self.isLidarActive,
-                        hasDepthOutput: self.depthOutput != nil
-                      ) else {
-                    continuation.resume()
-                    return
-                }
-                guard let input = self.lidarInput else {
-                    self.failLocked("running LiDAR capture has no retained depth input")
-                    continuation.resume()
-                    return
-                }
-                session.beginConfiguration()
-                do {
-                    try self.addDepthOutput(
-                        input: input,
-                        device: input.device,
-                        videoFormat: input.device.activeFormat,
-                        to: session
-                    )
-                    session.commitConfiguration()
-                } catch {
-                    session.commitConfiguration()
-                    self.failLocked("could not enable depth during capture: \(error)")
-                }
-                continuation.resume()
-            }
-        }
-    }
-
-    static func lidarCapabilityAvailable() -> Bool {
-        guard let ultraWide = AVCaptureDevice.default(
-            .builtInUltraWideCamera, for: .video, position: .back
-        ), let lidar = AVCaptureDevice.default(
-            .builtInLiDARDepthCamera, for: .video, position: .back
-        ) else { return false }
-        return lidarVideoFormat(for: lidar, ultraWide: ultraWide) != nil
-    }
+    func stop() async { await withCheckedContinuation { c in queue.async { self.stopLocked(); c.resume() } } }
+    func requestKeyframe() { queue.async { self.encoders.values.forEach { $0.requestKeyframe() } } }
 
     func calibrations() async -> [CameraCalibration] {
         for _ in 0..<50 {
-            let values = await intrinsicsSnapshot()
-            if let wide = values.0, let ultraWide = values.1 {
-                return makeCalibrations(
-                    wide: wide,
-                    ultraWide: ultraWide,
-                    depth: values.2,
-                    extrinsic: values.3
-                )
+            let snap: (CameraIntrinsics?, CameraIntrinsics?, CameraIntrinsics?, [Float]?) = await withCheckedContinuation { c in
+                queue.async { c.resume(returning: (self.intrinsics[.wide], self.intrinsics[.ultrawide], self.depthIntrinsics, self.ultraWideExtrinsic)) }
             }
-            do {
-                try await Task.sleep(for: .milliseconds(100))
-            } catch {
-                return []
+            if let w = snap.0, let uw = snap.1 {
+                return [CameraCalibration(name: "wide", intrinsics: w), CameraCalibration(name: "ultrawide", intrinsics: uw, parentFromCamera: snap.3)]
+                    + (snap.2.map { [CameraCalibration(name: "depth", intrinsics: $0)] } ?? [])
             }
+            guard (try? await Task.sleep(for: .milliseconds(100))) != nil else { return [] }
         }
         appLog.error("multicam: calibration timed out waiting for first-frame intrinsics")
         return []
     }
 
-    private func intrinsicsSnapshot() async -> (
-        FirstFrameIntrinsics?, FirstFrameIntrinsics?, FirstFrameIntrinsics?, [Float]?
-    ) {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: (
-                    self.intrinsics[.wide],
-                    self.intrinsics[.ultraWide],
-                    self.depthIntrinsics,
-                    self.ultraWideParentFromCamera
-                ))
-            }
-        }
-    }
-
-    private func makeCalibrations(
-        wide: FirstFrameIntrinsics,
-        ultraWide: FirstFrameIntrinsics,
-        depth: FirstFrameIntrinsics?,
-        extrinsic: [Float]?
-    ) -> [CameraCalibration] {
-        let revision = calibrationRevision.withLock { value in
-            precondition(value < UInt32.max, "calibration revision exhausted")
-            value += 1
-            return value
-        }
-        let wideCalibration = CameraCalibrationWire.make(
-            streamID: NodeRuntimeStream.videoWide,
-            intrinsics: wide.proto,
-            parentStreamID: "",
-            parentFromCamera: nil,
-            calibrationID: revision
-        )
-        if let extrinsic, extrinsic.count != 16 {
-            appLog.error(
-                "multicam: omitting factory extrinsic with invalid count \(extrinsic.count)"
-            )
-        }
-        let ultraWideCalibration = CameraCalibrationWire.make(
-            streamID: NodeRuntimeStream.videoUltraWide,
-            intrinsics: ultraWide.proto,
-            parentStreamID: NodeRuntimeStream.videoWide,
-            parentFromCamera: extrinsic,
-            calibrationID: revision
-        )
-        var calibrations = [wideCalibration, ultraWideCalibration]
-        if let depth {
-            var depthCalibration = CameraCalibration()
-            depthCalibration.streamID = NodeRuntimeStream.depthLidar
-            depthCalibration.intrinsics = depth.proto
-            depthCalibration.calibrationID = revision
-            calibrations.append(depthCalibration)
-        }
-        return calibrations
-    }
-
-    private func startLocked(factoryExtrinsic: [Float]?) throws {
+    private func startLocked(extrinsic: [Float]?) throws {
         guard session == nil else { return }
-        generation &+= 1
-        capturedCount = 0
-        encodedCount = 0
-        intrinsics.removeAll()
-        depthIntrinsics = nil
-        ultraWideParentFromCamera = factoryExtrinsic
-        lidarInput = nil
-
-        guard let ultraWide = AVCaptureDevice.default(
-            .builtInUltraWideCamera, for: .video, position: .back
-        ) else { throw MultiCamSourceError.noCamera("ultra-wide") }
-        let lidar = AVCaptureDevice.default(
-            .builtInLiDARDepthCamera, for: .video, position: .back
-        )
-        let lidarFormat = lidar.flatMap { Self.lidarVideoFormat(for: $0, ultraWide: ultraWide) }
-        guard let fallbackWide = AVCaptureDevice.default(
-            .builtInWideAngleCamera, for: .video, position: .back
-        ) else { throw MultiCamSourceError.noCamera("wide") }
-        let wide = lidarFormat == nil ? fallbackWide : lidar!
-        isLidarActive = lidarFormat != nil
-
-        let session = AVCaptureMultiCamSession()
-        session.beginConfiguration()
-        try addCamera(wide, kind: .wide, to: session, selectedFormat: lidarFormat)
-        try addCamera(ultraWide, kind: .ultraWide, to: session)
-        session.commitConfiguration()
-        guard session.hardwareCost <= 1.0 else {
-            throw MultiCamSourceError.hardwareCost(session.hardwareCost)
+        generation &+= 1; captured = 0; encoded = 0; intrinsics.removeAll(); depthIntrinsics = nil; ultraWideExtrinsic = extrinsic
+        guard let uw = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back),
+              let fallback = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else { throw err("missing rear cameras") }
+        let lidar = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+        let lidarFmt = lidar.flatMap { Self.lidarVideoFormat(for: $0, ultraWide: uw) }
+        let s = AVCaptureMultiCamSession()
+        s.beginConfiguration()
+        try addCamera(lidarFmt != nil ? lidar! : fallback, kind: .wide, to: s, format: lidarFmt, withDepth: lidarFmt != nil)
+        try addCamera(uw, kind: .ultrawide, to: s, format: nil, withDepth: false)
+        s.commitConfiguration()
+        guard s.hardwareCost <= 1.0 else { throw err("dual-camera hardware cost \(s.hardwareCost) exceeds 1.0") }
+        for (name, label) in [(AVCaptureSession.wasInterruptedNotification, "interrupted"), (AVCaptureSession.runtimeErrorNotification, "runtime error")] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: s, queue: nil) { [weak self, weak s] n in
+                self?.queue.async { if let self, s === self.session { self.failLocked("session \(label): \(String(describing: n.userInfo))") } }
+            })
         }
-
-        observe(session)
-        self.session = session
-        session.startRunning()
-        appLog.info("multicam: started wide+ultra-wide 1280x720@30 lidar=\(isLidarActive) depth=\(depthOutput != nil) hardwareCost=\(session.hardwareCost) pressureCost=\(session.systemPressureCost) factoryExtrinsic=\(factoryExtrinsic != nil)")
+        session = s; s.startRunning()
+        appLog.info("multicam: started 1280x720@30 lidar=\(lidarFmt != nil) cost=\(s.hardwareCost)")
     }
 
-    private func addCamera(
-        _ device: AVCaptureDevice,
-        kind: CameraKind,
-        to session: AVCaptureMultiCamSession,
-        selectedFormat: AVCaptureDevice.Format? = nil
-    ) throws {
-        guard let format = selectedFormat ?? Self.format1280x720At30(for: device) else {
-            throw MultiCamSourceError.noSupportedFormat(kind.name)
+    private func addCamera(_ dev: AVCaptureDevice, kind: Cam, to s: AVCaptureMultiCamSession, format: AVCaptureDevice.Format?, withDepth: Bool) throws {
+        let fmt = format ?? dev.formats.first { f in
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return f.isMultiCamSupported && d.width == 1280 && d.height == 720 && f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && 30 <= $0.maxFrameRate }
         }
-        try device.lockForConfiguration()
-        device.activeFormat = format
-        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
-        device.unlockForConfiguration()
-
-        let input = try AVCaptureDeviceInput(device: device)
-        guard session.canAddInput(input) else {
-            throw MultiCamSourceError.cannotAdd("\(kind.name) input")
+        guard let fmt else { throw err("no 1280x720@30 MultiCam format for \(kind.rawValue)") }
+        try dev.lockForConfiguration()
+        dev.activeFormat = fmt
+        dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+        dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+        dev.unlockForConfiguration()
+        let input = try AVCaptureDeviceInput(device: dev)
+        let out = AVCaptureVideoDataOutput()
+        out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+        out.alwaysDiscardsLateVideoFrames = true; out.setSampleBufferDelegate(self, queue: queue)
+        guard s.canAddInput(input), s.canAddOutput(out),
+              let port = input.ports(for: .video, sourceDeviceType: dev.deviceType, sourceDevicePosition: .back).first else { throw err("cannot add \(kind.rawValue)") }
+        s.addInputWithNoConnections(input); s.addOutputWithNoConnections(out)
+        let conn = AVCaptureConnection(inputPorts: [port], output: out)
+        guard s.canAddConnection(conn) else { throw err("cannot add \(kind.rawValue) connection") }
+        s.addConnection(conn)
+        if conn.isVideoStabilizationSupported { conn.preferredVideoStabilizationMode = .off }
+        if conn.isCameraIntrinsicMatrixDeliverySupported { conn.isCameraIntrinsicMatrixDeliveryEnabled = true }
+        outputKinds[ObjectIdentifier(out)] = kind
+        if withDepth {
+            let depthFmts = fmt.supportedDepthDataFormats.filter { CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DepthFloat16 }
+            let counts = depthFmts.map { let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription); return Int(d.width * d.height) }
+            guard let idx = DualCameraDepthPolicy.largestDepthFormatIndex(pixelCounts: counts),
+                  let dport = input.ports.first(where: { $0.mediaType == .depthData }) else { throw err("no LiDAR depth port") }
+            try dev.lockForConfiguration(); dev.activeDepthDataFormat = depthFmts[idx]; dev.unlockForConfiguration()
+            let dout = AVCaptureDepthDataOutput(); dout.isFilteringEnabled = false; dout.alwaysDiscardsLateDepthData = true
+            dout.setDelegate(self, callbackQueue: queue)
+            let dconn = AVCaptureConnection(inputPorts: [dport], output: dout)
+            guard s.canAddOutput(dout) else { throw err("cannot add depth output") }
+            s.addOutputWithNoConnections(dout)
+            guard s.canAddConnection(dconn) else { throw err("cannot add depth connection") }
+            s.addConnection(dconn)
         }
-        session.addInputWithNoConnections(input)
-
-        let output = CaptureSupport.videoDataOutput(delegate: self, queue: queue)
-        guard session.canAddOutput(output) else {
-            throw MultiCamSourceError.cannotAdd("\(kind.name) output")
-        }
-        session.addOutputWithNoConnections(output)
-
-        guard let port = input.ports(
-            for: .video,
-            sourceDeviceType: device.deviceType,
-            sourceDevicePosition: .back
-        ).first else {
-            throw MultiCamSourceError.cannotAdd("\(kind.name) video port")
-        }
-        let connection = AVCaptureConnection(inputPorts: [port], output: output)
-        guard session.canAddConnection(connection) else {
-            throw MultiCamSourceError.cannotAdd("\(kind.name) connection")
-        }
-        session.addConnection(connection)
-        if connection.isVideoStabilizationSupported {
-            connection.preferredVideoStabilizationMode = .off
-        }
-        if connection.isCameraIntrinsicMatrixDeliverySupported {
-            connection.isCameraIntrinsicMatrixDeliveryEnabled = true
-        }
-        outputKinds[ObjectIdentifier(output)] = kind
-        if kind == .wide, isLidarActive {
-            lidarInput = input
-            if depthEnabled {
-                try addDepthOutput(input: input, device: device, videoFormat: format, to: session)
-            }
-        }
-        appLog.info(
-            "multicam: configured \(kind.name) intrinsics=\(connection.isCameraIntrinsicMatrixDeliveryEnabled)"
-        )
     }
 
-    private func addDepthOutput(
-        input: AVCaptureDeviceInput,
-        device: AVCaptureDevice,
-        videoFormat: AVCaptureDevice.Format,
-        to session: AVCaptureMultiCamSession
-    ) throws {
-        let depthFormats = videoFormat.supportedDepthDataFormats.filter {
-            CMFormatDescriptionGetMediaSubType($0.formatDescription)
-                == kCVPixelFormatType_DepthFloat16
-        }
-        let pixelCounts = depthFormats.map {
-            let size = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-            return Int(size.width * size.height)
-        }
-        guard let index = DualCameraDepthPolicy.largestDepthFormatIndex(pixelCounts: pixelCounts),
-              let port = input.ports.first(where: { $0.mediaType == .depthData }) else {
-            throw MultiCamSourceError.cannotAdd("wide LiDAR depth format/port")
-        }
-        try device.lockForConfiguration()
-        device.activeDepthDataFormat = depthFormats[index]
-        device.unlockForConfiguration()
-        let output = AVCaptureDepthDataOutput()
-        output.isFilteringEnabled = false
-        output.alwaysDiscardsLateDepthData = true
-        output.setDelegate(self, callbackQueue: queue)
-        guard session.canAddOutput(output) else {
-            throw MultiCamSourceError.cannotAdd("wide LiDAR depth output")
-        }
-        session.addOutputWithNoConnections(output)
-        let connection = AVCaptureConnection(inputPorts: [port], output: output)
-        guard session.canAddConnection(connection) else {
-            throw MultiCamSourceError.cannotAdd("wide LiDAR depth connection")
-        }
-        session.addConnection(connection)
-        depthOutput = output
-    }
-
-    private static func lidarVideoFormat(
-        for lidar: AVCaptureDevice,
-        ultraWide: AVCaptureDevice
-    ) -> AVCaptureDevice.Format? {
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInLiDARDepthCamera, .builtInUltraWideCamera],
-            mediaType: .video,
-            position: .back
-        )
-        let paired = discovery.supportedMultiCamDeviceSets.contains { devices in
-            devices.contains(lidar) && devices.contains(ultraWide)
-        }
-        guard paired else { return nil }
-        return lidar.formats.first { format in
-            let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            let depthCounts = format.supportedDepthDataFormats.compactMap { depthFormat -> Int? in
-                guard CMFormatDescriptionGetMediaSubType(depthFormat.formatDescription)
-                    == kCVPixelFormatType_DepthFloat16 else { return nil }
-                let size = CMVideoFormatDescriptionGetDimensions(depthFormat.formatDescription)
-                return Int(size.width * size.height)
+    private static func lidarVideoFormat(for lidar: AVCaptureDevice, ultraWide: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        let disc = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInLiDARDepthCamera, .builtInUltraWideCamera], mediaType: .video, position: .back)
+        guard disc.supportedMultiCamDeviceSets.contains(where: { $0.contains(lidar) && $0.contains(ultraWide) }) else { return nil }
+        return lidar.formats.first { f in
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            let counts = f.supportedDepthDataFormats.compactMap { df -> Int? in
+                guard CMFormatDescriptionGetMediaSubType(df.formatDescription) == kCVPixelFormatType_DepthFloat16 else { return nil }
+                let s = CMVideoFormatDescriptionGetDimensions(df.formatDescription); return Int(s.width * s.height)
             }
             return DualCameraDepthPolicy.eligible(DualCameraDepthCandidate(
-                isLidar: true,
-                pairedWithUltraWide: paired,
-                width: Int(dimensions.width),
-                height: Int(dimensions.height),
-                supports30FPS: format.videoSupportedFrameRateRanges.contains {
-                    $0.minFrameRate <= 30 && 30 <= $0.maxFrameRate
-                },
-                isMultiCamSupported: format.isMultiCamSupported,
-                depthFloat16PixelCounts: depthCounts
-            ))
-        }
-    }
-
-    private static func format1280x720At30(
-        for device: AVCaptureDevice
-    ) -> AVCaptureDevice.Format? {
-        device.formats.first { format in
-            guard format.isMultiCamSupported else { return false }
-            let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            return dimensions.width == 1_280 && dimensions.height == 720
-                && format.videoSupportedFrameRateRanges.contains {
-                    $0.minFrameRate <= 30 && 30 <= $0.maxFrameRate
-                }
+                isLidar: true, pairedWithUltraWide: true, width: Int(d.width), height: Int(d.height),
+                supports30FPS: f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && 30 <= $0.maxFrameRate },
+                isMultiCamSupported: f.isMultiCamSupported, depthFloat16PixelCounts: counts))
         }
     }
 
     private func stopLocked() {
         generation &+= 1
-        removeObservers()
-        for encoder in encoders.values { encoder.invalidate() }
-        encoders.removeAll()
-        session?.stopRunning()
-        session = nil
-        depthOutput = nil
-        lidarInput = nil
-        isLidarActive = false
-        outputKinds.removeAll()
-        appLog.info(
-            "multicam: stopped (captured=\(capturedCount) encoded=\(encodedCount))"
-        )
+        observers.forEach { NotificationCenter.default.removeObserver($0) }; observers.removeAll()
+        encoders.values.forEach { $0.invalidate() }; encoders.removeAll()
+        session?.stopRunning(); session = nil; outputKinds.removeAll()
+        appLog.info("multicam: stopped (captured=\(captured) encoded=\(encoded))")
     }
 
-    private func observe(_ session: AVCaptureMultiCamSession) {
-        let center = NotificationCenter.default
-        observers.append(center.addObserver(
-            forName: AVCaptureSession.wasInterruptedNotification,
-            object: session,
-            queue: nil
-        ) { [weak self, weak session] notification in
-            let reason = (notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber)?
-                .intValue
-            self?.queue.async {
-                guard let self, session === self.session else { return }
-                self.failLocked(
-                    "session interrupted (reason=\(reason.map(String.init) ?? "unknown"))"
-                )
-            }
-        })
-        observers.append(center.addObserver(
-            forName: AVCaptureSession.runtimeErrorNotification,
-            object: session,
-            queue: nil
-        ) { [weak self, weak session] notification in
-            let error = notification.userInfo?[AVCaptureSessionErrorKey]
-            self?.queue.async {
-                guard let self, session === self.session else { return }
-                self.failLocked("session runtime error: \(String(describing: error))")
-            }
-        })
-    }
+    private func failLocked(_ msg: String) { appLog.error("multicam: \(msg)"); stopLocked(); callbacks.withLock { $0.onError }?(msg) }
+    private func err(_ msg: String) -> NSError { NSError(domain: "MultiCamSource", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
 
-    private func removeObservers() {
-        let center = NotificationCenter.default
-        for observer in observers { center.removeObserver(observer) }
-        observers.removeAll()
-    }
-
-    private func failLocked(_ message: String) {
-        appLog.error("multicam: \(message)")
-        stopLocked()
-        callbacks.withLock { $0.error }?(message)
-    }
-
-    func captureOutput(
-        _ output: AVCaptureOutput,
-        didOutput sampleBuffer: CMSampleBuffer,
-        from connection: AVCaptureConnection
-    ) {
-        guard let kind = outputKinds[ObjectIdentifier(output)],
-              let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        captureFirstIntrinsics(sampleBuffer, imageBuffer: imageBuffer, kind: kind)
-        do {
-            let encoder = try encoder(for: kind, imageBuffer: imageBuffer)
-            capturedCount += 1
-            let streamID = kind.streamID
-            encoder.encode(
-                imageBuffer: imageBuffer,
-                presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            ) { [weak self] generation, ptsNs, keyframe, codecConfigID, data in
-                guard let self, generation == self.generation else { return }
-                self.encodedCount += 1
-                self.callbacks.withLock { $0.encodedSample }?(
-                    streamID, ptsNs, keyframe, codecConfigID, data
-                )
-            }
-            if capturedCount % 150 == 0 {
-                callbacks.withLock { $0.counters }?(capturedCount)
-            }
-        } catch {
-            failLocked("\(kind.name) encoder creation failed: \(error)")
+    func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from conn: AVCaptureConnection) {
+        guard let kind = outputKinds[ObjectIdentifier(output)], let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        if intrinsics[kind] == nil, let d = CMGetAttachment(sb, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data {
+            intrinsics[kind] = CameraIntrinsics(matrix: d.withUnsafeBytes { $0.loadUnaligned(as: matrix_float3x3.self) },
+                                                width: UInt32(CVPixelBufferGetWidth(pb)), height: UInt32(CVPixelBufferGetHeight(pb)))
         }
+        do {
+            let enc = try encoders[kind] ?? { let e = try H264Encoder(for: pb, generation: generation, callbackQueue: queue); encoders[kind] = e; return e }()
+            captured += 1
+            enc.encode(imageBuffer: pb, pts: CMSampleBufferGetPresentationTimeStamp(sb)) { [weak self] gen, ptsNs, kf, data in
+                guard let self, gen == self.generation else { return }
+                self.encoded += 1; self.callbacks.withLock { $0.onVideo }?(kind.rawValue, ptsNs, kf, data)
+            }
+            if captured % 150 == 0 { callbacks.withLock { $0.onCounters }?(captured) }
+        } catch { failLocked("\(kind.rawValue) encoder failed: \(error)") }
     }
 
-    func depthDataOutput(
-        _ output: AVCaptureDepthDataOutput,
-        didOutput depthData: AVDepthData,
-        timestamp: CMTime,
-        connection: AVCaptureConnection
-    ) {
-        guard depthEnabled else { return }
-        if depthIntrinsics == nil, let calibration = depthData.cameraCalibrationData {
-            let matrix = calibration.intrinsicMatrix
-            let dimensions = calibration.intrinsicMatrixReferenceDimensions
-            depthIntrinsics = FirstFrameIntrinsics(
-                fx: matrix.columns.0.x,
-                fy: matrix.columns.1.y,
-                cx: matrix.columns.2.x,
-                cy: matrix.columns.2.y,
-                width: UInt32(dimensions.width),
-                height: UInt32(dimensions.height)
-            )
-            callbacks.withLock { $0.calibrationAvailable }?()
+    func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData, timestamp: CMTime, connection: AVCaptureConnection) {
+        if depthIntrinsics == nil, let cal = depthData.cameraCalibrationData {
+            let d = cal.intrinsicMatrixReferenceDimensions
+            depthIntrinsics = CameraIntrinsics(matrix: cal.intrinsicMatrix, width: UInt32(d.width), height: UInt32(d.height))
+            callbacks.withLock { $0.onCalibration }?()
         }
         let map = depthData.depthDataMap
-        CVPixelBufferLockBaseAddress(map, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
-        guard CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat16,
-              let base = CVPixelBufferGetBaseAddress(map) else { return }
-        let width = CVPixelBufferGetWidth(map)
-        let height = CVPixelBufferGetHeight(map)
-        let stride = CVPixelBufferGetBytesPerRow(map) / MemoryLayout<Float16>.size
-        let values = UnsafeBufferPointer(
-            start: base.assumingMemoryBound(to: Float16.self),
-            count: stride * height
-        )
-        let packed = DepthConversion.uint16MillimetersLE(
-            values: values, width: width, height: height, sourceRowStride: stride
-        )
-        callbacks.withLock { $0.depthSample }?(
-            Int64(CMTimeGetSeconds(timestamp) * 1_000_000_000), packed
-        )
+        CVPixelBufferLockBaseAddress(map, .readOnly); defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat16, let base = CVPixelBufferGetBaseAddress(map) else { return }
+        let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map), stride = CVPixelBufferGetBytesPerRow(map) / MemoryLayout<Float16>.size
+        let packed = DepthConversion.uint16MillimetersLE(values: UnsafeBufferPointer(start: base.assumingMemoryBound(to: Float16.self), count: stride * h), width: w, height: h, sourceRowStride: stride)
+        callbacks.withLock { $0.onDepth }?(Int64(CMTimeGetSeconds(timestamp) * 1e9), packed)
+    }
+}
+
+private actor FactoryCalibrationCache {
+    private var task: Task<[Float]?, Never>?
+    func value() async -> [Float]? {
+        if let task { return await task.value }
+        let t = Task { await FactoryCalibrationFetcher().fetch() }; task = t; return await t.value
+    }
+}
+
+private final class FactoryCalibrationFetcher: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    private struct State: ~Copyable { var cont: CheckedContinuation<[Float]?, Never>?; var expected = 0, received = 0; var extrinsic: [Float]? }
+    private let queue = DispatchQueue(label: "com.emve.iphonererun.factory-calibration"), state = Mutex(State())
+    private var session: AVCaptureSession?
+
+    func fetch() async -> [Float]? {
+        await withCheckedContinuation { cont in state.withLock { $0.cont = cont }; queue.async { self.startLocked() } }
     }
 
-    private func encoder(
-        for kind: CameraKind,
-        imageBuffer: CVImageBuffer
-    ) throws -> H264Encoder {
-        if let encoder = encoders[kind] { return encoder }
-
-        let encoder = try H264Encoder.forImageBuffer(
-            imageBuffer,
-            generation: generation,
-            codecConfigID: codecConfigIDs.allocate(),
-            callbackQueue: queue
-        )
-        encoders[kind] = encoder
-        return encoder
+    private func startLocked() {
+        do {
+            guard let dev = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) else { finish(nil); return }
+            let s = AVCaptureSession(), out = AVCapturePhotoOutput()
+            if dev.isGeometricDistortionCorrectionSupported { try dev.lockForConfiguration(); dev.isGeometricDistortionCorrectionEnabled = false; dev.unlockForConfiguration() }
+            out.isContentAwareDistortionCorrectionEnabled = false
+            let input = try AVCaptureDeviceInput(device: dev)
+            s.beginConfiguration(); s.sessionPreset = .photo
+            guard s.canAddInput(input), s.canAddOutput(out) else { finish(nil); return }
+            s.addInput(input); s.addOutput(out); s.commitConfiguration()
+            if out.isVirtualDeviceConstituentPhotoDeliverySupported { out.isVirtualDeviceConstituentPhotoDeliveryEnabled = true }
+            session = s; s.startRunning()
+            guard out.isVirtualDeviceConstituentPhotoDeliveryEnabled, out.isCameraCalibrationDataDeliverySupported else { finish(nil); return }
+            state.withLock { $0.expected = dev.constituentDevices.count }
+            let cfg = AVCapturePhotoSettings()
+            cfg.virtualDeviceConstituentPhotoDeliveryEnabledDevices = dev.constituentDevices
+            cfg.isCameraCalibrationDataDeliveryEnabled = true
+            out.capturePhoto(with: cfg, delegate: self)
+            queue.asyncAfter(deadline: .now() + 10) { self.finish(self.state.withLock { $0.extrinsic }) }
+        } catch { finish(nil) }
     }
 
-    private func captureFirstIntrinsics(
-        _ sampleBuffer: CMSampleBuffer,
-        imageBuffer: CVImageBuffer,
-        kind: CameraKind
-    ) {
-        guard intrinsics[kind] == nil else { return }
-        guard let data = CMGetAttachment(
-            sampleBuffer,
-            key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
-            attachmentModeOut: nil
-        ) as? Data else { return }
-        let matrix = data.withUnsafeBytes {
-            $0.loadUnaligned(as: matrix_float3x3.self)
-        }
-        let intrinsics = FirstFrameIntrinsics(
-            fx: matrix.columns.0.x,
-            fy: matrix.columns.1.y,
-            cx: matrix.columns.2.x,
-            cy: matrix.columns.2.y,
-            width: UInt32(CVPixelBufferGetWidth(imageBuffer)),
-            height: UInt32(CVPixelBufferGetHeight(imageBuffer))
-        )
-        self.intrinsics[kind] = intrinsics
-        appLog.info(
-            "multicam: first-frame intrinsics stream=\(kind.streamID) fx=\(intrinsics.fx) fy=\(intrinsics.fy) cx=\(intrinsics.cx) cy=\(intrinsics.cy) size=\(intrinsics.width)x\(intrinsics.height)"
-        )
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        let ext: [Float]? = photo.sourceDeviceType == .builtInUltraWideCamera ? photo.cameraCalibrationData.map {
+            let m = $0.extrinsicMatrix
+            return [m.columns.0.x, m.columns.0.y, m.columns.0.z, 0, m.columns.1.x, m.columns.1.y, m.columns.1.z, 0,
+                    m.columns.2.x, m.columns.2.y, m.columns.2.z, 0, m.columns.3.x / 1000, m.columns.3.y / 1000, m.columns.3.z / 1000, 1]
+        } : nil
+        let done: ([Float]?, Bool) = state.withLock { s in s.received += 1; if let ext { s.extrinsic = ext }; return (s.extrinsic, s.received >= s.expected) }
+        if done.1 { finish(done.0) }
+    }
+
+    private func finish(_ ext: [Float]?) {
+        guard let cont = state.withLock({ let c = $0.cont; $0.cont = nil; return c }) else { return }
+        queue.async { self.session?.stopRunning(); self.session = nil; cont.resume(returning: ext) }
     }
 }

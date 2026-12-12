@@ -1,38 +1,26 @@
 <script>
   let state = $state.raw({ nodes: [], sessions: [], active_session_id: null });
-  let selected = $state([]);
-  let saved = $state('');
-  let confidence = $state(true);
-  let busy = $state(false);
-  let error = $state('');
-  let connectionError = $state('');
-  let catalog = $state.raw({});
+  let selected = $state([]), saved = $state(''), confidence = $state(true);
+  let busy = $state(false), error = $state(''), connectionError = $state(''), catalog = $state.raw({});
   let active = $derived(state.sessions.find(s => s.session_id === state.active_session_id));
-  let ready = $derived(selected.length > 0 && selected.length <= 4 &&
-    selected.every(id => state.nodes.some(n => n.node_id === id && n.ready)));
+  let ready = $derived(selected.length > 0 && selected.length <= 4 && selected.every(id => state.nodes.some(n => n.node_id === id && n.ready)));
 
   async function request(path, body) {
-    const response = await fetch(path, body && {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || response.statusText);
-    return result;
+    const res = await fetch(path, body && { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    return data;
   }
 
   async function command(path, body = {}) {
-    busy = true;
-    error = '';
-    try {
-      await request(path, body);
-      state = await request('/health');
-      saved = '';
-    } catch (e) { error = e.message; }
+    busy = true; error = '';
+    try { await request(path, body); state = await request('/health'); saved = ''; }
+    catch (e) { error = e.message; }
     finally { busy = false; }
   }
 
   function connect(element) {
-    let viewer, timer, schemaTimer, disposed = false, current = '', indexed = '';
+    let viewer, timer, disposed = false, current = '', indexed = '';
     async function refresh() {
       try {
         const next = await request('/health');
@@ -40,42 +28,33 @@
         if (!busy) state = next;
         if (active) selected = active.node_ids;
         const complete = next.sessions.filter(s => s.complete).map(s => s.session_id).join();
-        if (complete !== indexed) {
-          indexed = complete;
-          catalog = await request('/catalog');
-        }
+        if (complete !== indexed) { indexed = complete; catalog = await request('/catalog'); }
         const session = saved ? state.sessions.find(s => s.session_id === saved) : active;
-        if (!session || session.stopping && !saved) return;
+        if (!session || (session.stopping && !saved)) return;
         const id = session.session_id;
-        const sources = saved ? (catalog[id] ? [catalog[id]] : Object.values(session.files).map(path => new URL(path, location.href).href)) :
-          state.nodes.filter(n => session.node_ids.includes(n.node_id) && n.state === 'recording' && n.proxy).map(n => n.proxy);
+        const sources = saved
+          ? (catalog[id] ? [catalog[id]] : Object.values(session.files).map(p => new URL(p, location.href).href))
+          : state.nodes.filter(n => session.node_ids.includes(n.node_id) && n.state === 'recording' && n.proxy).map(n => n.proxy);
         if (!sources.length || disposed) return;
         const key = [id, ...sources].join();
         if (key === current) return;
         await viewer.close('all');
-        await viewer.open(sources, {navigate:true});
+        await viewer.open(sources, { navigate: true });
         await viewer.open(new URL(`/sessions/${id}/${saved ? '' : 'live-'}layout.rrd`, location.href).href);
         current = key;
-        clearTimeout(schemaTimer);
-        schemaTimer = setTimeout(async () => {
-          const schema = await viewer.getRecordingSchema().catch(() => null);
-          if (schema) console.info("Viewer entities", schema.entities.length, schema.entities.map(e => e.entityPath).join(" "));
-        }, 3000);
       } catch (e) { connectionError = e.message; }
       finally { if (!disposed) timer = setTimeout(refresh, 900); }
     }
 
-    async function start() {
+    (async () => {
       const modulePath = '/npm/index.js';
-      const {WebViewer} = await import(/* @vite-ignore */ modulePath);
+      const { WebViewer } = await import(/* @vite-ignore */ modulePath);
       if (disposed) return;
       viewer = new WebViewer();
-      await viewer.start(null, element, {width:'100%', height:'100%', hideWelcomeScreen:true,
-        analytics:'off', theme:'dark', memoryLimit:'512MB', videoDecoder:'prefer_hardware'});
+      await viewer.start(null, element, { width: '100%', height: '100%', hideWelcomeScreen: true, analytics: 'off', theme: 'dark', memoryLimit: '512MB', videoDecoder: 'prefer_hardware' });
       await refresh();
-    }
-    start().catch(e => error = e.message);
-    return () => { disposed = true; clearTimeout(timer); clearTimeout(schemaTimer); viewer?.stop(); };
+    })().catch(e => error = e.message);
+    return () => { disposed = true; clearTimeout(timer); viewer?.stop(); };
   }
 </script>
 
@@ -85,14 +64,14 @@
   <select aria-label="Recording" bind:value={saved}>
     <option value="">Live</option>
     {#each state.sessions.filter(s => s.complete).toReversed() as session (session.session_id)}
-      <option value={session.session_id}>{catalog[session.session_id] ? 'Catalog' : 'Replay'} · {session.session_id.slice(0,8)}</option>
+      <option value={session.session_id}>{catalog[session.session_id] ? 'Catalog' : 'Replay'} · {session.session_id.slice(0, 8)}</option>
     {/each}
   </select>
   <label><input type="checkbox" bind:checked={confidence} disabled={!!active}/> Confidence</label>
   {#if active}
     <button class="stop" disabled={busy || active.stopping} onclick={() => command('/sessions/stop')}>Stop capture</button>
   {:else}
-    <button disabled={busy || !ready} onclick={() => command('/sessions/start', {node_ids:selected, confidence_enabled:confidence})}>Start capture</button>
+    <button disabled={busy || !ready} onclick={() => command('/sessions/start', { node_ids: selected, confidence_enabled: confidence })}>Start capture</button>
   {/if}
 </header>
 <section>
@@ -100,10 +79,9 @@
     <label>
       <input type="checkbox" disabled={!!active} value={phone.node_id} bind:group={selected}/>
       <strong>{phone.name}</strong>
-      <span class={{ok:phone.connected && phone.synchronized}}>{!phone.connected ? 'Offline' : phone.ready ? 'Ready' : phone.state}</span>
+      <span class={{ ok: phone.connected && phone.synchronized }}>{!phone.connected ? 'Offline' : phone.ready ? 'Ready' : phone.state}</span>
       {#if phone.connected && phone.sync_uncertainty_ms != null}±{phone.sync_uncertainty_ms.toFixed(1)} ms{/if}
-      {(phone.archive_bytes/1e6).toFixed(1)} MB
-      {phone.error}
+      {(phone.archive_bytes / 1e6).toFixed(1)} MB {phone.error}
     </label>
   {:else}
     Waiting for phones on the local network

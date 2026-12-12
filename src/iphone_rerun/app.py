@@ -16,8 +16,7 @@ from iphone_rerun.rrd_control import CaptureControl, create_app
 
 class _Server(uvicorn.Server):
     @contextmanager
-    def capture_signals(self) -> Iterator[None]:
-        yield
+    def capture_signals(self) -> Iterator[None]: yield
 
 
 def build_ui(control: CaptureControl, *, catalog: CaptureCatalog | None = None) -> FastAPI:
@@ -26,12 +25,10 @@ def build_ui(control: CaptureControl, *, catalog: CaptureCatalog | None = None) 
 
     @app.get("/catalog")
     async def recordings() -> dict[str, str]:
-        if catalog is None:
-            return {}
+        if catalog is None: return {}
         async with lock:
             for s in list(control.sessions.values()):
-                if s.finished and len(s.files) == len(s.node_ids):
-                    await asyncio.to_thread(catalog.register, s)
+                if s.finished and len(s.files) == len(s.node_ids): await asyncio.to_thread(catalog.register, s)
             return {k: catalog.dataset.segment_url(k) for k in catalog.captures()}
 
     app.mount("/npm", StaticFiles(directory=root / "ios/viewer/npm"))
@@ -41,8 +38,7 @@ def build_ui(control: CaptureControl, *, catalog: CaptureCatalog | None = None) 
 
 async def run(catalog_url: str | None = None, relay_lan: bool = False) -> None:
     shutdown, loop = asyncio.Event(), asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, shutdown.set)
+    for sig in (signal.SIGINT, signal.SIGTERM): loop.add_signal_handler(sig, shutdown.set)
     adv, servers, tasks, sig_task = ServiceAdvertiser(50051), [], [], asyncio.create_task(shutdown.wait())
     try:
         await asyncio.to_thread(adv.register)
@@ -55,19 +51,14 @@ async def run(catalog_url: str | None = None, relay_lan: bool = False) -> None:
         tasks = [asyncio.create_task(s.serve()) for s in servers]
         await asyncio.wait([*tasks, sig_task], return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for s in servers:
-            s.should_exit = True
+        for s in servers: s.should_exit = True
         await asyncio.gather(*tasks, return_exceptions=True)
-        sig_task.cancel()
-        await asyncio.gather(sig_task, return_exceptions=True)
+        sig_task.cancel(); await asyncio.gather(sig_task, return_exceptions=True)
         await asyncio.to_thread(adv.unregister)
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.remove_signal_handler(sig)
+        for sig in (signal.SIGINT, signal.SIGTERM): loop.remove_signal_handler(sig)
 
 
-def main(catalog_url: str | None = None, relay_lan: bool = False) -> None:
-    asyncio.run(run(catalog_url=catalog_url, relay_lan=relay_lan))
+def main(catalog_url: str | None = None, relay_lan: bool = False) -> None: asyncio.run(run(catalog_url=catalog_url, relay_lan=relay_lan))
 
 
-if __name__ == "__main__":
-    tyro.cli(main)
+if __name__ == "__main__": tyro.cli(main)

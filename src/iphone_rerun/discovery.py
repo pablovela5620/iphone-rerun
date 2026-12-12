@@ -134,24 +134,19 @@ class ServiceAdvertiser:
             return local_ip_address()
         h: str = socket.gethostname().rstrip(".")
         enforce_single_coordinator(browse_coordinators(), own=DiscoveredCoordinator(SERVICE_NAME, h if "." in h else f"{h}.local", self.port, self.owner_id))
-        with self._lock:
-            self._stopped = False
+        with self._lock: self._stopped = False
         self._spawn()
         time.sleep(0.2)
-        with self._lock:
-            proc: subprocess.Popen[bytes] | None = self._process
+        with self._lock: proc: subprocess.Popen[bytes] | None = self._process
         if proc is not None and proc.poll() is not None:
             with self._lock:
-                if self._process is proc:
-                    self._process = None
+                if self._process is proc: self._process = None
             raise RuntimeError(f"mDNS registration exited immediately with code {proc.returncode}")
-        if os.environ.get(ALLOW_MULTIPLE_COORDINATORS_ENV) != "1":
-            if loser := elect_single_coordinator(browse_coordinators(), self.owner_id):
-                self.unregister()
-                raise CoordinatorAlreadyAdvertisingError(f"mDNS convergence elected another coordinator at {loser.host}:{loser.port}")
+        if os.environ.get(ALLOW_MULTIPLE_COORDINATORS_ENV) != "1" and (loser := elect_single_coordinator(browse_coordinators(), self.owner_id)):
+            self.unregister()
+            raise CoordinatorAlreadyAdvertisingError(f"mDNS convergence elected another coordinator at {loser.host}:{loser.port}")
         mon: threading.Thread = threading.Thread(target=self._monitor_forever, name="iphone-rerun-mdns", daemon=True)
-        with self._lock:
-            self._monitor = mon
+        with self._lock: self._monitor = mon
         mon.start()
         return local_ip_address()
 
@@ -159,38 +154,26 @@ class ServiceAdvertiser:
         proc: subprocess.Popen[bytes] = subprocess.Popen(registration_command(self.port, self.owner_id), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env())
         with self._lock:
             stopped: bool = self._stopped
-            if not stopped:
-                self._process = proc
-        if stopped:
-            proc.terminate()
-            proc.wait(timeout=5.0)
+            if not stopped: self._process = proc
+        if stopped: proc.terminate(); proc.wait(timeout=5.0)
 
     def _monitor_forever(self) -> None:
         while True:
-            with self._lock:
-                proc, stopped = self._process, self._stopped
-            if proc is None or stopped:
-                return
+            with self._lock: proc, stopped = self._process, self._stopped
+            if proc is None or stopped: return
             code: int = proc.wait()
             with self._lock:
-                if self._stopped:
-                    return
+                if self._stopped: return
             print(f"mDNS registration exited with code {code}; re-registering", flush=True)
             time.sleep(RESPAWN_DELAY_SECONDS)
             with self._lock:
-                if self._stopped:
-                    return
-            try:
-                self._spawn()
-            except OSError as err:
-                print(f"mDNS re-registration failed: {err}", flush=True)
+                if self._stopped: return
+            try: self._spawn()
+            except OSError as err: print(f"mDNS re-registration failed: {err}", flush=True)
 
     def unregister(self) -> None:
         with self._lock:
             self._stopped = True
             proc, self._process, mon = self._process, None, self._monitor
-        if proc is not None:
-            proc.terminate()
-            proc.wait(timeout=5.0)
-        if mon is not None and mon is not threading.current_thread():
-            mon.join()
+        if proc is not None: proc.terminate(); proc.wait(timeout=5.0)
+        if mon is not None and mon is not threading.current_thread(): mon.join()

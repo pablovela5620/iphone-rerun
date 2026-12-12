@@ -71,7 +71,7 @@ def _save_rrd(path: Path, session_id: str, layout: rrb.Blueprint) -> None:
 
 
 def save_layout(directory: Path, session_id: str, cameras: Mapping[str, str], confidence: bool) -> None:
-    """Save portable RBLs and browser-loadable layout RRDs carrying the shared recording ID."""
+    # Browser HTTP loader requires a data recording alongside a blueprint, so emit layout RRDs carrying the shared recording ID.
     directory.mkdir(parents=True, exist_ok=True)
     layout: rrb.Blueprint = make_blueprint(cameras, confidence)
     tmp_rbl: Path = directory / f".layout-{uuid4().hex}.rbl"

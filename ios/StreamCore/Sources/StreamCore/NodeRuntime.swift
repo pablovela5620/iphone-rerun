@@ -2,12 +2,11 @@ import CryptoKit
 import Foundation
 import simd
 
-/// JSON WebSocket control plane; sensor samples go straight to the local Rerun bridge.
 public actor NetworkNodeRuntime {
     private let host: String, port: Int, identity: NodeIdentity, callbacks: NodeRuntimeCallbacks, directory: URL
     private var socket: URLSessionWebSocketTask?
     private var connectionTask, statusTask, statsTask, uploadTask: Task<Void, Never>?
-    private var sessionID = "", captureError = "", originNs: Int64 = 0, recording = false, stopped = false
+    private var sessionID = "", captureError = "", originNs: Int64 = 0, captureGen: UInt64 = 0, recording = false, stopped = false
     private var finalized: [String: RecordingFile] = [:]
     nonisolated let writer: CaptureWriter
 
@@ -33,6 +32,7 @@ public actor NetworkNodeRuntime {
 
     public func stop() async {
         stopped = true
+        captureGen &+= 1
         connectionTask?.cancel(); connectionTask = nil
         statusTask?.cancel(); statusTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
@@ -88,6 +88,8 @@ public actor NetworkNodeRuntime {
             writer.setClock(try decodeClock(msg))
         case "start":
             guard !recording, let id = msg["session_id"] as? String else { break }
+            captureGen &+= 1
+            let myGen = captureGen
             sessionID = id; originNs = msg["origin_ns"] as? Int64 ?? 0; captureError = ""
             do {
                 guard let sync = msg["sync"] as? [String: Any] else { throw RuntimeError("missing clock mapping") }
@@ -102,6 +104,8 @@ public actor NetworkNodeRuntime {
                 recording = true
                 statsTask = Task { while !Task.isCancelled { self.writer.recordStatistics(); try? await Task.sleep(for: .seconds(1)) } }
                 try await callbacks.onStartCapture()
+                // Guard against actor reentrancy if stop() ran while awaiting camera startup.
+                guard myGen == captureGen, !stopped else { await callbacks.onStopCapture(); return }
                 callbacks.onRequestKeyframe()
                 Task { await self.reportCalibration() }
                 publish(.streaming)
@@ -113,13 +117,23 @@ public actor NetworkNodeRuntime {
                 try await send(["type": "status", "state": "error", "session_id": id, "error": captureError])
             }
         case "stop":
-            if msg["session_id"] as? String == sessionID { await stopCapture() }
+            guard let id = msg["session_id"] as? String else { break }
+            if recording && id == sessionID { await stopCapture() }
+            else if finalized[id] == nil {
+                // Unblock coordinator recovery if this phone never started or lost its unfinalized session.
+                try? await send(["type": "status", "state": "error", "session_id": id, "error": "Recording not found on phone"])
+            }
         case "delete_archive":
-            if let id = msg["session_id"] as? String, let item = finalized[id], !(recording && sessionID == id) {
-                let file = directory.appendingPathComponent(item.sessionID + ".rrd")
+            guard let id = msg["session_id"] as? String, !(recording && sessionID == id) else { break }
+            let file = directory.appendingPathComponent(id + ".rrd")
+            let manifest = directory.appendingPathComponent(id + ".json")
+            if finalized[id] != nil {
                 if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
-                try FileManager.default.removeItem(at: directory.appendingPathComponent(item.sessionID + ".json"))
+                try FileManager.default.removeItem(at: manifest)
                 finalized.removeValue(forKey: id)
+                try await send(["type": "archive_deleted", "session_id": id])
+            } else if !FileManager.default.fileExists(atPath: file.path) && !FileManager.default.fileExists(atPath: manifest.path) {
+                // Idempotent ack when a previous archive_deleted message was lost in transit.
                 try await send(["type": "archive_deleted", "session_id": id])
             }
         case "upload":
@@ -139,6 +153,7 @@ public actor NetworkNodeRuntime {
 
     private func stopCapture() async {
         guard recording else { return }
+        captureGen &+= 1
         await callbacks.onStopCapture()
         statsTask?.cancel(); statsTask = nil; writer.recordStatistics(); recording = false
         do {

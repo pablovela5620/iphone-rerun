@@ -2,7 +2,6 @@ import Foundation
 import Network
 import StreamCore
 
-/// Discovers `_iphone-rerun._tcp` over Bonjour and resolves it to a dialable host/port.
 final class DiscoveryClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.emve.iphonererun.discovery")
     private var browser: NWBrowser?, resolver: NWConnection?
@@ -23,7 +22,10 @@ final class DiscoveryClient: @unchecked Sendable {
         guard browser == nil else { return }
         let b = NWBrowser(for: .bonjour(type: "_iphone-rerun._tcp", domain: nil), using: .tcp)
         browser = b
-        b.browseResultsChangedHandler = { [weak self] results, _ in self?.queue.async { self?.update(results) } }
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self else { return }
+            self.queue.async { self.update(results) }
+        }
         b.stateUpdateHandler = { [weak self] state in
             guard let self, case .failed(let err) = state else { return }
             self.queue.async { appLog.error("discovery: browser failed: \(err), restarting"); self.browser?.cancel(); self.browser = nil; self.startBrowser() }

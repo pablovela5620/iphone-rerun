@@ -4,20 +4,13 @@ import simd
 
 struct CaptureStats: Sendable { var samples: UInt64 = 0, archiveBytes: UInt64 = 0, error = "" }
 
-/// Serializes the Rerun bridge; the SDK owns the file and live gRPC sinks.
 final class CaptureWriter: Sendable {
     private struct State {
-        var recording: RerunRecording?
-        var file: URL?
-        var clock = CaptureClock()
-        var confidence = false
-        var stats = CaptureStats()
-        var calibrations: [String: CameraIntrinsics] = [:]
-        var lastLoggedError = ""
-        var loggedDepthIntrinsics: CameraIntrinsics?
+        var recording: RerunRecording?, file: URL?, loggedDepthIntrinsics: CameraIntrinsics?
+        var clock = CaptureClock(), confidence = false, stats = CaptureStats()
+        var calibrations: [String: CameraIntrinsics] = [:], lastLoggedError = ""
     }
-    private let state = Mutex(State())
-    private let nodeID: String
+    private let state = Mutex(State()), nodeID: String
     private var world: String { "\(nodeID)/world" }
 
     init(nodeID: String) { self.nodeID = nodeID }
@@ -88,16 +81,15 @@ final class CaptureWriter: Sendable {
                 s.calibrations[cam + "/pinhole"] = pose.intrinsics
             }
             try rec.logVideo(entity: cam + "/pinhole/video", time: t, source: source, data: data, keyframe: keyframe)
-            if let depth {
-                guard let k = pose.intrinsics.scaled(width: depth.width, height: depth.height) else { throw RuntimeError("invalid ARKit camera calibration") }
-                if s.calibrations[cam + "/pinhole_lowres"] != k {
-                    try rec.logPinhole(entity: cam + "/pinhole_lowres", time: t, source: source, k)
-                    s.calibrations[cam + "/pinhole_lowres"] = k
-                }
-                try rec.logDepth(entity: cam + "/pinhole_lowres/depth", time: t, source: source, data: depth.depthMillimetersLE, width: depth.width, height: depth.height, stride: depth.width * 2)
-                if s.confidence, let conf = depth.confidence {
-                    try rec.logConfidence(entity: cam + "/pinhole_lowres/confidence", time: t, source: source, data: conf, width: depth.width, height: depth.height)
-                }
+            guard let depth else { return }
+            guard let k = pose.intrinsics.scaled(width: depth.width, height: depth.height) else { throw RuntimeError("invalid ARKit camera calibration") }
+            if s.calibrations[cam + "/pinhole_lowres"] != k {
+                try rec.logPinhole(entity: cam + "/pinhole_lowres", time: t, source: source, k)
+                s.calibrations[cam + "/pinhole_lowres"] = k
+            }
+            try rec.logDepth(entity: cam + "/pinhole_lowres/depth", time: t, source: source, data: depth.depthMillimetersLE, width: depth.width, height: depth.height, stride: depth.width * 2)
+            if s.confidence, let conf = depth.confidence {
+                try rec.logConfidence(entity: cam + "/pinhole_lowres/confidence", time: t, source: source, data: conf, width: depth.width, height: depth.height)
             }
         }
     }
@@ -106,8 +98,7 @@ final class CaptureWriter: Sendable {
         write(source) { rec, t, s in
             let path = "\(world)/rig/depth"
             if let k = s.calibrations[path]?.scaled(width: UInt32(packed.width), height: UInt32(packed.height)), s.loggedDepthIntrinsics != k {
-                try rec.logPinhole(entity: path, time: t, source: source, k)
-                s.loggedDepthIntrinsics = k
+                try rec.logPinhole(entity: path, time: t, source: source, k); s.loggedDepthIntrinsics = k
             }
             try rec.logDepth(entity: "\(path)/image", time: t, source: source, data: packed.data, width: UInt32(packed.width), height: UInt32(packed.height), stride: UInt32(packed.rowStrideBytes))
         }
@@ -136,8 +127,7 @@ final class CaptureWriter: Sendable {
                 if c.name == "depth" { s.loggedDepthIntrinsics = nil } else { try rec.logPinhole(entity: path, time: t, source: source, c.intrinsics) }
                 s.calibrations[path] = c.intrinsics
                 if let m = c.parentFromCamera, m.count == 16 {
-                    let mat = simd_float4x4(columns: (SIMD4(m[0], m[1], m[2], m[3]), SIMD4(m[4], m[5], m[6], m[7]), SIMD4(m[8], m[9], m[10], m[11]), SIMD4(m[12], m[13], m[14], m[15])))
-                    let q = simd_quatf(mat).vector
+                    let q = simd_quatf(simd_float4x4(columns: (SIMD4(m[0], m[1], m[2], m[3]), SIMD4(m[4], m[5], m[6], m[7]), SIMD4(m[8], m[9], m[10], m[11]), SIMD4(m[12], m[13], m[14], m[15])))).vector
                     try rec.logTransform(entity: path, time: t, source: source, translation: [m[12], m[13], m[14]], quaternion: [q.x, q.y, q.z, q.w])
                 }
             }

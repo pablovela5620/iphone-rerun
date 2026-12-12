@@ -3,7 +3,6 @@ import Foundation
 import StreamCore
 import Synchronization
 
-/// Gravity-aligned ARKit world tracking pairing each H.264 access unit with its exact ARFrame pose/depth.
 final class ARKitSource: NSObject, ARSessionDelegate, @unchecked Sendable {
     private struct Callbacks: ~Copyable {
         var onFrame: (@Sendable (Int64, Bool, Data, WorldPose, ArkitDepthFrame?) -> Void)?

@@ -49,7 +49,10 @@ class TimeSyncEngine:
         offset: int = -((node_receive_ns - coordinator_send_ns + node_send_ns - coordinator_receive_ns) // 2)
         sample: _Sample = _Sample((coordinator_send_ns + coordinator_receive_ns) // 2, offset, rtt, refresh_id)
         if self._step_candidate is not None:
-            if abs(sample.offset_ns - self._step_ref_ns) > TIME_SYNC_STEP_NS:
+            if (
+                abs(sample.offset_ns - self._step_ref_ns) > TIME_SYNC_STEP_NS
+                and abs(sample.offset_ns - self._step_candidate.offset_ns) <= TIME_SYNC_STEP_NS
+            ):
                 self._samples = [self._step_candidate, sample]
                 self._step_candidate = None
                 return self.estimate(coordinator_now_ns=sample.midpoint_ns)

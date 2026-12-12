@@ -1,4 +1,3 @@
-//! C FFI bridge to Rerun's file and live gRPC server sinks plus AV1 depth encoding.
 use re_sdk::{RecordingStream, RecordingStreamBuilder, TimeCell};
 use re_sdk_types::{archetypes as ar, components as co, datatypes as dt};
 use re_types_core::DynamicArchetype;
@@ -27,7 +26,8 @@ fn boundary(err: *mut c_char, cap: usize, f: impl FnOnce() -> Res<()>) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             if !err.is_null() && cap > 0 {
-                let m = e.to_string(); let n = m.len().min(cap - 1);
+                let m = e.to_string();
+                let n = m.len().min(cap - 1);
                 unsafe { std::ptr::copy_nonoverlapping(m.as_ptr(), err.cast(), n); *err.add(n) = 0; }
             }
             -1
@@ -86,9 +86,12 @@ pub unsafe extern "C" fn ir_log_video(h: *mut IRRecording, p: *const c_char, t: 
 pub unsafe extern "C" fn ir_log_depth(h: *mut IRRecording, p: *const c_char, t: i64, s: i64, data: *const u8, len: usize, w: u32, ht: u32, stride: u32, e: *mut c_char, n: usize) -> i32 {
     with_ctx(h, p, t, s, e, n, |c, p| {
         if data.is_null() || w == 0 || ht == 0 || w > stride / 2 || stride as u64 * ht as u64 > len as u64 { return Err("Invalid depth dimensions".into()); }
-        if c.resolution != (w, ht) {
-            unsafe { depth_free(c.depth); c.depth = depth_new(w, ht); }
-            if c.depth.is_null() { return Err("AV1 initialization failed".into()); }
+        if c.depth.is_null() || c.resolution != (w, ht) {
+            // Allocate replacement before freeing the old encoder so failure never leaves a null pointer with a cached resolution.
+            let next = unsafe { depth_new(w, ht) };
+            if next.is_null() { return Err("AV1 initialization failed".into()); }
+            unsafe { depth_free(c.depth); }
+            c.depth = next;
             c.resolution = (w, ht);
             c.rec.log_static(p, &DynamicArchetype::new("rerun.archetypes.DepthVideoStream")
                 .with_component::<co::VideoCodec>("codec", [co::VideoCodec::AV1]).with_component::<co::DepthMeter>("meter", [125.0f32]))?;
@@ -152,6 +155,11 @@ pub unsafe extern "C" fn ir_log_text(h: *mut IRRecording, p: *const c_char, t: i
         c.rec.log(p, &ar::TextLog::new(unsafe { cstr(text) }?.to_owned()).with_level(unsafe { cstr(level) }?.to_owned()))?;
         Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ir_flush(h: *mut IRRecording, e: *mut c_char, n: usize) -> i32 {
+    boundary(e, n, || { unsafe { h.as_ref() }.ok_or("Recording is closed")?.rec.flush_with_timeout(Duration::from_secs(5))?; Ok(()) })
 }
 
 #[unsafe(no_mangle)]

@@ -28,14 +28,14 @@
         if (!busy) state = next;
         if (active) selected = active.node_ids;
         const complete = next.sessions.filter(s => s.complete).map(s => s.session_id).join();
-        if (complete !== indexed) { indexed = complete; catalog = await request('/catalog'); }
+        if (complete !== indexed) { catalog = await request('/catalog'); indexed = complete; }
         const session = saved ? state.sessions.find(s => s.session_id === saved) : active;
-        if (!session || (session.stopping && !saved)) return;
+        if (!session || (session.stopping && !saved)) { current = ''; return; }
         const id = session.session_id;
         const sources = saved
           ? (catalog[id] ? [catalog[id]] : Object.values(session.files).map(p => new URL(p, location.href).href))
           : state.nodes.filter(n => session.node_ids.includes(n.node_id) && n.state === 'recording' && n.proxy).map(n => n.proxy);
-        if (!sources.length || disposed) return;
+        if (!sources.length || disposed) { current = ''; return; }
         const key = [id, ...sources].join();
         if (key === current) return;
         await viewer.close('all');

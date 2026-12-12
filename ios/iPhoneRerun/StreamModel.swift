@@ -138,9 +138,17 @@ final class StreamModel {
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(5))
             self.retryPending = false
-            guard gen == self.generation, let target = self.currentTarget else { return }
-            appLog.info("model: retrying failed capture source")
-            self.currentTarget = nil; await self.connect(host: target.0, port: target.1)
+            guard gen == self.generation else { return }
+            if self.captureActive {
+                // Recover camera without stopping runtime so the active archive stays open.
+                appLog.info("model: retrying failed capture source in place")
+                do {
+                    if self.mode == .arkit { try await self.arkit.start() } else { try await self.multiCam.start() }
+                } catch { self.lastError = error.localizedDescription }
+            } else if let target = self.currentTarget {
+                appLog.info("model: retrying failed capture source")
+                self.currentTarget = nil; await self.connect(host: target.0, port: target.1)
+            }
         }
     }
 

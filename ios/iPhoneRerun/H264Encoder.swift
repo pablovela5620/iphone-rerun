@@ -3,7 +3,6 @@ import Foundation
 import StreamCore
 import VideoToolbox
 
-/// Queue-confined realtime H.264 encoder emitting Annex-B access units.
 final class H264Encoder: @unchecked Sendable {
     typealias SampleCallback = @Sendable (UInt64, Int64, Bool, Data) -> Void
     private let generation: UInt64, session: VTCompressionSession, callbackQueue: DispatchQueue
@@ -71,9 +70,14 @@ final class H264Encoder: @unchecked Sendable {
                 }
             }
         }
-        var total = 0, ptr: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(buf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total, dataPointerOut: &ptr) == kCMBlockBufferNoErr, let ptr else { return nil }
-        guard let au = try? AnnexB.accessUnit(fromAVCC: Data(bytes: ptr, count: total), nalLengthSize: Int(nalLen), parameterSets: paramSets, isKeyframe: keyframe) else { return nil }
+        let total = CMBlockBufferGetDataLength(buf)
+        var raw = Data(count: total)
+        let copyStatus = raw.withUnsafeMutableBytes { dst in
+            guard let base = dst.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+            return CMBlockBufferCopyDataBytes(buf, atOffset: 0, dataLength: total, destination: base)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+        guard let au = try? AnnexB.accessUnit(fromAVCC: raw, nalLengthSize: Int(nalLen), parameterSets: paramSets, isKeyframe: keyframe) else { return nil }
         return (Int64(CMSampleBufferGetPresentationTimeStamp(sb).seconds * 1e9), keyframe, au)
     }
 }

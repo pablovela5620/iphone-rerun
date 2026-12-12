@@ -35,7 +35,9 @@ def main() -> None:
     if args.output is not None:
         write_analysis_json(args.output, res)
     print(f"Decoded frames: { {n: e.frame_count for n, e in res.nodes.items()} }")
-    print(f"Matched flashes: {len(res.comparison.flashes)} | Max: {res.comparison.max_delta_ns / 1e6:.2f} ms | Adjusted: {res.comparison.max_adjusted_delta_ns / 1e6:.2f} ms")
+    print(f"Matched flashes: {len(res.comparison.flashes)}")
+    print(f"Observed maximum: {res.comparison.max_delta_ns / 1e6:.2f} ms")
+    print(f"Uncertainty-adjusted maximum: {res.comparison.max_adjusted_delta_ns / 1e6:.2f} ms")
     print("PASS" if res.comparison.passed else "FAIL")
     for r in res.comparison.failure_reasons:
         print(r)

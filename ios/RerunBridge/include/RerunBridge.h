@@ -5,6 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Bridge copies sample bytes before returning; ir_close consumes the handle even on failure. */
 typedef struct IRRecording IRRecording;
 IRRecording *ir_open(const char *file_path, const char *application_id, const char *recording_id, uint16_t port, char *error, size_t error_capacity);
 int32_t ir_log_video(IRRecording *, const char *entity, int64_t time_ns, int64_t source_ns, const uint8_t *bytes, size_t length, uint8_t keyframe, char *error, size_t error_capacity);
@@ -15,6 +16,7 @@ int32_t ir_log_pinhole(IRRecording *, const char *entity, int64_t time_ns, int64
 int32_t ir_log_scalar(IRRecording *, const char *entity, int64_t time_ns, int64_t source_ns, double value, char *error, size_t error_capacity);
 int32_t ir_log_text(IRRecording *, const char *entity, int64_t time_ns, int64_t source_ns, const char *text, const char *level, char *error, size_t error_capacity);
 int32_t ir_log_world(IRRecording *, const char *entity, char *error, size_t error_capacity);
+int32_t ir_flush(IRRecording *, char *error, size_t error_capacity);
 int32_t ir_close(IRRecording *, char *error, size_t error_capacity);
 #ifdef __cplusplus
 }

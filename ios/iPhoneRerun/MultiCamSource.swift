@@ -4,7 +4,6 @@ import StreamCore
 import Synchronization
 import simd
 
-/// Simultaneous rear wide + ultra-wide MultiCam capture with optional LiDAR depth and factory extrinsic.
 final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate, @unchecked Sendable {
     private struct Callbacks: ~Copyable {
         var onVideo: (@Sendable (String, Int64, Bool, Data) -> Void)?
@@ -87,11 +86,22 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard s.hardwareCost <= 1.0 else { throw err("dual-camera hardware cost \(s.hardwareCost) exceeds 1.0") }
         for (name, label) in [(AVCaptureSession.wasInterruptedNotification, "interrupted"), (AVCaptureSession.runtimeErrorNotification, "runtime error")] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: s, queue: nil) { [weak self, weak s] n in
-                self?.queue.async { if let self, s === self.session { self.failLocked("session \(label): \(String(describing: n.userInfo))") } }
+                let detail = String(describing: n.userInfo?[AVCaptureSessionInterruptionReasonKey] ?? n.userInfo?[AVCaptureSessionErrorKey] ?? "unknown")
+                guard let self else { return }
+                self.queue.async { if s === self.session { self.failLocked("session \(label): \(detail)") } }
             })
         }
         session = s; s.startRunning()
         appLog.info("multicam: started 1280x720@30 lidar=\(lidarFmt != nil) cost=\(s.hardwareCost)")
+    }
+
+    private func attach(_ out: AVCaptureOutput, port: AVCaptureInput.Port, to s: AVCaptureMultiCamSession, label: String) throws -> AVCaptureConnection {
+        guard s.canAddOutput(out) else { throw err("cannot add \(label) output") }
+        s.addOutputWithNoConnections(out)
+        let conn = AVCaptureConnection(inputPorts: [port], output: out)
+        guard s.canAddConnection(conn) else { throw err("cannot add \(label) connection") }
+        s.addConnection(conn)
+        return conn
     }
 
     private func addCamera(_ dev: AVCaptureDevice, kind: Cam, to s: AVCaptureMultiCamSession, format: AVCaptureDevice.Format?, withDepth: Bool) throws {
@@ -106,15 +116,14 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
         dev.unlockForConfiguration()
         let input = try AVCaptureDeviceInput(device: dev)
+        guard s.canAddInput(input), let port = input.ports(for: .video, sourceDeviceType: dev.deviceType, sourceDevicePosition: .back).first else {
+            throw err("cannot add \(kind.rawValue)")
+        }
+        s.addInputWithNoConnections(input)
         let out = AVCaptureVideoDataOutput()
         out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
         out.alwaysDiscardsLateVideoFrames = true; out.setSampleBufferDelegate(self, queue: queue)
-        guard s.canAddInput(input), s.canAddOutput(out),
-              let port = input.ports(for: .video, sourceDeviceType: dev.deviceType, sourceDevicePosition: .back).first else { throw err("cannot add \(kind.rawValue)") }
-        s.addInputWithNoConnections(input); s.addOutputWithNoConnections(out)
-        let conn = AVCaptureConnection(inputPorts: [port], output: out)
-        guard s.canAddConnection(conn) else { throw err("cannot add \(kind.rawValue) connection") }
-        s.addConnection(conn)
+        let conn = try attach(out, port: port, to: s, label: kind.rawValue)
         if conn.isVideoStabilizationSupported { conn.preferredVideoStabilizationMode = .off }
         if conn.isCameraIntrinsicMatrixDeliverySupported { conn.isCameraIntrinsicMatrixDeliveryEnabled = true }
         outputKinds[ObjectIdentifier(out)] = kind
@@ -126,11 +135,7 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             try dev.lockForConfiguration(); dev.activeDepthDataFormat = depthFmts[idx]; dev.unlockForConfiguration()
             let dout = AVCaptureDepthDataOutput(); dout.isFilteringEnabled = false; dout.alwaysDiscardsLateDepthData = true
             dout.setDelegate(self, callbackQueue: queue)
-            let dconn = AVCaptureConnection(inputPorts: [dport], output: dout)
-            guard s.canAddOutput(dout) else { throw err("cannot add depth output") }
-            s.addOutputWithNoConnections(dout)
-            guard s.canAddConnection(dconn) else { throw err("cannot add depth connection") }
-            s.addConnection(dconn)
+            _ = try attach(dout, port: dport, to: s, label: "depth")
         }
     }
 
@@ -194,56 +199,68 @@ final class MultiCamSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 }
 
 private actor FactoryCalibrationCache {
-    private var task: Task<[Float]?, Never>?
+    private var cached: [Float]??
     func value() async -> [Float]? {
-        if let task { return await task.value }
-        let t = Task { await FactoryCalibrationFetcher().fetch() }; task = t; return await t.value
+        if let cached { return cached }
+        let (result, permanent) = await FactoryCalibrationFetcher().fetch()
+        if permanent { cached = result }
+        return result
     }
 }
 
 private final class FactoryCalibrationFetcher: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
-    private struct State: ~Copyable { var cont: CheckedContinuation<[Float]?, Never>?; var expected = 0, received = 0; var extrinsic: [Float]? }
+    private struct State: ~Copyable { var cont: CheckedContinuation<([Float]?, Bool), Never>?; var expected = 0, received = 0; var extrinsic: [Float]? }
     private let queue = DispatchQueue(label: "com.emve.iphonererun.factory-calibration"), state = Mutex(State())
     private var session: AVCaptureSession?
 
-    func fetch() async -> [Float]? {
+    func fetch() async -> ([Float]?, Bool) {
         await withCheckedContinuation { cont in state.withLock { $0.cont = cont }; queue.async { self.startLocked() } }
     }
 
     private func startLocked() {
         do {
-            guard let dev = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) else { finish(nil); return }
+            guard let dev = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) else { finish(nil, permanent: true); return }
             let s = AVCaptureSession(), out = AVCapturePhotoOutput()
             if dev.isGeometricDistortionCorrectionSupported { try dev.lockForConfiguration(); dev.isGeometricDistortionCorrectionEnabled = false; dev.unlockForConfiguration() }
             out.isContentAwareDistortionCorrectionEnabled = false
             let input = try AVCaptureDeviceInput(device: dev)
             s.beginConfiguration(); s.sessionPreset = .photo
-            guard s.canAddInput(input), s.canAddOutput(out) else { finish(nil); return }
+            guard s.canAddInput(input), s.canAddOutput(out) else { appLog.error("multicam: factory calibration add failed"); finish(nil, permanent: false); return }
             s.addInput(input); s.addOutput(out); s.commitConfiguration()
             if out.isVirtualDeviceConstituentPhotoDeliverySupported { out.isVirtualDeviceConstituentPhotoDeliveryEnabled = true }
             session = s; s.startRunning()
-            guard out.isVirtualDeviceConstituentPhotoDeliveryEnabled, out.isCameraCalibrationDataDeliverySupported else { finish(nil); return }
+            if out.isVirtualDeviceConstituentPhotoDeliverySupported, !out.isVirtualDeviceConstituentPhotoDeliveryEnabled {
+                out.isVirtualDeviceConstituentPhotoDeliveryEnabled = true
+            }
+            guard out.isVirtualDeviceConstituentPhotoDeliverySupported, out.isVirtualDeviceConstituentPhotoDeliveryEnabled, out.isCameraCalibrationDataDeliverySupported else {
+                appLog.error("multicam: factory calibration unsupported"); finish(nil, permanent: true); return
+            }
             state.withLock { $0.expected = dev.constituentDevices.count }
             let cfg = AVCapturePhotoSettings()
             cfg.virtualDeviceConstituentPhotoDeliveryEnabledDevices = dev.constituentDevices
             cfg.isCameraCalibrationDataDeliveryEnabled = true
             out.capturePhoto(with: cfg, delegate: self)
-            queue.asyncAfter(deadline: .now() + 10) { self.finish(self.state.withLock { $0.extrinsic }) }
-        } catch { finish(nil) }
+            queue.asyncAfter(deadline: .now() + 10) {
+                appLog.error("multicam: factory calibration timed out")
+                let ext = self.state.withLock { $0.extrinsic }
+                self.finish(ext, permanent: ext != nil)
+            }
+        } catch { appLog.error("multicam: factory calibration failed: \(error)"); finish(nil, permanent: false) }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let error { appLog.error("multicam: factory calibration photo error: \(error)") }
         let ext: [Float]? = photo.sourceDeviceType == .builtInUltraWideCamera ? photo.cameraCalibrationData.map {
             let m = $0.extrinsicMatrix
             return [m.columns.0.x, m.columns.0.y, m.columns.0.z, 0, m.columns.1.x, m.columns.1.y, m.columns.1.z, 0,
                     m.columns.2.x, m.columns.2.y, m.columns.2.z, 0, m.columns.3.x / 1000, m.columns.3.y / 1000, m.columns.3.z / 1000, 1]
         } : nil
         let done: ([Float]?, Bool) = state.withLock { s in s.received += 1; if let ext { s.extrinsic = ext }; return (s.extrinsic, s.received >= s.expected) }
-        if done.1 { finish(done.0) }
+        if done.1 { finish(done.0, permanent: true) }
     }
 
-    private func finish(_ ext: [Float]?) {
+    private func finish(_ ext: [Float]?, permanent: Bool) {
         guard let cont = state.withLock({ let c = $0.cont; $0.cont = nil; return c }) else { return }
-        queue.async { self.session?.stopRunning(); self.session = nil; cont.resume(returning: ext) }
+        queue.async { self.session?.stopRunning(); self.session = nil; cont.resume(returning: (ext, permanent)) }
     }
 }

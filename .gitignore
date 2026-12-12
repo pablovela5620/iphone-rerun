@@ -28,3 +28,6 @@ coordinator-recordings/
 ios/RerunBridge/target/
 ios/StreamCore/.swiftpm/
 recordings/
+web/node_modules/
+web/dist/
+ios/viewer/npm/

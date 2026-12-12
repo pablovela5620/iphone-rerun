@@ -6,22 +6,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow as pa
-from rerun.experimental import Chunk, RrdReader
+from rerun.chunk import Chunk, RrdReader
 
 
 @dataclass(frozen=True, slots=True)
 class EncodedVideoSample:
-    """One H.264 access unit with its recorded synchronized timestamp."""
-
     timestamp_ns: int
     payload: bytes
     keyframe: bool
 
 
 def load_capture(paths: Sequence[Path], *, timeline: str = "video") -> dict[str, dict[str, list[EncodedVideoSample]]]:
-    """Read video by node/entity without remapping the stored shared timeline."""
     streams: dict[str, dict[str, list[EncodedVideoSample]]] = defaultdict(lambda: defaultdict(list))
-    path: Path
     for path in paths:
         chunk: Chunk
         for chunk in RrdReader(path).stream().filter(has_timeline=timeline):
@@ -32,30 +28,21 @@ def load_capture(paths: Sequence[Path], *, timeline: str = "video") -> dict[str,
             node: str = entity.strip("/").split("/")[0]
             times: list[int] = batch.column(timeline).cast(pa.int64()).to_pylist()
             samples: pa.Array = batch.column("VideoStream:sample")
-            keyframes: pa.Array | None = (
-                batch.column("VideoStream:is_keyframe")
-                if "VideoStream:is_keyframe" in batch.schema.names else None
-            )
-            index: int
-            timestamp: int
-            for index, timestamp in enumerate(times):
-                sample_values: list[list[int]] | None = samples[index].as_py()
-                if not sample_values:
+            keyframes: pa.Array | None = batch.column("VideoStream:is_keyframe") if "VideoStream:is_keyframe" in batch.schema.names else None
+            for i, ts in enumerate(times):
+                vals: list[list[int]] | None = samples[i].as_py()
+                if not vals:
                     continue
-                key_values: list[bool] | None = None if keyframes is None else keyframes[index].as_py()
-                streams[node][entity].append(EncodedVideoSample(
-                    timestamp_ns=timestamp, payload=bytes(sample_values[0]),
-                    keyframe=bool(key_values and key_values[0]),
-                ))
+                kfs: list[bool] | None = None if keyframes is None else keyframes[i].as_py()
+                streams[node][entity].append(EncodedVideoSample(ts, bytes(vals[0]), bool(kfs and kfs[0])))
     if not streams:
         raise ValueError(f"no VideoStream samples on timeline {timeline!r}")
     return dict(streams)
 
 
 def select_stream(streams: dict[str, list[EncodedVideoSample]], requested: str | None) -> str:
-    """Choose ARKit or wide video, or a requested entity-path suffix."""
     if requested is not None:
-        matches: list[str] = [entity for entity in streams if entity.endswith(requested)]
+        matches: list[str] = [e for e in streams if e.endswith(requested)]
         if len(matches) != 1:
             raise ValueError(f"expected one video entity matching {requested!r}, found {matches}")
         return matches[0]
@@ -63,4 +50,4 @@ def select_stream(streams: dict[str, list[EncodedVideoSample]], requested: str |
         for entity in streams:
             if entity.endswith(suffix):
                 return entity
-    return max(streams, key=lambda entity: len(streams[entity]))
+    return max(streams, key=lambda e: len(streams[e]))

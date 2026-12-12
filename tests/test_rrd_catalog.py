@@ -1,12 +1,16 @@
 """Catalog replay preserves the shared capture and each phone layer."""
 
+import hashlib
 from pathlib import Path
+
+import pytest
+from serde.json import to_json
 
 import rerun as rr
 
 from iphone_rerun.rrd_blueprint import save_layout
-from iphone_rerun.rrd_catalog import CaptureCatalog
-from iphone_rerun.rrd_control import Session
+from iphone_rerun.rrd_catalog import CaptureCatalog, register_copy
+from iphone_rerun.rrd_control import Session, SessionCatalog
 
 
 def test_captures_share_external_dataset_across_client_restarts(tmp_path: Path) -> None:
@@ -28,9 +32,10 @@ def test_captures_share_external_dataset_across_client_restarts(tmp_path: Path) 
             second: Session = Session("second", ["left"], True, False, cameras={"left": "arkit-rgb"}, stopping=True)
             second_dir: Path = tmp_path / "second"
             save_layout(second_dir, "second", second.cameras, False)
-            with rr.RecordingStream("iphone-rerun", recording_id="second") as recording:
-                recording.save(second_dir / "left.rrd")
-                recording.log("left/value", rr.Scalars(2.0))
+            if not (second_dir / "left.rrd").exists():
+                with rr.RecordingStream("iphone-rerun", recording_id="second") as recording:
+                    recording.save(second_dir / "left.rrd")
+                    recording.log("left/value", rr.Scalars(2.0))
             second.files["left"] = str(second_dir / "left.rrd")
             catalog.register(second)
             assert catalog.captures() == ["second", "capture"]
@@ -40,4 +45,12 @@ def test_captures_share_external_dataset_across_client_restarts(tmp_path: Path) 
             assert dataset.default_blueprint() is not None
             schema = str(dataset.schema())
             assert "left/value" in schema and "right/value" in schema
-            assert catalog.recording_url("capture", "https://computer.example").startswith("rerun+https://computer.example/")
+        for node, file in session.files.items():
+            data = Path(file).read_bytes()
+            session.finalized[node] = (hashlib.sha256(data).hexdigest(), len(data))
+        manifest = tmp_path / "catalog.json"
+        manifest.write_text(to_json(SessionCatalog([session], None)))
+        register_copy(directory, manifest, server.url())
+        (directory / "left.rrd").write_bytes(b"truncated")
+        with pytest.raises(ValueError, match="left"):
+            register_copy(directory, manifest, server.url())

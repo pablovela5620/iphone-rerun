@@ -2,27 +2,32 @@
 name = "iphone-rerun-bridge"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.98"
 
 [lib]
 name = "iphone_rerun_bridge"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-re_sdk = { version = "=0.37.1", default-features = false }
-re_sdk_types = { version = "=0.37.1", default-features = false }
+re_types_core = { path = "target/rerun/crates/store/re_types_core" }
+re_sdk = { path = "target/rerun/crates/top/re_sdk", default-features = false, features = ["server"] }
+re_sdk_types = { path = "target/rerun/crates/store/re_sdk_types", default-features = false }
+png = "0.18"
 
-re_log_encoding = { version = "=0.37.1", default-features = false, features = ["encoder"] }
-re_protos = { version = "=0.37.1", default-features = false }
-tokio = { version = "1.53", features = ["rt", "sync", "time", "net", "macros"] }
-tonic = { version = "0.14.6", default-features = false, features = ["transport", "tls-native-roots"] }
-async-stream = "0.3.6"
-prost = "0.14"
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
-re_log_encoding = { version = "=0.37.1", default-features = false, features = ["decoder"] }
+re_log_encoding = { path = "target/rerun/crates/store/re_log_encoding", default-features = false, features = ["decoder"] }
 tempfile = "3"
 
+[patch.crates-io]
+ecolor = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
+emath = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
+
+[profile.dev]
+debug = 0
+
 [profile.release]
+opt-level = 2
 strip = "debuginfo"
-lto = "thin"

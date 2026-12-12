@@ -1,42 +1,16 @@
 import SwiftUI
+import os
+
+let appLog = AppLog()
+
+/// Mirrors os_log to stdout because `devicectl launch --console` only surfaces stdout.
+struct AppLog {
+    private let logger = Logger(subsystem: "com.emve.iphonererun", category: "stream")
+    func info(_ m: String) { logger.info("\(m, privacy: .public)"); print("[stream] \(m)") }
+    func error(_ m: String) { logger.error("\(m, privacy: .public)"); print("[stream:error] \(m)") }
+}
 
 @main
 struct IPhoneRerunApp: App {
-    var body: some Scene {
-        WindowGroup {
-#if DEBUG
-            if let probeMode = CameraConcurrencyProbe.launchMode() {
-                ProbeView(mode: probeMode)
-            } else {
-                StreamView()
-            }
-#else
-            StreamView()
-#endif
-        }
-    }
+    var body: some Scene { WindowGroup { StreamView() } }
 }
-
-#if DEBUG
-/// Diagnostic screen for `--camera-probe <mode>` launches: runs one
-/// dual-camera concurrency probe and reports through the console log.
-struct ProbeView: View {
-    let mode: CameraConcurrencyProbe.Mode
-    @State private var probe = CameraConcurrencyProbe()
-    @State private var finished = false
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Text("camera probe: \(mode.rawValue)")
-                .font(.title3.bold())
-            Text(finished ? "done (see console log)" : "running…")
-                .foregroundStyle(finished ? .green : .secondary)
-        }
-        .task {
-            UIApplication.shared.isIdleTimerDisabled = true
-            await probe.run(mode: mode)
-            finished = true
-        }
-    }
-}
-#endif

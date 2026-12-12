@@ -5,9 +5,6 @@ channels = ["conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [pypi-dependencies]
-# Gradio 6.26 repeatedly remounts this official component; 6.20 passes canvas-identity tests.
-gradio = "==6.20.0"
-gradio-rerun = "==0.37.1"
 iphone_rerun = { path = ".", editable = true }
 
 # Values shared by tasks and scripts. The dev-phone UDID is discovered at
@@ -17,9 +14,14 @@ iphone_rerun = { path = ".", editable = true }
 APP_BUNDLE = "com.emve.iPhoneRerun"
 
 [tasks]
+viewer-build = { cmd = "bash scripts/build-viewer.sh", description = "Bundle canonical 0.44 with RoboCap rendering and depth segmentation" }
+bridge-prepare = { cmd = "bash ios/RerunBridge/prepare.sh", description = "Prepare pinned Rerun with slow-reader hysteresis" }
+ui-install = { cmd = "npm ci", cwd = "web", description = "Install locked Svelte tools" }
+ui-build = { cmd = "npm run check && npm run build", cwd = "web", description = "Check and bundle the coordinator" }
+register-copy = { cmd = "python -m iphone_rerun.rrd_catalog", description = "Verify and register a copied session on the catalog host" }
 app = { cmd = "python -m iphone_rerun.app", description = "Run phone control, verified RRD downloads, and the unified viewer" }
 bridge-build = { cmd = "bash ios/RerunBridge/build.sh all", description = "Build the native Rerun XCFramework" }
-bridge-test = { cmd = "cargo test --locked --manifest-path ios/RerunBridge/Cargo.toml", description = "Test local RRD writing and isolated preview" }
+bridge-test = { depends-on = ["bridge-prepare"], cmd = "cargo test --locked --manifest-path ios/RerunBridge/Cargo.toml", description = "Test phone RRD and gRPC sinks" }
 test = { cmd = "python -m pytest tests", env = { PIXI_DEV_MODE = "1" }, description = "Run the Python test suite" }
 sync-probe = { cmd = "python scripts/sync_probe.py", description = "Analyze a capture's flash-sync timing and write the evidence JSON" }
 # Portable CI entry points (CI steps stay `pixi run <task>`): every
@@ -59,7 +61,7 @@ cmd = "python scripts/terminate_app.py"
 [tasks.swift-test]
 depends-on = ["bridge-build"]
 description = "Run the StreamCore Swift test suite"
-cmd = "swift test"
+cmd = 'swift test -Xlinker "-L$CONDA_PREFIX/lib" -Xlinker -laom -Xlinker -rpath -Xlinker "$CONDA_PREFIX/lib"'
 cwd = "ios/StreamCore"
 
 # Linux discovery rides the system avahi-daemon; the CLI clients the
@@ -69,6 +71,11 @@ cwd = "ios/StreamCore"
 avahi = ">=0.8,<0.9"
 
 [dependencies]
+nodejs = "24.*"
+rust = "==1.98.0"
+cmake = ">=3.26"
+make = "*"
+aom = "3.*"
 fastapi = ">=0.115"
 uvicorn = ">=0.30"
 websockets = ">=14"
@@ -80,7 +87,7 @@ numpy = ">=2.5.1,<3"
 pillow = ">=12,<13"
 pyarrow = ">=24,<25"
 av = ">=18.0.0,<19"
-rerun-sdk = "==0.37.1"
+rerun-sdk = "==0.44.0"
 beartype = ">=0.22.9,<0.23"
 tyro = ">=1.0.15,<2"
 pyserde = ">=0.24"
@@ -88,6 +95,5 @@ orjson = ">=3.9"
 datafusion = "==54.0.0"
 
 [target.osx-arm64.dependencies]
-rust = "==1.96.0"
-rust-std-aarch64-apple-ios = "==1.96.0"
-rust-std-aarch64-apple-ios-sim = "==1.96.0"
+rust-std-aarch64-apple-ios = "==1.98.0"
+rust-std-aarch64-apple-ios-sim = "==1.98.0"

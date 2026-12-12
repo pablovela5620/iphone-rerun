@@ -13,7 +13,7 @@ fn archive_is_finalized_through_the_public_c_boundary() {
             cpath.as_ptr(),
             app.as_ptr(),
             recording.as_ptr(),
-            std::ptr::null(),
+            0,
             error.as_mut_ptr(),
             error.len(),
         );
@@ -36,48 +36,6 @@ fn archive_is_finalized_through_the_public_c_boundary() {
     let contents = std::fs::read(path).unwrap();
     assert!(contents.starts_with(b"RRF2"));
     assert!(contents.len() > 100);
-}
-
-#[test]
-fn unreachable_preview_does_not_block_archive_or_close() {
-    use std::time::{Duration, Instant};
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("offline.rrd");
-    let cpath = CString::new(path.to_str().unwrap()).unwrap();
-    let mut error = [0i8; 1024];
-    let start = Instant::now();
-    unsafe {
-        let handle = ir_open(
-            cpath.as_ptr(),
-            c"iphone-rerun".as_ptr(),
-            c"offline-test".as_ptr(),
-            c"http://127.0.0.1:1".as_ptr(),
-            error.as_mut_ptr(),
-            error.len(),
-        );
-        assert!(
-            !handle.is_null(),
-            "{}",
-            std::ffi::CStr::from_ptr(error.as_ptr()).to_string_lossy()
-        );
-        for time in 0..10_000 {
-            assert_eq!(
-                ir_log_scalar(
-                    handle,
-                    c"imu/test/accel/x".as_ptr(),
-                    time,
-                    time + 100,
-                    9.81,
-                    error.as_mut_ptr(),
-                    error.len()
-                ),
-                0
-            );
-        }
-        assert_eq!(ir_close(handle, error.as_mut_ptr(), error.len()), 0);
-    }
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert_eq!(scalar_rows(&path), 10_000);
 }
 
 fn scalar_rows(path: &std::path::Path) -> usize {
@@ -103,169 +61,6 @@ fn scalar_rows(path: &std::path::Path) -> usize {
         })
         .sum()
 }
-
-#[test]
-fn silent_peer_cannot_hold_close_open() {
-    use std::net::TcpListener;
-    use std::time::{Duration, Instant};
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = CString::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
-    let (release, wait) = std::sync::mpsc::channel();
-    let peer = std::thread::spawn(move || {
-        let (_socket, _) = listener.accept().unwrap();
-        let _ = wait.recv_timeout(Duration::from_secs(5));
-    });
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("silent.rrd");
-    let cpath = CString::new(path.to_str().unwrap()).unwrap();
-    let mut error = [0i8; 1024];
-    unsafe {
-        let handle = ir_open(
-            cpath.as_ptr(),
-            c"iphone-rerun".as_ptr(),
-            c"silent-test".as_ptr(),
-            endpoint.as_ptr(),
-            error.as_mut_ptr(),
-            error.len(),
-        );
-        assert!(!handle.is_null());
-        for time in 0..1000 {
-            assert_eq!(
-                ir_log_scalar(
-                    handle,
-                    c"imu/test/accel/x".as_ptr(),
-                    time,
-                    time,
-                    9.81,
-                    error.as_mut_ptr(),
-                    error.len()
-                ),
-                0
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        let start = Instant::now();
-        assert_eq!(ir_close(handle, error.as_mut_ptr(), error.len()), 0);
-        assert!(start.elapsed() < Duration::from_secs(1));
-    }
-    let _ = release.send(());
-    peer.join().unwrap();
-    assert_eq!(scalar_rows(&path), 1000);
-}
-
-#[test]
-#[ignore = "requires an isolated official Rerun message proxy"]
-fn samples_round_trip_through_official_proxy() {
-    use re_log_encoding::ToApplication;
-    use re_protos::sdk_comms::v1alpha1::{
-        ReadMessagesRequest, message_proxy_service_client::MessageProxyServiceClient,
-    };
-    let endpoint = std::env::var("RERUN_BRIDGE_TEST_PROXY").expect("isolated proxy URL");
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("wire.rrd");
-    let cpath = CString::new(path.to_str().unwrap()).unwrap();
-    let url = CString::new(endpoint.clone()).unwrap();
-    let mut error = [0i8; 1024];
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    unsafe {
-        let handle = ir_open(
-            cpath.as_ptr(),
-            c"iphone-rerun".as_ptr(),
-            c"official-proxy-test".as_ptr(),
-            url.as_ptr(),
-            error.as_mut_ptr(),
-            error.len(),
-        );
-        assert!(!handle.is_null());
-        // Initial connection may discard the pre-connect preview queue; wait for its ready flag.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut stats = iphone_rerun_bridge::IRStats::default();
-        loop {
-            iphone_rerun_bridge::ir_stats(handle, &mut stats);
-            if stats.preview_connected == 1 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "preview did not connect"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        for time in 0..10 {
-            assert_eq!(
-                ir_log_scalar(
-                    handle,
-                    c"imu/wire/accel/x".as_ptr(),
-                    time,
-                    time + 100,
-                    9.81,
-                    error.as_mut_ptr(),
-                    error.len()
-                ),
-                0
-            );
-        }
-        let rows = runtime.block_on(async {
-            let channel = tonic::transport::Endpoint::from_shared(endpoint)
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
-            let mut client = MessageProxyServiceClient::new(channel);
-            let mut stream = client
-                .read_messages(ReadMessagesRequest {})
-                .await
-                .unwrap()
-                .into_inner();
-            let mut cache = re_log_encoding::CachingApplicationIdInjector::default();
-            let mut rows = 0;
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while rows < 10 {
-                    let response = stream.message().await.unwrap().unwrap();
-                    let message = response
-                        .log_msg
-                        .unwrap()
-                        .to_application((&mut cache, None))
-                        .unwrap();
-                    if let re_sdk::log::LogMsg::ArrowMsg(store_id, arrow) = message {
-                        if arrow
-                            .batch
-                            .schema()
-                            .fields()
-                            .iter()
-                            .any(|field| field.name().contains("Scalars"))
-                        {
-                            assert_eq!(
-                                store_id.recording_id().to_string(),
-                                "official-proxy-test-preview"
-                            );
-                            rows += arrow.batch.num_rows();
-                        }
-                    }
-                }
-            })
-            .await
-            .expect("preview scalar rows did not arrive");
-            rows
-        });
-        assert_eq!(rows, 10);
-        assert_eq!(ir_close(handle, error.as_mut_ptr(), error.len()), 0);
-    }
-    assert_eq!(scalar_rows(&path), 10);
-    let input = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
-    let mut archive_batches = 0;
-    for message in re_log_encoding::rrd::DecoderApp::decode_eager(input).unwrap() {
-        if let re_sdk::log::LogMsg::ArrowMsg(store_id, _) = message.unwrap() {
-            assert_eq!(store_id.recording_id().to_string(), "official-proxy-test");
-            archive_batches += 1;
-        }
-    }
-    assert!(archive_batches > 0);
-}
-
 #[test]
 fn archive_reaches_disk_while_capture_is_open() {
     use std::time::{Duration, Instant};
@@ -278,7 +73,7 @@ fn archive_reaches_disk_while_capture_is_open() {
             cpath.as_ptr(),
             c"iphone-rerun".as_ptr(),
             c"incremental-test".as_ptr(),
-            std::ptr::null(),
+            0,
             error.as_mut_ptr(),
             error.len(),
         );
@@ -322,7 +117,7 @@ fn capture_error_text_survives_rrd_readback() {
             cpath.as_ptr(),
             c"iphone-rerun".as_ptr(),
             c"error-text-test".as_ptr(),
-            std::ptr::null(),
+            0,
             error.as_mut_ptr(),
             error.len(),
         );
@@ -367,4 +162,94 @@ fn capture_error_text_survives_rrd_readback() {
         }
     }
     assert_eq!(texts, ["Preview disabled; archive continues"]);
+}
+
+#[test]
+fn live_reader_can_connect_while_depth_and_confidence_reach_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.rrd");
+    let file = CString::new(path.to_str().unwrap()).unwrap();
+    let mut error = [0i8; 1024];
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    unsafe {
+        let handle = ir_open(
+            file.as_ptr(),
+            c"iphone-rerun".as_ptr(),
+            c"capture".as_ptr(),
+            addr.port(),
+            error.as_mut_ptr(),
+            error.len(),
+        );
+        assert!(!handle.is_null());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let _reader = loop {
+            if let Ok(reader) = std::net::TcpStream::connect(addr) {
+                break reader;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let depth = [4u8; 64 * 64 * 2];
+        let labels = [2u8; 64 * 64];
+        assert_eq!(
+            iphone_rerun_bridge::ir_log_depth(
+                handle,
+                c"pro/depth".as_ptr(),
+                1,
+                1,
+                depth.as_ptr(),
+                depth.len(),
+                64,
+                64,
+                128,
+                error.as_mut_ptr(),
+                error.len()
+            ),
+            0
+        );
+        assert_eq!(
+            iphone_rerun_bridge::ir_log_confidence(
+                handle,
+                c"pro/confidence".as_ptr(),
+                1,
+                1,
+                labels.as_ptr(),
+                labels.len(),
+                64,
+                64,
+                error.as_mut_ptr(),
+                error.len()
+            ),
+            0
+        );
+        assert_eq!(ir_close(handle, error.as_mut_ptr(), error.len()), 0);
+    }
+    let mut fields = Vec::new();
+    for message in re_log_encoding::rrd::DecoderApp::decode_eager(std::io::BufReader::new(
+        std::fs::File::open(path).unwrap(),
+    ))
+    .unwrap()
+    {
+        if let re_sdk::log::LogMsg::ArrowMsg(_, arrow) = message.unwrap() {
+            fields.extend(
+                arrow
+                    .batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone()),
+            );
+        }
+    }
+    for expected in [
+        "DepthVideoStream:sample",
+        "DepthVideoStream:codec",
+        "DepthVideoStream:meter",
+        "EncodedSegmentationImage:blob",
+    ] {
+        assert!(fields.iter().any(|f| f.contains(expected)), "{fields:?}");
+    }
 }

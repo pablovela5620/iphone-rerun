@@ -1,75 +1,57 @@
-# iphone-rerun
+# iPhone Rerun
 
-Record one to four iPhones into a shared Rerun viewer. Each phone saves its own RRD; optional live preview goes to a macOS or Linux coordinator. Rerun is pinned to **0.37.1**.
+Capture into one Rerun recording from up to four iPhones. Each phone owns one RRD and a live gRPC server. The in-app viewer uses loopback. The desktop viewer opens each selected phone as a source in one WebViewer. Both use the same canonical Rerun 0.44.0 web bundle. The Python coordinator handles discovery, time sync, capture commands, transfers and optional catalog registration.
 
-## Run the coordinator
+## Build once
 
-Prerequisites: [Pixi](https://pixi.sh), phones with the app installed, an existing Rerun catalog server that can read the coordinator’s recording files, and a local network that allows Bonjour/mDNS between the phones and coordinator. Linux also needs an active system `avahi-daemon`; Pixi supplies the Avahi client tools.
-
-From the repository root:
+Install Pixi, then run these commands from the repository root. Supply the local examples-monorepo checkouts for the depth and RoboCap branches and a stock Rerun 0.44.0 web directory containing `npm/index.js`. The build script extracts pinned revisions and uses the depth checkout's `canonical-viewer-web` environment. The combined build is necessary for AV1 depth and PNG segmentation.
 
 ```sh
 pixi install --locked
-pixi run app --catalog-url rerun+http://dgx-spark:9988
+pixi run viewer-build "$DEPTH_CHECKOUT" "$ROBOCAP_CHECKOUT" "$STOCK_VIEWER"
+pixi run ui-install
+pixi run ui-build
 ```
 
-Open **http://localhost:7860/** in Chrome **on that computer**. From another device, use the coordinator's private reverse-proxy URL, if configured—for example, `https://<coordinator-magicdns-name>:7860/`. `localhost` on another device does not reach the coordinator. The UI listens only on loopback.
+To reuse a build, copy the generated `ios/viewer/npm/` directory to the same location on both build hosts. This directory and `web/dist/` are ignored by Git. Node and npm come from Pixi.
 
-If the default preview port is occupied:
+The phone build requires Apple Silicon, Xcode, XcodeGen, a signing team and a paired iPhone with Developer Mode. The bridge task prepares the pinned Rust SDK with the slow-reader patch and builds libaom 3.12.1 for ARM64 iOS. To reuse an existing high-bit-depth device build, set `AOM_IOS` to its install prefix. The XCFramework includes Mac and physical iPhone slices.
 
 ```sh
-pixi run app --grpc-port 9877
+export IPHONE_RERUN_DEVICE_UDID="<paired phone identifier>"
+pixi run ios-build
+pixi run ios-install
+pixi run ios-launch-arkit
 ```
 
-The app connects to the supplied catalog server; it does not start or stop one. The default catalog URL is `rerun+http://127.0.0.1:9988`. The catalog server must be able to read the recording paths (run on the same host or use shared storage).
-
-Only one coordinator should advertise on the LAN. To switch from the Mac to Linux or back, finish capture and downloads, stop the old coordinator with **Ctrl+C**, then start the new one. Allow a few seconds for discovery to update; reopen the phone app if it keeps reconnecting to the old host.
+Repeat for the second phone. In Xcode use launch arguments `--capture-mode arkit -phoneName Pro12` and `--capture-mode arkit -phoneName Mini12` to give the two phones short, distinct entity roots. Without a name the app uses the vendor identifier. Names may contain letters, digits, hyphens and underscores.
 
 ## Capture
 
-1. Open the app on each phone. Allow **Camera**, **Local Network**, and **Motion** access when requested. Keep the app open.
-2. Choose **ARKit** for color, LiDAR depth, and tracked camera motion, or **Dual camera** for wide/ultra-wide capture. Hardware support varies; the tested phones are iPhone 12 Pro devices. Mode changes are disabled during capture.
-3. In the browser, select **one to four phones**. Wait for them to be ready and clock-synchronized; **Start capture** then becomes available.
-4. Set **Live preview** (default on) and **Include confidence** (default off), then click **Start capture**. Membership and settings stay fixed during capture. Start and Stop are browser controls, not phone controls.
-5. Click **Stop capture**. Keep the phones connected while their local RRD files close and transfer. Download links appear after byte-count and SHA-256 verification. Wait until the session is finished before starting another.
-6. Select a **Saved capture** and click **View saved capture** to replay verified files through the Rerun catalog. **View live** selects the running preview. Stop leaves the last preview visible until you choose a saved capture.
-7. Use **Capture** in the viewer for cameras, depth, world, and IMU. **Recording statistics** contains recorded bandwidth, preview drops, file growth, clock uncertainty, and errors.
-
-## Files and playback
-
-- The `iphone-captures` dataset contains one segment per capture and one layer per phone. Its shared blueprint covers the recorded phones and modes. Verified local files are re-registered after an app restart; phone-local recording sinks stay independent.
-- The coordinator stores files at `recordings/<session-id>/<phone-id>.rrd`, relative to the directory where you launched it. Switching hosts does not move earlier recordings.
-- **Download … RRD** saves a browser copy. **Download viewer layout** saves the `.rbl` blueprint.
-- For standalone replay, open all phone RRDs from the same session and its `.rbl` together in Rerun 0.37.1 or newer. The shared recording ID and `video` timeline align the phone streams.
-- Phone copies remain after transfer. **Delete a verified phone copy** requires explicit confirmation and an existing verified coordinator copy.
-
-Live preview can drop frames; the phone's local RRD is the canonical recording. Network failure does not stop local capture. A pending Stop is delivered after reconnection. For a failed transfer, reconnect the phone and use **Retry download**. Capture failures remain visible even if a partial archive arrives.
-
-## Troubleshooting
-
-- **No phones / Start disabled:** check permissions, keep the apps open, use the same LAN, and allow mDNS plus TCP **50051** (control/transfers) and **9876** (preview, or your override). On Linux, check `systemctl is-active avahi-daemon`.
-- **Another coordinator is advertising:** stop the old instance and wait for its advertisement to expire. Do not bypass the check for normal capture.
-- **Remote page cannot load:** use the configured coordinator URL, not `localhost`. The private reverse proxy must forward to `127.0.0.1:7860`; MagicDNS alone does not expose a loopback service.
-- **Recording continues after disconnect:** this is intentional. Reconnect the phone so Stop and file transfer can finish. Do not force-quit an active recording.
-
-## Build the phone app (Mac only)
-
-Xcode, XcodeGen, a development signing team, and a paired iPhone with Developer Mode are required. Building the phone app is separate from running the coordinator on Linux.
+Run one coordinator on a trusted LAN. Bonjour must work between the devices. Allow TCP 50051 on the coordinator and TCP 9877 on each phone. Linux needs a running Avahi daemon. The UI listens on loopback only. Live phone servers use plaintext gRPC and have no authentication.
 
 ```sh
-pixi install --locked
-pixi run bridge-build
-cd ios
-xcodegen generate
-open iPhoneRerun.xcodeproj
+pixi run app --relay-lan
 ```
 
-In Xcode, select the `iPhoneRerun` scheme, your signing team, and the paired phone, then **Run**. Repeat for each phone. CLI build/install/launch helpers are listed in [pixi.toml](pixi.toml).
+Open [the coordinator](http://127.0.0.1:7860/) on that machine. The relay flag forwards each browser connection to its phone when Chrome cannot reach local devices. Omit it for direct LAN access.
 
-## Development and limits
+1. Open the app in landscape. Allow camera, local network and motion access. Choose **ARKit** for tracked colour and, on LiDAR devices, depth and confidence. **Dual camera** uses wide and ultra-wide cameras where supported.
+2. Select both phones and wait for **Ready**. Choose **Confidence** and click **Start capture**. The phone view shows its colour stream next to sensor tabs. Use the arrow in the tab bar to reach the IMU plots. The desktop view shows both local ARKit poses with a tab for each phone and a shared IMU tab.
+3. Keep the apps in the foreground. Backgrounding interrupts the camera. A coordinator outage leaves local recording running. Reconnect before stopping.
+4. Click **Stop capture** and leave the apps open until transfer completes. The coordinator checks byte counts and SHA-256. Use **Retry download** if a transfer fails. Phone copies remain until explicitly deleted.
+5. Select the session from the **Live** menu to replay both verified files. The files and layouts are under `recordings/<session-id>/`. The common `video` timeline starts at the coordinator's session origin. `source` preserves each phone's monotonic time. The clocks are synchronized in software. Camera exposures are independent, and each phone has its own local ARKit world origin (the two phones are not spatially aligned).
 
-Run `pixi run test` for Python checks; on macOS, `pixi run check-macos` also runs Swift and Rust checks. See the [validation record](docs/validation-2026-09-08.md) for physical capture and Chrome pixel evidence, including Linux ARM64/DGX Spark.
+## Catalog
 
-The phone encodes H.264 video and 16-bit PNG depth and logs directly through a Swift-to-Rust bridge. There is no MCAP or custom sensor gRPC schema. Rerun's own transport uses gRPC; a small WebSocket channel handles control and clock probes. Separate archive and bounded preview streams protect recording from network stalls. See [the architecture decision](docs/adr/0002-device-local-rrd.md).
+Add `--catalog-url rerun+http://127.0.0.1:51235` to the app command when the catalog can read the coordinator's paths and the browser can reach the catalog. The coordinator indexes completed sessions in `iphone-captures` as one segment per session and one layer per phone.
 
-Clock alignment is not hardware-triggered exposure or spatial calibration. Only two physical phones have been field-tested; four-phone coordination has automated coverage. Disk failure or process termination can still damage a capture. The iOS Rerun build is project-tested, not an official SDK support claim. Keep the locked Gradio versions: 6.26.0 caused repeated viewer remounts in testing; the project uses 6.20.0 with `gradio-rerun==0.37.1`.
+For a separate catalog host, copy the session directory and `recordings/catalog.json` to durable storage on that host. Run the following there. Keep the original session directory name and retain the files after registration.
+
+```sh
+pixi run register-copy --directory "$SESSION_DIR" --manifest "$MANIFEST" --catalog-url "$CATALOG_URL"
+```
+
+## Validation
+
+Run `pixi run test`, `pixi run bridge-test` and `pixi run ui-build`. On a Mac, `pixi run check-macos` includes Swift tests. See [the investigation](INVESTIGATION.md) for device results, codec limits, the shared clock and restart evidence.
